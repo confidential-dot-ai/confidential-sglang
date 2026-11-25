@@ -110,6 +110,7 @@ from sglang.srt.beam_search.batch_tail import (
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
+from sglang.srt.disaggregation.ced_boundary import ced_prefill_recompute_rows
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
@@ -1279,6 +1280,9 @@ class Req(ReqDllmMixin):
             committed_len = len(self.origin_input_ids) + len(self.output_ids)
             max_prefix_len = min(max_prefix_len, committed_len)
             max_prefix_len = max_prefix_len // block_size * block_size
+        if recompute_rows := ced_prefill_recompute_rows():
+            # CED prefill computes the last window so decode gets its boundary state.
+            max_prefix_len = min(max_prefix_len, input_len - recompute_rows)
         return max(max_prefix_len, 0)
 
     def take_detokenize_header_due(self) -> bool:

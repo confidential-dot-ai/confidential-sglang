@@ -92,7 +92,11 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
-from sglang.srt.disaggregation.ced_boundary import maybe_ced_boundary_layout
+from sglang.srt.disaggregation.ced_boundary import (
+    ced_boundary_enabled,
+    maybe_ced_boundary_layout,
+    set_ced_prefill_recompute_rows,
+)
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -1678,6 +1682,15 @@ class Scheduler(
                 or self.pp_group.is_last_rank
             ),
         )
+
+        # Every prefill stage caps its prefix match the same way: a prefix hit
+        # inside the last window leaves no boundary state to hand over.
+        if (
+            ced_boundary_enabled()
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.sliding_window_size
+        ):
+            set_ced_prefill_recompute_rows(int(self.sliding_window_size))
 
         # The PD metadata wire schema must match on P and D even when only D
         # enables spec decoding; a seedless prefill writes the invalid sentinel.
