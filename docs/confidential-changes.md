@@ -578,3 +578,25 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   before: greedy "banana" x299 with presence 2, frequency 2 or repetition 1.5,
   identical to no penalty. Tests: `test_penaltylib.py`
   `TestSpeculativeTokenBlock`.
+
+## dsv41-1m-ced: CED-split 1M profile for one 4x B200 pair (2026-11-25)
+
+- `recipes/deepseek-v41/container/dsv41-1m-ced.env` (baked as the launch plan
+  `dsv41-1m-ced`): prefill runs only the encoder layers 0-20 as a two-stage
+  pipeline (0-7 | 8-20, no DSpark) on GPUs 0-1; TP2 DSpark decode on GPUs 2-3
+  replays each prompt's tail (layers 20-39). Prefill pool sized by the
+  launcher (24 GiB transient reserve): 41,025,536 tokens, no HiCache. Decode
+  pool 4,194,304.
+- Boot on 4x B200 (overlay image on dsv41-1m cdac82bd1e), GiB per GPU:
+  stage 0-7 weights 59.9, pool 7.8, graphs 3.2, free 102.5 at ready; stage
+  8-20 weights 93.0, pool 28.5, graphs 5.4, free 46.4; decode 144.3 + 4.0
+  draft, pool 11.4, graphs 5.3, free 7.7. Boot 1,842 s.
+- Qualification: needles 10/10 to 1,043,688 tokens, func 168/168, 0 TP
+  divergence, 0 NVRM. Realmix C=32: 2.36M TPM/GPU, hit .946, TTFT p50/p99
+  0.63/1.77 s, ITL p50 5.1 ms (TP2 dsv41-1m: 2.66M, 0.48/0.90 s). C=64: 3.34M,
+  hit .924, TTFT 0.91/3.83 s, no retractions. Overload 429 only. A lone 870K
+  prompt: first token 14.8 s (TP2: 35 s); short requests during it p50 0.83 s.
+- Open: decode pre-captured the CED late graphs for 128 and 256 tail rows only
+  (the rest hit SGLANG_DSV41_CED_GRAPH_MIN_FREE_GB and run eagerly), and 471
+  requests arrived without CED boundary state so decode re-ran the encoder
+  (perf only). Both cost throughput at C=32.
