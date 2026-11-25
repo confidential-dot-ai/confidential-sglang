@@ -45,8 +45,8 @@ def built(tmp_path_factory):
 
 def test_every_env_profile_has_a_layout():
     assert LAYOUTS == [
-        "dsv41", "dsv41-1m", "dsv41-262k", "dsv41-b200-1m", "dsv41-b300-1m",
-        "dsv41-b300-1m-ced",
+        "dsv41", "dsv41-1m", "dsv41-1m-ced", "dsv41-262k", "dsv41-b200-1m",
+        "dsv41-b300-1m", "dsv41-b300-1m-ced",
     ]
 
 

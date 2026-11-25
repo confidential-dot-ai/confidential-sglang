@@ -1051,6 +1051,27 @@ class TestLaunch(unittest.TestCase):
                     self.assertEqual(plan["hicache_auto"]["ratio"], 8.0)
                     prefill = [w for w in plan["workers"] if "--hicache-ratio" in w["command"]]
                     self.assertEqual(len(prefill), 2)
+                if env.name == "dsv41-1m-ced.env":
+                    # One CED pair on a 4x B200: a two-stage encoder prefill
+                    # without DSpark on GPUs 0-1 whose shared pool holds dozens
+                    # of 1M prompts, a TP2 DSpark decode on GPUs 2-3.
+                    self.assertEqual(plan["physical_gpus"], [0, 1, 2, 3])
+                    prefill, decode = plan["workers"]
+                    self.assertEqual(prefill["env"]["CUDA_VISIBLE_DEVICES"], "0,1")
+                    self.assertEqual(prefill["env"]["SGLANG_PP_LAYER_PARTITION"], "8,13")
+                    self.assertEqual(prefill["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+                    self.assertNotIn("--speculative-algorithm", prefill["command"])
+                    self.assertIn("--speculative-algorithm", decode["command"])
+                    self.assertEqual(
+                        decode["env"]["SGLANG_OPT_DSV41_CED_BOUNDARY_HANDOFF"], "1"
+                    )
+                    memory = plan["memory"]["per_rank"]
+                    self.assertGreater(memory["prefill"]["pool_tokens"], 32 * 1048576)
+                    for stage in memory["prefill"]["stages"]:
+                        self.assertGreaterEqual(
+                            stage["free_gib"], stage["transient_reserve_gib"]
+                        )
+                    self.assertEqual(memory["decode"]["contexts_resident"], 4)
                 if env.name == "dsv41-1m.env":
                     # One pair on a 4x B200: a full 1M prompt fits the prefill
                     # pool with room left, decode holds six 1M contexts, and
