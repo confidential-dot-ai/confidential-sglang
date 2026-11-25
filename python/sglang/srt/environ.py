@@ -456,6 +456,19 @@ class Envs:
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
     SGLANG_DISABLE_OUTLINES_DISK_CACHE = EnvBool(False)
+    # --grammar-backend device_fsm: host backend for the grammars a token DFA
+    # cannot express (EBNF, structural tags, any-JSON); "none" rejects them.
+    SGLANG_DEVICE_FSM_HOST_FALLBACK = EnvStr("xgrammar")
+    # Character-DFA size above which a regex or schema goes to the host fallback;
+    # arbitrary bound on host compile time and per-grammar table size.
+    SGLANG_DEVICE_FSM_MAX_CHAR_STATES = EnvInt(4096)
+    # DSpark keeps device_fsm grammar state on the GPU (dspark_device_grammar.py);
+    # off sends those requests through the host bitmask path like xgrammar's.
+    SGLANG_DSPARK_DEVICE_GRAMMAR = EnvBool(True)
+    # Device arena capacity shared by all live device_fsm grammars; masks cost
+    # ceil(vocab / 32) * 4 bytes per state and edges 12 bytes each. Arbitrary.
+    SGLANG_DEVICE_FSM_ARENA_STATES = EnvInt(8192)
+    SGLANG_DEVICE_FSM_ARENA_EDGES = EnvInt(1 << 23)
 
     # ===================================================================
     # Fault injection and regression tests

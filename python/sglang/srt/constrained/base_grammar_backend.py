@@ -510,6 +510,10 @@ def create_grammar_backend(
             n_vocab=vocab_size,
             eos_token_ids=eos_token_ids,
         )
+    elif name == "device_fsm":
+        grammar_backend = _create_device_fsm_backend(
+            tokenizer=tokenizer, vocab_size=vocab_size, eos_token_ids=eos_token_ids
+        )
     elif name == "none":
         if get_serving().enable_strict_thinking:
             raise ValueError(
@@ -541,3 +545,56 @@ def create_grammar_backend(
         )
 
     return grammar_backend
+
+
+def _create_device_fsm_backend(*, tokenizer, vocab_size: int, eos_token_ids):
+    """Token-DFA grammars the speculative verify can mask on the device
+    (constrained/device_token_fsm.py), with a host fallback for the rest."""
+    from sglang.srt.constrained.device_token_fsm import DeviceFSMGrammarBackend
+    from sglang.srt.environ import envs
+
+    eos_ids = set(eos_token_ids or ())
+    tokenizer_eos = getattr(tokenizer, "eos_token_id", None)
+    if not eos_ids and tokenizer_eos is not None:
+        eos_ids = {int(tokenizer_eos)}
+    if not eos_ids:
+        raise ValueError(
+            "grammar_backend='device_fsm' requires a known EOS token id "
+            "(none provided and the tokenizer exposes none)"
+        )
+
+    fallback = None
+    fallback_name = envs.SGLANG_DEVICE_FSM_HOST_FALLBACK.get()
+    if fallback_name == "xgrammar":
+        from sglang.srt.constrained.xgrammar_backend import (
+            TokenizerNotSupportedError,
+            XGrammarGrammarBackend,
+        )
+
+        try:
+            fallback = XGrammarGrammarBackend(
+                tokenizer,
+                vocab_size=vocab_size,
+                model_eos_token_ids=sorted(eos_ids),
+                any_whitespace=not get_serving().constrained_json_disable_any_whitespace,
+                max_whitespace_cnt=get_serving().constrained_json_max_whitespace_cnt,
+            )
+        except TokenizerNotSupportedError as e:
+            logger.warning(
+                f"device_fsm: no xgrammar fallback ({e}); EBNF and structural "
+                "tags will be rejected"
+            )
+    elif fallback_name not in (None, "", "none"):
+        raise ValueError(
+            f"SGLANG_DEVICE_FSM_HOST_FALLBACK must be 'xgrammar' or 'none', "
+            f"got {fallback_name!r}"
+        )
+
+    return DeviceFSMGrammarBackend(
+        tokenizer,
+        vocab_size=vocab_size,
+        eos_token_ids=eos_ids,
+        whitespace_pattern=get_serving().constrained_json_whitespace_pattern,
+        fallback_backend=fallback,
+        max_char_states=envs.SGLANG_DEVICE_FSM_MAX_CHAR_STATES.get(),
+    )

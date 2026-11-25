@@ -83,6 +83,7 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
                 )
                 events = []
                 worker = object.__new__(DSparkWorkerV2)
+                worker._device_grammar = None
                 worker.draft_parallel_layout = SimpleNamespace(local_dp=local_draft)
                 worker._draft_context = nullcontext
                 worker._verify_planner = MagicMock()
@@ -126,6 +127,7 @@ class TestDSparkDPSpecPrefillCoordination(CustomTestCase):
         for enabled, mode, extend, counts, prefills, expected in cases:
             with self.subTest(enabled=enabled, mode=mode, expected=expected):
                 worker = object.__new__(DSparkWorkerV2)
+                worker._device_grammar = None
                 worker._hosts_draft = True
                 worker.enable_dp_spec_prefill_coordination = enabled
                 worker.verify_num_draft_tokens = 7

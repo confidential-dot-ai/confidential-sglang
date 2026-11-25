@@ -52,6 +52,9 @@ from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
     DeferredDraftKVStore,
     maybe_build_deferred_draft_kv,
 )
+from sglang.srt.speculative.dspark_components.dspark_device_grammar import (
+    DsparkDeviceGrammar,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     make_next_draft_input,
@@ -518,6 +521,19 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         self._forced_budget_frac: Optional[float] = None
         self._need_mamba_verify_commit = False
+        self._device_grammar = (
+            DsparkDeviceGrammar(
+                device=self.device,
+                resolve_pool_size=lambda: (
+                    self.target_worker.model_runner.req_to_token_pool.size
+                ),
+                max_states=envs.SGLANG_DEVICE_FSM_ARENA_STATES.get(),
+                max_edges=envs.SGLANG_DEVICE_FSM_ARENA_EDGES.get(),
+            )
+            if get_exec().kernel.grammar_backend == "device_fsm"
+            and envs.SGLANG_DSPARK_DEVICE_GRAMMAR.get()
+            else None
+        )
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -746,6 +762,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
+            if self._device_grammar is not None:
+                self._device_grammar.note_extend(batch.reqs)
             return self._forward_prefill(
                 batch,
                 on_publish,
@@ -777,6 +795,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         plan.apply(batch, "target", rank, local_only=target_local_only)
         self._verify_planner.note_non_decode_step()
         self._observers.note_prefill_step()
+        if self._device_grammar is not None:
+            self._device_grammar.note_extend(batch.reqs)
         return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
     def _forward_prefill(
@@ -993,6 +1013,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         bs = len(batch.seq_lens)
         device = self.device
         prefix_lens = batch.seq_lens
+        if self._device_grammar is not None:
+            self._device_grammar.begin_decode_step()
 
         self._observers.begin_step()
 
@@ -1119,9 +1141,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
 
+        device_grammar_step = self._plan_device_grammar(
+            batch=batch, sampling_info=sampling_info, oracle_window=oracle_window
+        )
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
+            GrammarTree.from_linear_chain(verify_ids_2d)
+            if batch.has_grammar and device_grammar_step is None
+            else None
         )
 
         # A live grammar forces the eager path: the folded epilogue accepts inside
@@ -1184,7 +1211,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        if batch.has_grammar:
+        if device_grammar_step is not None:
+            # Same (bs * chain_len) row layout as the host mask below.
+            self._device_grammar.mask(
+                device_grammar_step,
+                logits=logits_output.next_token_logits,
+                chain_tokens=verify_ids_2d,
+                barrier=grammar_barrier,
+            )
+        elif batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
             # lines up with the logits on both verify paths.
             grammar_mask = build_grammar_vocab_mask(
@@ -1278,6 +1313,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         commit_lens = accept.commit_lens
         bonus = accept.bonus
         new_seq_lens = accept.new_seq_lens
+        if device_grammar_step is not None:
+            self._device_grammar.commit(
+                device_grammar_step, out_tokens=out_tokens, commit_lens=commit_lens
+            )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -1380,6 +1419,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=new_seq_lens,
         )
+
+    def _plan_device_grammar(self, *, batch, sampling_info, oracle_window):
+        """This step's device-resident grammar rows, or None for the host path."""
+        if self._device_grammar is None or not batch.has_grammar:
+            return None
+        # Oracle rows and simulated acceptance commit tokens no mask chose.
+        if oracle_window is not None or self._simulated_correct_len is not None:
+            return self._device_grammar.skip_step()
+        step = self._device_grammar.plan(batch.reqs)
+        if step is not None and sampling_info is not None:
+            # The device mask replaces the host one; a stale extend-stage mask
+            # must not reach the verify logits adjustments either.
+            sampling_info.grammar_mask = None
+        return step
 
     def _force_watermark(
         self,
