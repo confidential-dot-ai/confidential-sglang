@@ -1041,12 +1041,17 @@ class TestLaunch(unittest.TestCase):
             dead = subprocess.Popen([sys.executable, "-c", "pass"])
             dead.wait()
             stale = shm / f"sglang-ced-pair-lost-{dead.pid}"
+            stale_orderly = shm / f"sglang-orderly-stop-{dead.pid}"
             live = shm / f"sglang-ced-pair-lost-{os.getpid()}"
+            orderly = shm / f"sglang-orderly-stop-{os.getpid()}"
             stale.write_text("old\n")
+            stale_orderly.write_text("old\n")
             live.write_text("another pair\n")
 
             def popen(command, **kwargs):
-                events.append(("start", ready.exists(), stale.exists()))
+                events.append(
+                    ("start", ready.exists(), stale.exists() or stale_orderly.exists())
+                )
                 return Mock(pid=os.getpid(), poll=Mock(return_value=None))
 
             def urlopen(request, timeout):
@@ -1055,6 +1060,10 @@ class TestLaunch(unittest.TestCase):
 
             def record(name):
                 return lambda *args, **kwargs: events.append((name, ready.exists()))
+
+            def record_teardown(*args, **kwargs):
+                # The workers' schedulers see an orderly stop before any signal.
+                events.append(("teardown", ready.exists(), orderly.exists()))
 
             args = self.args(
                 "--output-dir", str(out), "--serving-mark-dir", str(out / "marks"),
@@ -1068,7 +1077,7 @@ class TestLaunch(unittest.TestCase):
                 patch.object(launch.urllib.request, "urlopen", side_effect=urlopen),
                 patch.object(launch, "pair_warmup", side_effect=record("warmup")),
                 patch.object(launch, "watch_pair", side_effect=record("watch")),
-                patch.object(launch, "teardown", side_effect=record("teardown")),
+                patch.object(launch, "teardown", side_effect=record_teardown),
                 patch.object(launch, "validate", return_value=("0,1,2,3", None)),
                 patch.object(
                     launch, "pair_lost_marker",
@@ -1077,6 +1086,7 @@ class TestLaunch(unittest.TestCase):
             ):
                 launch.serve(args, plan)
             self.assertFalse(stale.exists())
+            self.assertFalse(stale_orderly.exists())
             self.assertTrue(live.exists())
             self.assertFalse(ready.exists())
             self.assertTrue((out / "marks").is_dir())
@@ -1084,7 +1094,8 @@ class TestLaunch(unittest.TestCase):
         self.assertEqual(len(starts), len(plan["workers"]) + 1)
         self.assertEqual(set(starts), {("start", False, False)})
         self.assertEqual(
-            events[len(starts):], [("warmup", False), ("watch", True), ("teardown", False)]
+            events[len(starts):],
+            [("warmup", False), ("watch", True), ("teardown", False, True)],
         )
 
     def test_a_worker_reporting_its_pair_lost_ends_the_watch(self):

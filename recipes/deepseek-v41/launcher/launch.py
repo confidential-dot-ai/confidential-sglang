@@ -1953,17 +1953,40 @@ def pair_lost_marker(server_pid):
     return os.path.join(base, f"sglang-ced-pair-lost-{server_pid}")
 
 
+def orderly_stop_marker(server_pid):
+    """The file that tells a worker's schedulers its server is stopping in
+    order, so a SIGTERM then is not a failure (it must match
+    sglang.srt.disaggregation.ced_pair_stop._orderly_path)."""
+    directory = os.path.dirname(pair_lost_marker(server_pid))
+    return os.path.join(directory, f"sglang-orderly-stop-{server_pid}")
+
+
+def mark_workers_orderly(processes, worker_names):
+    """Before a teardown signals anything: the schedulers it SIGTERMs (directly,
+    when nvidia-smi lists them) must not mark their servers failed, so a
+    deliberate stop exits 0; a server already marked lost still exits 3."""
+    for name, proc in processes:
+        if name in worker_names and proc.poll() is None:
+            try:
+                Path(orderly_stop_marker(proc.pid)).write_text("launcher teardown\n")
+            except OSError as error:
+                print(f"{name}: could not write its orderly-stop marker: {error}", flush=True)
+
+
 def clear_stale_pair_lost_markers():
-    """Remove the pair-lost markers of processes that are gone, so a later server
-    that reuses the pid is not read as lost. A live pid's marker may belong to
-    another pair on this host; each server also clears its own pid's at start."""
+    """Remove the stop markers (pair lost, orderly stop) of processes that are
+    gone, so a later server that reuses the pid does not read them. A live pid's
+    marker may belong to another pair on this host; each server also clears its
+    own pid's at start."""
     removed = []
-    for path in sorted(Path(pair_lost_marker(0)).parent.glob("sglang-ced-pair-lost-*")):
-        pid = path.name.rsplit("-", 1)[1]
-        if pid.isdigit() and _process_start(int(pid)) is not None:
-            continue
-        path.unlink(missing_ok=True)
-        removed.append(path)
+    directory = Path(pair_lost_marker(0)).parent
+    for pattern in ("sglang-ced-pair-lost-*", "sglang-orderly-stop-*"):
+        for path in sorted(directory.glob(pattern)):
+            pid = path.name.rsplit("-", 1)[1]
+            if pid.isdigit() and _process_start(int(pid)) is not None:
+                continue
+            path.unlink(missing_ok=True)
+            removed.append(path)
     return removed
 
 
@@ -2343,6 +2366,7 @@ def serve(args, plan):
     finally:
         (args.output_dir / READY_FILE).unlink(missing_ok=True)
         tearing_down = True
+        mark_workers_orderly(processes, {worker["name"] for worker in plan["workers"]})
         # Signal only verified exact PIDs, including orphaned GPU schedulers.
         gpus, _ = validate(args)
         teardown(
