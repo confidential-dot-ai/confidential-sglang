@@ -2577,7 +2577,10 @@ class Scheduler(
         (layers/eager_gemm_shapes.py); a shape first noted later is swept then."""
         from sglang.srt.layers import eager_gemm_shapes
         from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-        from sglang.srt.models.deepseek_v4_warmup import warm_live_row_gemms
+        from sglang.srt.models.deepseek_v4_warmup import (
+            warm_live_row_gemms,
+            warm_moe_tiles,
+        )
 
         model = self.tp_worker.model_runner.model
         if not envs.SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS.get() or not isinstance(
@@ -2599,6 +2602,8 @@ class Scheduler(
             calls,
             time.monotonic() - start,
         )
+        if envs.SGLANG_OPT_DSV41_WARM_MOE_TILES.get():
+            warm_moe_tiles(model, max_rows=max_rows, device=self.device)
 
     def init_module_load_watch(self) -> None:
         """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""

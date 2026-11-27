@@ -2173,6 +2173,10 @@ class Envs:
     # layers/eager_gemm_shapes.py, at every M from 1 to MAX_ROWS (0: the
     # chunked-prefill size), so cuBLASLt loads every kernel they can pick first.
     SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS = EnvBool(True)
+    # With it: run each distinct routed MoE block at every power-of-two token
+    # count and at each trtllm-gen tile's tokens-per-expert threshold, so every
+    # tile's and tactic's kernels load at boot.
+    SGLANG_OPT_DSV41_WARM_MOE_TILES = EnvBool(True)
     SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS = EnvInt(0)
     # DeepSeek-V4.1 CED split for PD (set on both workers): prefill builds and runs
     # only the encoder layers (through the last kv_source layer) and hands their KV

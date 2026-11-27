@@ -131,3 +131,69 @@ def test_every_eager_gemm_shape_is_swept_at_every_row_count(monkeypatch, caplog)
     logged = [r.getMessage() for r in caplog.records if "unswept" in r.getMessage()]
     assert len(logged) == 1 and "M 7 (swept to 6)" in logged[0]
     assert runs == []
+
+
+def test_moe_tile_warmup_reaches_every_tile_and_bucket(monkeypatch):
+    """Lane 10 loaded trtllm-gen MoE GEMMs (t128x32x256 and others) under a C=16
+    load: the tile follows tokens per expert, the tactic the power-of-two
+    bucket. Each distinct routed block (hash layers excluded) runs at every
+    power of two and at and just above each tile threshold, and every count
+    picks its own default tile in turn."""
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        _trtllm_moe_default_tile_n,
+    )
+    from sglang.srt.models import deepseek_v2
+
+    counts = deepseek_v4_warmup.moe_token_counts(
+        max_rows=8192, top_k=6, num_local_experts=256
+    )
+    assert {1, 2, 4, 4096, 8192} <= set(counts) and counts == sorted(set(counts))
+    tiles = {_trtllm_moe_default_tile_n(m, 6, 256) for m in counts}
+    reachable = {_trtllm_moe_default_tile_n(m, 6, 256) for m in range(1, 8193)}
+    assert tiles == reachable
+    many = deepseek_v4_warmup.moe_token_counts(
+        max_rows=1 << 16, top_k=6, num_local_experts=256
+    )
+    assert {_trtllm_moe_default_tile_n(m, 6, 256) for m in many} == {
+        _trtllm_moe_default_tile_n(m, 6, 256) for m in range(1, (1 << 16) + 1)
+    }
+
+    class FakeMoE:
+        def __init__(self, method, is_hash, calls):
+            self.is_hash = is_hash
+            self.experts = _Experts(method, calls)
+            self.gate = lambda x: x.sum(-1, keepdim=True)
+            self.topk = lambda x, logits: logits
+
+    class _Experts:
+        def __init__(self, method, calls):
+            self.top_k, self.num_local_experts = 2, 8
+            self.quant_method = type(method, (), {})()
+            self.calls = calls
+
+        def __call__(self, x, topk_output):
+            self.calls.append((type(self.quant_method).__name__, x.shape[0]))
+
+    monkeypatch.setattr(deepseek_v2, "DeepseekV2MoE", FakeMoE)
+    calls = []
+    mlps = [
+        FakeMoE("A", True, calls),  # hash layer
+        FakeMoE("A", False, calls),
+        SimpleNamespace(),  # dense
+        FakeMoE("A", False, calls),  # repeat
+        FakeMoE("B", False, calls),
+    ]
+    model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=4),
+        model=SimpleNamespace(
+            start_layer=0,
+            end_layer=5,
+            layers=[SimpleNamespace(mlp=m) for m in mlps],
+        ),
+    )
+    runs = deepseek_v4_warmup.warm_moe_tiles(model, max_rows=40, device="cpu")
+    expected = deepseek_v4_warmup.moe_token_counts(
+        max_rows=40, top_k=2, num_local_experts=8
+    )
+    assert calls == [("A", m) for m in expected] + [("B", m) for m in expected]
+    assert runs == 2 * len(expected)

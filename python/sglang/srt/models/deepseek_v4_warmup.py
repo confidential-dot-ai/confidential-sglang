@@ -101,3 +101,72 @@ def warm_live_row_gemms(model, *, max_rows: int, device) -> int:
         time.monotonic() - start,
     )
     return calls
+
+
+def moe_token_counts(*, max_rows: int, top_k: int, num_local_experts: int) -> List[int]:
+    """Token counts that reach every MoE GEMM configuration: each power of two
+    (the FlashInfer autotuner's buckets) and, for each trtllm-gen tile, the
+    counts at and just above the tokens-per-expert threshold where the default
+    tile changes (_trtllm_moe_default_tile_n)."""
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import _FP4_MXFP8_TILE_NS
+
+    counts = {1, max_rows}
+    m = 1
+    while m <= max_rows:
+        counts.add(m)
+        m *= 2
+    for tile in _FP4_MXFP8_TILE_NS:
+        edge = tile * num_local_experts // top_k
+        counts.update(c for c in (edge, edge + 1) if 1 <= c <= max_rows)
+    return sorted(counts)
+
+
+def moe_representatives(model) -> List[Tuple[str, object]]:
+    """One routed MoE block per distinct expert method among this stage's
+    layers (hash-routed layers excluded: their top-k reads token ids)."""
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    seen, out = set(), []
+    inner = model.model
+    for index in range(inner.start_layer, inner.end_layer):
+        mlp = inner.layers[index].mlp
+        if not isinstance(mlp, DeepseekV2MoE) or mlp.is_hash:
+            continue
+        key = type(mlp.experts.quant_method).__name__
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((f"layer {index} {key}", mlp))
+    return out
+
+
+@torch.inference_mode()
+def warm_moe_tiles(model, *, max_rows: int, device) -> int:
+    """Run each distinct routed MoE block (gate, top-k, experts) at every token
+    count of moe_token_counts, so the trtllm-gen kernels of every tile and
+    tactic load now. Returns how many runs completed."""
+    targets = moe_representatives(model)
+    runs, start = 0, time.monotonic()
+    for name, mlp in targets:
+        counts = moe_token_counts(
+            max_rows=max_rows,
+            top_k=mlp.experts.top_k,
+            num_local_experts=mlp.experts.num_local_experts,
+        )
+        x = torch.randn(max_rows, model.config.hidden_size, device=device).to(
+            torch.bfloat16
+        )
+        for m in counts:
+            rows = x[:m]
+            mlp.experts(rows, mlp.topk(rows, mlp.gate(rows)))
+            runs += 1
+        logger.info("DSV4.1 MoE tile warmup: %s at %d token counts", name, len(counts))
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+    logger.info(
+        "DSV4.1 MoE tile warmup: %d blocks, %d runs, %.1f s",
+        len(targets),
+        runs,
+        time.monotonic() - start,
+    )
+    return runs
