@@ -56,7 +56,13 @@ pd)
     export OUTPUT_DIR="${OUTPUT_DIR:-${OUTPUT_ROOT:-/data/dsv41-bringup/recipes}/container-pd-$(date -u +%Y%m%dT%H%M%SZ)}"
     # For the compose healthcheck, which finds smoke.json there.
     echo "$OUTPUT_DIR" > /tmp/output-dir
-    exec recipes/deepseek-v41/tp2-pd.sh --resident-engram-pid "$pid" "$@"
+    # The launcher drops SGLANG_* from the worker env: knobs (and, with
+    # CUDA_LOAD_SHIM=1, the module-load watch) go as --prefill-env/--decode-env.
+    worker_env_file="$(mktemp)"
+    bash recipes/deepseek-v41/container/worker_env_args.sh > "$worker_env_file"
+    mapfile -t worker_env < "$worker_env_file"
+    rm -f "$worker_env_file"
+    exec recipes/deepseek-v41/tp2-pd.sh --resident-engram-pid "$pid" "$@" "${worker_env[@]}"
     ;;
 metrics)
     # Prometheus exporter for the pair's derived metrics (loadtest/live_metrics.py

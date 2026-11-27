@@ -944,6 +944,42 @@ class TestLaunch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.build_plan(self.args("--prefill-env", bad))
 
+    def test_container_worker_knobs_reach_both_workers(self):
+        """The launcher drops SGLANG_* from the worker environment, so the
+        container's knobs go as --prefill-env/--decode-env flags
+        (container/worker_env_args.sh): with CUDA_LOAD_SHIM=1 the module-load
+        watch, and any forwarded knob set in the container, reach both
+        workers; an unset knob is not passed at all."""
+        script = (
+            Path(launch.__file__).resolve().parent.parent
+            / "container"
+            / "worker_env_args.sh"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / "shim.so"
+            shim.write_bytes(b"")
+            env = {
+                "PATH": os.environ["PATH"],
+                "CUDA_LOAD_SHIM": "1",
+                "CUDA_LOAD_SHIM_PATH": str(shim),
+                "OUTPUT_DIR": "/data/out/container-pd-x",
+                "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+            }
+            flags = subprocess.run(
+                ["bash", str(script)], env=env, check=True, capture_output=True, text=True
+            ).stdout.splitlines()
+        plan = launch.build_plan(self.args(*flags))
+        want = {
+            "SGLANG_MODULE_LOAD_WATCH": "1",
+            "SGLANG_CUDA_LOAD_SHIM_PRELOAD": str(shim),
+            "SGLANG_CUDA_LOAD_SHIM_LOG": "/data/out/container-pd-x.cuda-loads",
+            "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+        }
+        for worker in plan["workers"]:
+            for key, value in want.items():
+                self.assertEqual(worker["env"].get(key), value, key)
+            self.assertNotIn("SGLANG_KILL_TREE_GPU_WAIT_S", worker["env"])
+
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"
         prefill, decode = launch.build_plan(self.args())["workers"]
