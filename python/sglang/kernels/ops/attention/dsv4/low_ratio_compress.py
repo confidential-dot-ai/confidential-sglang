@@ -172,7 +172,9 @@ def c2_decode_norm_rope_store(
     num_tokens, fused_dim = kv_input.shape
     head_dim = fused_dim // 2
     if out is None:
-        out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
+        # Zeroed: rows of even positions and padding are never written, and the
+        # index-K branch's wk still multiplies them (their store is suppressed).
+        out = kv_input.new_zeros((num_tokens, head_dim), dtype=torch.bfloat16)
 
     layout = KVLayout.parse(layout)
     module = _jit_c2_module(head_dim, freqs_cis.shape[-1], page_size, layout)
@@ -228,7 +230,9 @@ def c2_prefill_norm_rope_store(
     num_tokens, fused_dim = kv_input.shape
     head_dim = fused_dim // 2
     if out is None:
-        out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
+        # Zeroed: rows of even positions and padding are never written, and the
+        # index-K branch's wk still multiplies them (their store is suppressed).
+        out = kv_input.new_zeros((num_tokens, head_dim), dtype=torch.bfloat16)
 
     layout = KVLayout.parse(layout)
     module = _jit_c2_module(head_dim, freqs_cis.shape[-1], page_size, layout)
