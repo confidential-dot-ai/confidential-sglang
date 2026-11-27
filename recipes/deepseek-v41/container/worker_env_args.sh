@@ -35,6 +35,13 @@ FORWARD=(
     SGLANG_LOG_DISAGG_KV_INDICES
     # How long a stop waits for a process holding a GPU before giving up on it.
     SGLANG_KILL_TREE_GPU_WAIT_S
+    # Test hook: a decode scheduler raises while <dir>/decode-fail.tp<rank> exists.
+    SGLANG_TEST_DECODE_FAIL_DIR
+    # Boot warmups (deepseek_v4_warmup.py), on by default: off for A/B runs.
+    SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS
+    SGLANG_OPT_DSV41_WARM_MOE_TILES
+    SGLANG_OPT_DSV41_WARM_TORCH_OPS
+    SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS
     # Module-load watch (debug_utils/module_load_watch.py) and its C shim.
     SGLANG_MODULE_LOAD_WATCH
     SGLANG_MODULE_LOAD_WATCH_FAIL

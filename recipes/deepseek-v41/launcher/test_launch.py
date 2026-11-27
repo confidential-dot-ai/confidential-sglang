@@ -967,6 +967,8 @@ class TestLaunch(unittest.TestCase):
                 "CUDA_LOAD_SHIM_PATH": str(shim),
                 "OUTPUT_DIR": "/data/out/container-pd-x",
                 "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+                "SGLANG_TEST_DECODE_FAIL_DIR": "/data/out/fail",
+                "SGLANG_OPT_DSV41_WARM_MOE_TILES": "0",
             }
             flags = subprocess.run(
                 ["bash", str(script)], env=env, check=True, capture_output=True, text=True
@@ -977,6 +979,8 @@ class TestLaunch(unittest.TestCase):
             "SGLANG_CUDA_LOAD_SHIM_PRELOAD": str(shim),
             "SGLANG_CUDA_LOAD_SHIM_LOG": "/data/out/container-pd-x.cuda-loads",
             "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+            "SGLANG_TEST_DECODE_FAIL_DIR": "/data/out/fail",
+            "SGLANG_OPT_DSV41_WARM_MOE_TILES": "0",
             # The launcher marks serving after its pair warmup.
             "SGLANG_MODULE_LOAD_WATCH_MARK": "external",
             "SGLANG_MODULE_LOAD_WATCH_DIR": "/dev/shm",
