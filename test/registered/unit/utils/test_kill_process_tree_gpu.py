@@ -141,3 +141,51 @@ def test_kill_process_tree_marks_an_orderly_stop_before_sigterming_gpu_children(
     finally:
         gpu.kill()
         gpu.wait()
+
+
+def test_a_scheduler_that_raised_marks_its_server_and_exits_nonzero(
+    monkeypatch, tmp_path
+):
+    """A1: both decode schedulers raised (a pool check) and the server process
+    kept answering, then exited 0. A scheduler whose loop raised returned
+    normally (exit code 0, which the server's subprocess watchdog skips), and
+    its SIGQUIT to a uvicorn multi-worker server is dropped. It now leaves the
+    server's stop marker first, and exits 1."""
+    import pytest
+
+    from sglang.srt.disaggregation import ced_pair_stop
+    from sglang.srt.managers import scheduler
+    from sglang.srt.utils import pair_progress
+
+    signals = []
+    monkeypatch.setattr(ced_pair_stop, "_marker_dir", lambda: str(tmp_path))
+    parent = type(
+        "Parent",
+        (),
+        {"pid": 4242, "send_signal": lambda self, sig: signals.append(sig)},
+    )()
+    monkeypatch.setattr(pair_progress, "initialize", lambda rank: None)
+    for name in ("load_plugins", "publish", "configure_scheduler_process"):
+        monkeypatch.setattr(scheduler, name, lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, "resolve_spawn_dp_rank", lambda dp_rank: dp_rank)
+    monkeypatch.setattr(scheduler, "spawn_world_rank", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        scheduler.psutil,
+        "Process",
+        lambda: type("P", (), {"parent": lambda s: parent})(),
+    )
+    monkeypatch.setattr(scheduler.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(
+        scheduler, "get_observability", lambda: type("O", (), {"enable_trace": False})
+    )
+
+    def raising_scheduler(*args):
+        raise RuntimeError("pool memory leak detected!")
+
+    monkeypatch.setattr(scheduler, "Scheduler", raising_scheduler)
+    server_args = type("Args", (), {"tp_size": 1})()
+    with pytest.raises(SystemExit) as exited:
+        scheduler.run_scheduler_process(server_args, None, 0, 0, 0, None, None)
+    assert exited.value.code == 1
+    assert signals == [scheduler.signal.SIGQUIT]
+    assert "pool memory leak detected" in ced_pair_stop.read_pair_lost(4242)

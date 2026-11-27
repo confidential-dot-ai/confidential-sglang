@@ -7108,6 +7108,14 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+def _mark_server_stopped(parent_process, reason: str) -> None:
+    """A uvicorn multi-worker server ignores the SIGQUIT: the marker is what
+    fails its /health and makes it exit nonzero (ced_pair_stop)."""
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    ced_pair_stop.mark_pair_lost(parent_process.pid, reason)
+
+
 def _exit_after_quiescing_gpu(signum, _frame, *, exit_process=os._exit) -> None:
     """A scheduler's SIGTERM: unless its server is stopping in order, leave the
     server's stop marker first (the server fails /health and stops, the
@@ -7197,6 +7205,7 @@ def run_scheduler_process(
 
     # Create a scheduler and run the event loop
     scheduler = None
+    failed = False
     try:
         scheduler = Scheduler(server_args, port_args)
         pair_progress.scheduler_ready(scheduler)
@@ -7207,10 +7216,12 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
-    except Exception:
+    except Exception as error:
+        failed = True
         logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
         if scheduler is not None:
             scheduler.dump_requests_before_crash()
+        _mark_server_stopped(parent_process, f"scheduler TP{tp_rank} raised {error!r}")
         parent_process.send_signal(signal.SIGQUIT)
         # Opt-in: SIGKILL the pgroup so sibling ranks don't spew thousands
         # of NCCL/TCPStore tracebacks before they finally die.
@@ -7237,3 +7248,7 @@ def run_scheduler_process(
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()
+    if failed:
+        # The server's subprocess watchdog and the launchers read exit code 0
+        # as a clean shutdown.
+        sys.exit(1)
