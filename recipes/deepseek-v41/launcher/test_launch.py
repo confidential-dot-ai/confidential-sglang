@@ -5,7 +5,9 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -979,6 +981,40 @@ class TestLaunch(unittest.TestCase):
             for key, value in want.items():
                 self.assertEqual(worker["env"].get(key), value, key)
             self.assertNotIn("SGLANG_KILL_TREE_GPU_WAIT_S", worker["env"])
+
+    def _fake_pair(self, script):
+        procs = [
+            ("router", subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])),
+            ("prefill-0", subprocess.Popen([sys.executable, "-c", script])),
+        ]
+        self.addCleanup(lambda: [p.kill() for _, p in procs])
+        return procs
+
+    def test_the_pair_comes_down_on_the_first_worker_exit_of_any_role(self):
+        """Lane boot: both prefill stages exited, and the launcher tore the
+        pair down only 30 s later, on decode's exit: any process of the pair
+        exiting ends the watch at once, naming it."""
+        procs = self._fake_pair("import time; time.sleep(1); raise SystemExit(3)")
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "prefill-0 exited with 3"):
+            launch.watch_pair(procs, interval=0.1)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_worker_whose_scheduler_dies_comes_down_too(self):
+        """A server process can outlive its scheduler for a while (it waits
+        for the tree it kills to be reaped): a watched child exiting is a
+        worker exit."""
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'])\n"
+            "time.sleep(60)\n"
+        )
+        procs = self._fake_pair(script)
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "prefill-0: its process .* exited"):
+            # Every child counts here; the launcher keeps multiprocessing ones.
+            launch.watch_pair(procs, interval=0.1, rescan_s=0.5, keep=lambda pid: True)
+        self.assertLess(time.monotonic() - start, 15)
 
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"

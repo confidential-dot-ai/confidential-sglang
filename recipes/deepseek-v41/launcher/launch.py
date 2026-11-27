@@ -1778,6 +1778,83 @@ def wait_ready(url, processes, timeout, path="/health"):
     raise TimeoutError(f"{url} did not become ready within {timeout}s")
 
 
+def _process_start(pid):
+    """(state, start time) of a live process, or None (gone or a zombie)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rindex(")") + 2 :].split()
+    if fields[0] in ("Z", "X"):
+        return None
+    return int(fields[19])
+
+
+def _spawned_worker(pid):
+    """A multiprocessing child of a server (scheduler, detokenizer, DP
+    controller): long-lived, unlike compiler or tool subprocesses."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"multiprocessing.spawn" in cmdline and b"resource_tracker" not in cmdline
+
+
+def process_descendants(pid, keep=_spawned_worker):
+    """Every live descendant of ``pid`` that ``keep`` accepts: {pid: start time}
+    (the walk goes through the others)."""
+    parents = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        parents[int(entry.name)] = int(stat[stat.rindex(")") + 2 :].split()[1])
+    found, seen, frontier = {}, set(), [pid]
+    while frontier:
+        parent = frontier.pop()
+        for child, ppid in parents.items():
+            if ppid == parent and child not in seen:
+                seen.add(child)
+                frontier.append(child)
+                start = _process_start(child)
+                if start is not None and keep(child):
+                    found[child] = start
+    return found
+
+
+def watch_pair(processes, *, interval=2.0, rescan_s=30.0, keep=_spawned_worker):
+    """Return never: raise as soon as any process of the pair (a worker's
+    server, router, or a worker's scheduler, which can die while its server
+    process lingers) exits, naming it. The caller tears everything down."""
+    children = {}
+    next_scan = 0.0
+    while True:
+        now = time.monotonic()
+        for name, proc in processes:
+            if proc.poll() is not None:
+                message = f"{name} exited with {proc.returncode}; tearing the pair down"
+                print(message, flush=True)
+                raise RuntimeError(message)
+        for (name, pid), start in children.items():
+            if _process_start(pid) != start:
+                message = (
+                    f"{name}: its process {pid} exited (its server is still up); "
+                    "tearing the pair down"
+                )
+                print(message, flush=True)
+                raise RuntimeError(message)
+        if now >= next_scan:
+            # Schedulers spawn after the server: rescan now and then.
+            for name, proc in processes:
+                for pid, start in process_descendants(proc.pid, keep).items():
+                    children.setdefault((name, pid), start)
+            next_scan = now + rescan_s
+        time.sleep(interval)
+
+
 def owned_cleanup_pids(processes, gpus, resident_engram_pid):
     """Resolve exact scheduler PIDs on the assigned GPUs and our direct children."""
     parents = {proc.pid for _, proc in processes if proc.poll() is None}
@@ -1904,11 +1981,7 @@ def serve(args, plan):
             f"PD smoke passed: {plan['router']['url']}/v1 (model dsv41). Performance remains unqualified.",
             flush=True,
         )
-        while True:
-            for name, proc in processes:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"{name} exited with {proc.returncode}")
-            time.sleep(2)
+        watch_pair(processes)
     finally:
         # Signal only verified exact PIDs, including orphaned GPU schedulers.
         gpus, _ = validate(args)
