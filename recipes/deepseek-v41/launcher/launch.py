@@ -17,7 +17,6 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -1826,16 +1825,13 @@ def process_descendants(pid, keep=_spawned_worker):
     return found
 
 
-def _health_status(url, timeout=2.0):
-    """A worker's /health status code, or None if it did not answer in time (a
-    busy worker; not a verdict)."""
-    try:
-        with urllib.request.urlopen(url + "/health", timeout=timeout) as response:
-            return response.status
-    except urllib.error.HTTPError as error:
-        return error.code
-    except OSError:
-        return None
+def pair_lost_marker(server_pid):
+    """The file a worker's scheduler leaves when it finds the CED pair lost (it
+    must match sglang.srt.disaggregation.ced_pair_stop.marker_path). Unlike a
+    503 from /health, which also means a health check that did not finish in
+    time under load, it means only that."""
+    base = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
+    return os.path.join(base, f"sglang-ced-pair-lost-{server_pid}")
 
 
 def watch_pair(
@@ -1844,24 +1840,26 @@ def watch_pair(
     interval=2.0,
     rescan_s=30.0,
     keep=_spawned_worker,
-    health_urls=(),
-    health=_health_status,
+    marker_names=(),
+    rounds=None,
 ):
-    """Return never: raise as soon as any process of the pair (a worker's
-    server, router, or a worker's scheduler, which can die while its server
-    process lingers) exits, or a worker's /health answers 503 twice in a row
-    (a worker that lost its CED pair answers 503 the moment it finds out,
-    seconds before it exits), naming it. The caller tears everything down,
-    the router first."""
+    """Return never (or after ``rounds``, tests): raise as soon as any process of
+    the pair (a worker's server, router, or a worker's scheduler, which can die
+    while its server process lingers) exits, or a worker reports its CED pair
+    lost (its pair-lost marker, written the moment a scheduler finds out,
+    seconds before anything exits), naming it. A 503 from /health is not
+    enough: it also means a health check that did not finish in time under
+    load. The caller tears everything down, the router first."""
     children = {}
-    unhealthy = {name: 0 for name, _ in health_urls}
+    servers = {proc.pid: name for name, proc in processes if name in marker_names}
     next_scan = 0.0
-    while True:
+    while rounds is None or rounds > 0:
+        if rounds is not None:
+            rounds -= 1
         now = time.monotonic()
-        for name, url in health_urls:
-            unhealthy[name] = unhealthy[name] + 1 if health(url) == 503 else 0
-            if unhealthy[name] >= 2:
-                message = f"{name} /health answers 503 (pair lost); tearing the pair down"
+        for pid, name in servers.items():
+            if os.path.exists(pair_lost_marker(pid)):
+                message = f"{name} reports its CED pair lost; tearing the pair down"
                 print(message, flush=True)
                 raise RuntimeError(message)
         for name, proc in processes:
@@ -2097,8 +2095,7 @@ def serve(args, plan):
             flush=True,
         )
         watch_pair(
-            processes,
-            health_urls=[(worker["name"], worker["url"]) for worker in plan["workers"]],
+            processes, marker_names=[worker["name"] for worker in plan["workers"]]
         )
     finally:
         # Signal only verified exact PIDs, including orphaned GPU schedulers.

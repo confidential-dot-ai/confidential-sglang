@@ -1018,20 +1018,38 @@ class TestLaunch(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 15)
 
     def test_a_worker_reporting_its_pair_lost_ends_the_watch(self):
-        """Lane 9: the workers answered /health 503 for 13 s before any process
-        exited, while the router still answered 200. Two 503s in a row from any
-        worker end the watch (one timeout or one 503 do not)."""
+        """Lane 9: the workers reported the lost pair 13 s before any process
+        exited. The watch ends on a worker's pair-lost marker, but never on its
+        /health answering 503, which also happens when the health check's
+        generation does not finish in time under load: here a worker answering
+        503 on every /health for many rounds does not end it."""
+        import http.server
+        import threading
+
+        from sglang.srt.disaggregation import ced_pair_stop
+
+        class Unhealthy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(503)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Unhealthy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
         procs = self._fake_pair("import time; time.sleep(60)")
-        answers = {"prefill-0": iter([200, None, 503, 200, 503, 503])}
-
-        def health(url):
-            return next(answers[url])
-
-        with self.assertRaisesRegex(RuntimeError, "prefill-0 /health answers 503"):
-            launch.watch_pair(
-                procs, interval=0.01, health_urls=[("prefill-0", "prefill-0")], health=health
-            )
-        self.assertEqual(list(answers["prefill-0"]), [])  # stopped at the 2nd in a row
+        worker = procs[1][1]
+        marker = launch.pair_lost_marker(worker.pid)
+        self.assertEqual(marker, ced_pair_stop.marker_path(worker.pid))
+        self.addCleanup(lambda: os.path.exists(marker) and os.unlink(marker))
+        # A generic 503: the worker's /health keeps failing; the watch goes on.
+        launch.watch_pair(procs, interval=0.01, marker_names=["prefill-0"], rounds=50)
+        with open(marker, "w") as f:
+            f.write("side link rank 0: rank 2 exited\n")
+        with self.assertRaisesRegex(RuntimeError, "prefill-0 reports its CED pair lost"):
+            launch.watch_pair(procs, interval=0.01, marker_names=["prefill-0"], rounds=5)
 
     def test_teardown_stops_the_router_first_and_never_kills_a_gpu_process(self):
         """The router goes first, so it stops answering for a dead pair; every
