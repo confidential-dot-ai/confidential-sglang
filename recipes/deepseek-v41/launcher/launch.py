@@ -1864,6 +1864,21 @@ def write_serving_marks(workers, directory):
     print(f"Serving marks written in {directory}", flush=True)
 
 
+# What the container healthcheck waits for: present only while the pair serves.
+READY_FILE = "ready.json"
+
+
+def write_ready(output_dir, *, router_url):
+    """Mark the pair ready: after the routed smoke, the pair warmup and the
+    serving marks, so no request arrives before the warmup is over."""
+    path = output_dir / READY_FILE
+    temp = path.with_suffix(".tmp")
+    ready = dict(router=router_url, launcher_pid=os.getpid(), time=time.time())
+    temp.write_text(json.dumps(ready) + "\n")
+    temp.replace(path)
+    print(f"Ready: {path}", flush=True)
+
+
 def wait_ready(url, processes, timeout, path="/health"):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -2229,6 +2244,9 @@ def raise_open_file_limit():
 def serve(args, plan):
     processes, logs = [], []
     print(f"Open-file limit: {raise_open_file_limit()}", flush=True)
+    (args.output_dir / READY_FILE).unlink(missing_ok=True)
+    for path in clear_stale_pair_lost_markers():
+        print(f"Removed stale pair-lost marker {path}", flush=True)
 
     tearing_down = False
 
@@ -2314,6 +2332,7 @@ def serve(args, plan):
             )
         if args.serving_mark_dir is not None:
             write_serving_marks(plan["workers"], args.serving_mark_dir)
+        write_ready(args.output_dir, router_url=plan["router"]["url"])
         print(
             f"PD smoke passed: {plan['router']['url']}/v1 (model dsv41). Performance remains unqualified.",
             flush=True,
@@ -2322,6 +2341,7 @@ def serve(args, plan):
             processes, marker_names=[worker["name"] for worker in plan["workers"]]
         )
     finally:
+        (args.output_dir / READY_FILE).unlink(missing_ok=True)
         tearing_down = True
         # Signal only verified exact PIDs, including orphaned GPU schedulers.
         gpus, _ = validate(args)

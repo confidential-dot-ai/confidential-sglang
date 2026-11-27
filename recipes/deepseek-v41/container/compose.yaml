@@ -113,8 +113,9 @@ services:
     restart: "no"
     stop_grace_period: 3m
     healthcheck:
-      # The launcher writes smoke.json after a real routed completion succeeds.
-      test: [CMD-SHELL, 'test -s "$$(cat /tmp/output-dir)/smoke.json" && curl -sf -o /dev/null http://127.0.0.1:$$PORT/readiness']
+      # The launcher writes ready.json after the routed smoke, the pair warmup and
+      # the serving marks, and removes it when the pair comes down.
+      test: [CMD-SHELL, 'test -s "$$(cat /tmp/output-dir)/ready.json" && curl -sf -o /dev/null http://127.0.0.1:$$PORT/readiness']
       interval: 30s
       start_period: 60m
       start_interval: 15s

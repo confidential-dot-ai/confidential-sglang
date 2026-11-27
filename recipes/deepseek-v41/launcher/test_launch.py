@@ -1020,6 +1020,69 @@ class TestLaunch(unittest.TestCase):
             launch.watch_pair(procs, interval=0.1, rescan_s=0.5, keep=lambda pid: True)
         self.assertLess(time.monotonic() - start, 15)
 
+    def test_the_pair_reads_ready_only_after_its_warmup_and_until_it_comes_down(self):
+        """Lane 10: the compose healthcheck went healthy during the pair warmup,
+        about 80 s before the serving marks. ready.json, which the healthcheck
+        requires, appears only after the smoke, the warmup and the marks, and
+        is gone when the pair comes down; one left by an earlier run is removed
+        before any worker starts, along with dead servers' pair-lost markers."""
+        import contextlib
+        import io
+
+        events = []
+        with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as shm:
+            out, shm = Path(out), Path(shm)
+            ready = out / launch.READY_FILE
+            ready.write_text("{}\n")
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            stale = shm / f"sglang-ced-pair-lost-{dead.pid}"
+            live = shm / f"sglang-ced-pair-lost-{os.getpid()}"
+            stale.write_text("old\n")
+            live.write_text("another pair\n")
+
+            def popen(command, **kwargs):
+                events.append(("start", ready.exists(), stale.exists()))
+                return Mock(pid=os.getpid(), poll=Mock(return_value=None))
+
+            def urlopen(request, timeout):
+                body = b'{"choices": [{"text": "Paris"}]}'
+                return contextlib.nullcontext(io.BytesIO(body))
+
+            def record(name):
+                return lambda *args, **kwargs: events.append((name, ready.exists()))
+
+            args = self.args(
+                "--output-dir", str(out), "--serving-mark-dir", str(out / "marks"),
+                "--pair-warmup", "on",
+            )
+            plan = launch.build_plan(args)
+            self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+            with (
+                patch.object(launch.subprocess, "Popen", side_effect=popen),
+                patch.object(launch, "wait_ready"),
+                patch.object(launch.urllib.request, "urlopen", side_effect=urlopen),
+                patch.object(launch, "pair_warmup", side_effect=record("warmup")),
+                patch.object(launch, "watch_pair", side_effect=record("watch")),
+                patch.object(launch, "teardown", side_effect=record("teardown")),
+                patch.object(launch, "validate", return_value=("0,1,2,3", None)),
+                patch.object(
+                    launch, "pair_lost_marker",
+                    side_effect=lambda pid: str(shm / f"sglang-ced-pair-lost-{pid}"),
+                ),
+            ):
+                launch.serve(args, plan)
+            self.assertFalse(stale.exists())
+            self.assertTrue(live.exists())
+            self.assertFalse(ready.exists())
+            self.assertTrue((out / "marks").is_dir())
+        starts = [event for event in events if event[0] == "start"]
+        self.assertEqual(len(starts), len(plan["workers"]) + 1)
+        self.assertEqual(set(starts), {("start", False, False)})
+        self.assertEqual(
+            events[len(starts):], [("warmup", False), ("watch", True), ("teardown", False)]
+        )
+
     def test_a_worker_reporting_its_pair_lost_ends_the_watch(self):
         """Lane 9: the workers reported the lost pair 13 s before any process
         exited. The watch ends on a worker's pair-lost marker, but never on its

@@ -54,7 +54,7 @@ pd)
     fi
     export PYTHON=python
     export OUTPUT_DIR="${OUTPUT_DIR:-${OUTPUT_ROOT:-/data/dsv41-bringup/recipes}/container-pd-$(date -u +%Y%m%dT%H%M%SZ)}"
-    # For the compose healthcheck, which finds smoke.json there.
+    # For the compose healthcheck, which finds ready.json there.
     echo "$OUTPUT_DIR" > /tmp/output-dir
     # The launcher drops SGLANG_* from the worker env: knobs (and, with
     # CUDA_LOAD_SHIM=1, the module-load watch) go as --prefill-env/--decode-env.
