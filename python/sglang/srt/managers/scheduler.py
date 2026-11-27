@@ -19,6 +19,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -7176,22 +7177,56 @@ def _exit_after_quiescing_gpu(signum, _frame, *, exit_process=os._exit) -> None:
     still tearing down after the exit lingers; the launcher waits for it."""
     from sglang.srt.disaggregation import ced_pair_stop
 
-    # A no-op in the server's orderly stop; any other SIGTERM means this rank
-    # is going while the server still serves.
-    ced_pair_stop.mark_pair_lost(
-        os.getppid(), f"scheduler pid {os.getpid()} received signal {signum}"
-    )
-    logger.warning("Scheduler received SIGTERM; quiescing the GPU and exiting")
-    started = time.monotonic()
-    drained = ced_pair_stop.quiesce_gpu()
-    logger.warning(
-        "Scheduler: GPU work %s after %.1f s; exiting with %d",
-        "drained" if drained else "still running",
-        time.monotonic() - started,
-        128 + signum,
-    )
-    logging.shutdown()
-    exit_process(128 + signum)
+    # Runs on the main thread and on the wakeup thread: whichever comes second
+    # returns, never waits (the main thread may hold a logging lock here).
+    if not _SIGTERM_EXIT.acquire(blocking=False):
+        return
+    try:
+        # A no-op in the server's orderly stop; any other SIGTERM means this
+        # rank is going while the server still serves.
+        ced_pair_stop.mark_pair_lost(
+            os.getppid(), f"scheduler pid {os.getpid()} received signal {signum}"
+        )
+        logger.warning("Scheduler received SIGTERM; quiescing the GPU and exiting")
+        started = time.monotonic()
+        drained = ced_pair_stop.quiesce_gpu()
+        logger.warning(
+            "Scheduler: GPU work %s after %.1f s; exiting with %d",
+            "drained" if drained else "still running",
+            time.monotonic() - started,
+            128 + signum,
+        )
+        logging.shutdown()
+        exit_process(128 + signum)
+    finally:
+        _SIGTERM_EXIT.release()
+
+
+_SIGTERM_EXIT = threading.Lock()
+
+
+def _install_sigterm_exit() -> None:
+    """SIGTERM exits within about a second even when the main thread is blocked
+    in a C call (a TP collective whose peer is gone), where Python would never
+    run the handler: the C-level handler writes the signal to the wakeup fd at
+    once, and a thread reading it runs the exit. Main thread only."""
+    signal.signal(signal.SIGTERM, _exit_after_quiescing_gpu)
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    signal.set_wakeup_fd(write_fd, warn_on_full_buffer=False)
+    threading.Thread(
+        target=_exit_on_sigterm_wakeups,
+        kwargs={"read_fd": read_fd},
+        name="scheduler-sigterm",
+        daemon=True,
+    ).start()
+
+
+def _exit_on_sigterm_wakeups(*, read_fd: int) -> None:
+    # One byte per caught signal (any with a Python handler), in arrival order.
+    while data := os.read(read_fd, 64):
+        if signal.SIGTERM in data:
+            _exit_after_quiescing_gpu(signal.SIGTERM, None)
 
 
 def run_scheduler_process(
@@ -7235,7 +7270,7 @@ def run_scheduler_process(
     parent_process = psutil.Process().parent()
     # A SIGTERM (kill_process_tree stopping a straggler that holds the GPU)
     # lets this process's queued GPU work finish, bounded, before it exits.
-    signal.signal(signal.SIGTERM, _exit_after_quiescing_gpu)
+    _install_sigterm_exit()
 
     # Set up tracing
     if get_observability().enable_trace:

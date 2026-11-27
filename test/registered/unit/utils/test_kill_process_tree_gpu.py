@@ -6,6 +6,7 @@ SIGTERM and a bounded wait (and stays if it does not exit); every other child
 is SIGKILLed as before. A scheduler's SIGTERM lets its GPU work finish first."""
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -206,3 +207,42 @@ def test_a_scheduler_that_raised_marks_its_server_and_exits_nonzero(
     assert exited.value.code == 1
     assert signals == [scheduler.signal.SIGQUIT]
     assert "pool memory leak detected" in ced_pair_stop.read_pair_lost(4242)
+
+
+_BLOCKED_RANK = """
+import ctypes, sys
+from sglang.srt.disaggregation import ced_pair_stop
+ced_pair_stop._marker_dir = lambda: sys.argv[1]
+from sglang.srt.managers import scheduler
+scheduler._install_sigterm_exit()
+libc = ctypes.CDLL(None)
+mutex, cond = ctypes.create_string_buffer(64), ctypes.create_string_buffer(64)
+libc.pthread_mutex_lock(mutex)
+print("blocked", flush=True)
+# Like a collective waiting on a gone peer: in C with the GIL released, and
+# never returning on a signal, so Python never runs its handler here.
+libc.pthread_cond_wait(cond, mutex)
+"""
+
+
+def test_a_scheduler_blocked_in_a_c_call_still_exits_on_sigterm(tmp_path):
+    """A decode TP rank whose main thread waited in a collective on a TP peer
+    that had left never ran its Python SIGTERM handler and lingered until the
+    30 s kill_process_tree bound. SIGTERM must end a rank blocked in C within
+    seconds, with the server's stop marker written first."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", _BLOCKED_RANK, str(tmp_path)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "blocked"
+        time.sleep(0.5)
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(timeout=10) == 128 + signal.SIGTERM
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    marker = tmp_path / f"sglang-ced-pair-lost-{os.getpid()}"
+    assert "received signal 15" in marker.read_text()
