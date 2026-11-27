@@ -1090,6 +1090,43 @@ class TestLaunch(unittest.TestCase):
         self.assertIsNotNone(router.poll())
         self.assertIsNone(gpu.poll())  # left running, not killed
 
+    def test_teardown_logs_each_exit_code_once_and_a_lost_pair_is_logged_once(self):
+        """Lane 11: the decode-death teardown logged "reports its CED pair lost"
+        twice (the watch, then main reprinting the error) and no child's exit
+        code, so exit code 3 could not be confirmed. Teardown logs each child's
+        exit code once however often it polls; the watch's error is a PairDown,
+        which main does not print again."""
+        import contextlib
+        import io
+
+        server = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
+        router = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        procs = [("router", router), ("prefill-0", server)]
+        self.addCleanup(lambda: [p.kill() for _, p in procs])
+        server.wait()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.teardown(
+                procs,
+                owned_pids=lambda: set(),
+                gpu_pids=lambda: set(),
+                other_wait_s=0.2,
+                poll_s=0.05,
+            )
+            launch.teardown(
+                procs, owned_pids=lambda: set(), gpu_pids=lambda: set(), poll_s=0.05
+            )
+        text = out.getvalue()
+        self.assertEqual(text.count(f"prefill-0 (pid {server.pid}) exited with 3"), 1)
+        self.assertEqual(text.count(f"router (pid {router.pid}) exited with"), 1)
+        self.assertTrue(issubclass(launch.PairDown, RuntimeError))
+        with (
+            patch.object(launch, "build_plan", side_effect=launch.PairDown("lost")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(launch.main(["--model", "/missing/checkpoint"]), 1)
+        self.assertEqual(err.getvalue(), "")
+
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"
         prefill, decode = launch.build_plan(self.args())["workers"]

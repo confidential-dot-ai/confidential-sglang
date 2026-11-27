@@ -1834,6 +1834,24 @@ def pair_lost_marker(server_pid):
     return os.path.join(base, f"sglang-ced-pair-lost-{server_pid}")
 
 
+def clear_stale_pair_lost_markers():
+    """Remove the pair-lost markers of processes that are gone, so a later server
+    that reuses the pid is not read as lost. A live pid's marker may belong to
+    another pair on this host; each server also clears its own pid's at start."""
+    removed = []
+    for path in sorted(Path(pair_lost_marker(0)).parent.glob("sglang-ced-pair-lost-*")):
+        pid = path.name.rsplit("-", 1)[1]
+        if pid.isdigit() and _process_start(int(pid)) is not None:
+            continue
+        path.unlink(missing_ok=True)
+        removed.append(path)
+    return removed
+
+
+class PairDown(RuntimeError):
+    """The pair is coming down; the message is already logged."""
+
+
 def watch_pair(
     processes,
     *,
@@ -1861,12 +1879,12 @@ def watch_pair(
             if os.path.exists(pair_lost_marker(pid)):
                 message = f"{name} reports its CED pair lost; tearing the pair down"
                 print(message, flush=True)
-                raise RuntimeError(message)
+                raise PairDown(message)
         for name, proc in processes:
             if proc.poll() is not None:
                 message = f"{name} exited with {proc.returncode}; tearing the pair down"
                 print(message, flush=True)
-                raise RuntimeError(message)
+                raise PairDown(message)
         for (name, pid), start in children.items():
             if _process_start(pid) != start:
                 message = (
@@ -1874,7 +1892,7 @@ def watch_pair(
                     "tearing the pair down"
                 )
                 print(message, flush=True)
-                raise RuntimeError(message)
+                raise PairDown(message)
         if now >= next_scan:
             # Schedulers spawn after the server: rescan now and then.
             for name, proc in processes:
@@ -1911,6 +1929,10 @@ def gpu_compute_pids(gpus):
     }
 
 
+# Children whose exit code teardown has logged.
+_EXITS_LOGGED = set()
+
+
 def teardown(
     processes,
     *,
@@ -1935,6 +1957,14 @@ def teardown(
         except ProcessLookupError:
             pass
 
+    def reap():
+        """Reap our children, logging each one's exit code once per process,
+        across teardown calls (3: its CED pair was lost)."""
+        for name, proc in processes:
+            if proc.poll() is not None and proc.pid not in _EXITS_LOGGED:
+                _EXITS_LOGGED.add(proc.pid)
+                print(f"{name} (pid {proc.pid}) exited with {proc.returncode}", flush=True)
+
     for name, proc in processes:
         if name == "router" and proc.poll() is None:
             print("Stopping the router first", flush=True)
@@ -1943,13 +1973,14 @@ def teardown(
                 proc.wait(timeout=router_wait_s)
             except subprocess.TimeoutExpired:
                 signal_pid(proc.pid, signal.SIGKILL)  # no GPU context
+                proc.wait()
+    reap()
     owned = set(owned_pids())
     for pid in owned:
         signal_pid(pid, signal.SIGTERM)
     start = time.monotonic()
     while True:
-        for _, proc in processes:
-            proc.poll()  # reap our children
+        reap()
         alive = {pid for pid in owned if _process_start(pid) is not None}
         if not alive:
             return
@@ -1960,6 +1991,8 @@ def teardown(
         time.sleep(poll_s)
     for pid in alive - holding:
         signal_pid(pid, signal.SIGKILL)
+    time.sleep(poll_s)
+    reap()
     if holding:
         print(
             f"Processes {sorted(holding)} still hold a GPU {gpu_wait_s:.0f} s after "
@@ -2021,7 +2054,13 @@ def serve(args, plan):
     processes, logs = [], []
     print(f"Open-file limit: {raise_open_file_limit()}", flush=True)
 
+    tearing_down = False
+
     def stop(_signum, _frame):
+        # Once teardown runs, another SIGTERM (docker stop) must not cut it short.
+        if tearing_down:
+            print("SIGTERM during teardown; finishing it", flush=True)
+            return
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
@@ -2098,6 +2137,7 @@ def serve(args, plan):
             processes, marker_names=[worker["name"] for worker in plan["workers"]]
         )
     finally:
+        tearing_down = True
         # Signal only verified exact PIDs, including orphaned GPU schedulers.
         gpus, _ = validate(args)
         teardown(
@@ -2142,6 +2182,8 @@ def main(argv=None):
         return 0
     except KeyboardInterrupt:
         return 130
+    except PairDown:
+        return 1  # logged when it was found
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
