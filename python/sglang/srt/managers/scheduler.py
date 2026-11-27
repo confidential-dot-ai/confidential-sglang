@@ -630,6 +630,7 @@ class Scheduler(
 
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
+        self.init_live_row_gemm_warmup()
 
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
@@ -2568,6 +2569,23 @@ class Scheduler(
                 raise TypeError(
                     f"Unsupported tokenized request type: {type(tokenized_req).__name__}"
                 )
+
+    def init_live_row_gemm_warmup(self) -> None:
+        """DeepSeek-V4.1: run the GEMMs eager breaks issue at the live row count
+        at every M a batch can have, so cuBLASLt loads its kernels now."""
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+        from sglang.srt.models.deepseek_v4_warmup import warm_live_row_gemms
+
+        model = self.tp_worker.model_runner.model
+        if not envs.SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS.get() or not isinstance(
+            model, DeepseekV4ForCausalLM
+        ):
+            return
+        max_rows = envs.SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS.get()
+        if max_rows <= 0:
+            chunk = self.server_args.chunked_prefill_size
+            max_rows = chunk if chunk is not None and chunk > 0 else 8192
+        warm_live_row_gemms(model, max_rows=max_rows, device=self.device)
 
     def init_module_load_watch(self) -> None:
         """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""

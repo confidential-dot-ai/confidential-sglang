@@ -2168,6 +2168,11 @@ class Envs:
     # leave an unset prefill max_seq_len uncapped. Not validated with bounded SWA replay;
     # ignored under context parallelism.
     SGLANG_OPT_DSV41_PREFILL_GRAPH_EAGER_INDEXER = EnvBool(False)
+    # DeepSeek-V4.1 boot: run the low-ratio source projections (the GEMMs eager
+    # breaks issue at the live row count) at every M from 1 to MAX_ROWS (0: the
+    # chunked-prefill size), so cuBLASLt loads every kernel they can pick first.
+    SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS = EnvBool(True)
+    SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS = EnvInt(0)
     # DeepSeek-V4.1 CED split for PD (set on both workers): prefill builds and runs
     # only the encoder layers (through the last kv_source layer) and hands their KV
     # plus a wider SWA window to decode; decode replays each prompt's tail through
