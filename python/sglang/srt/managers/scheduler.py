@@ -2571,8 +2571,11 @@ class Scheduler(
                 )
 
     def init_live_row_gemm_warmup(self) -> None:
-        """DeepSeek-V4.1: run the GEMMs eager breaks issue at the live row count
-        at every M a batch can have, so cuBLASLt loads its kernels now."""
+        """DeepSeek-V4.1: run the GEMMs eager paths issue at the live row count
+        at every M a batch can have, so cuBLASLt loads its kernels now: the
+        low-ratio projections, then every noted eager GEMM shape
+        (layers/eager_gemm_shapes.py); a shape first noted later is swept then."""
+        from sglang.srt.layers import eager_gemm_shapes
         from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
         from sglang.srt.models.deepseek_v4_warmup import warm_live_row_gemms
 
@@ -2580,12 +2583,22 @@ class Scheduler(
         if not envs.SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS.get() or not isinstance(
             model, DeepseekV4ForCausalLM
         ):
+            eager_gemm_shapes.stop()
             return
         max_rows = envs.SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS.get()
         if max_rows <= 0:
             chunk = self.server_args.chunked_prefill_size
             max_rows = chunk if chunk is not None and chunk > 0 else 8192
-        warm_live_row_gemms(model, max_rows=max_rows, device=self.device)
+        with eager_gemm_shapes.covering(max_rows):
+            warm_live_row_gemms(model, max_rows=max_rows, device=self.device)
+        start = time.monotonic()
+        calls = eager_gemm_shapes.start_sweeping(max_rows=max_rows)
+        torch.cuda.synchronize(self.device)
+        logger.info(
+            "Eager GEMM warmup: %d GEMMs over the shapes noted at boot, %.1f s",
+            calls,
+            time.monotonic() - start,
+        )
 
     def init_module_load_watch(self) -> None:
         """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""

@@ -79,3 +79,55 @@ def test_each_distinct_projection_set_runs_at_every_row_count(monkeypatch):
     assert [c[-1] for c in calls if c[0] == "queries"] == every + every
     assert [c[-1] for c in calls if c[0] == "wk"] == every  # only the layer owning k
     assert n == 40 * (1 + 3) + 40 + 40 * 2
+
+
+def test_every_eager_gemm_shape_is_swept_at_every_row_count(monkeypatch, caplog):
+    """Lane 10: cuBLASLt loaded kernels after the serving mark for eager GEMM
+    shapes the low-ratio sweep never ran. Every shape a call site notes is
+    swept at every M once: the boot's shapes when sweeping starts, a later one
+    at its first note, one the low-ratio warmup covered never again. After the
+    serving mark a GEMM at an unswept M logs its stack once; a sweep's own GEMMs
+    never log."""
+    from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+    from sglang.srt.layers import eager_gemm_shapes as shapes
+
+    monkeypatch.setattr(shapes, "_shapes", shapes._Shapes())
+    monkeypatch.setattr(shapes, "active", True)
+    runs = []
+
+    def bf16(*shape):
+        return torch.randn(*shape).to(torch.bfloat16)
+
+    def gemm(cols, *, m):
+        w = bf16(3, cols)
+
+        def run(rows):
+            runs.append((cols, rows.shape[0]))
+            return linear_bf16_fp32(rows, w)
+
+        shapes.note("site", bf16(m, cols), w, run)
+
+    gemm(8, m=2)  # noted while the server boots
+    gemm(16, m=3)
+    with shapes.covering(6):
+        linear_bf16_fp32(bf16(4, 24), bf16(5, 24))
+    assert runs == []
+    assert shapes.start_sweeping(max_rows=6) == 12
+    assert sorted(runs) == [(8, m) for m in range(1, 7)] + [
+        (16, m) for m in range(1, 7)
+    ]
+    runs.clear()
+    gemm(32, m=1)  # first noted after boot: swept at once
+    assert runs == [(32, m) for m in range(1, 7)]
+    runs.clear()
+    linear_bf16_fp32(bf16(2, 24), bf16(5, 24))  # covered by the low-ratio warmup
+    gemm(8, m=5)
+    assert runs == []
+    shapes.set_serving()
+    with caplog.at_level("WARNING"):
+        gemm(8, m=6)
+        gemm(8, m=7)
+        gemm(8, m=7)
+    logged = [r.getMessage() for r in caplog.records if "unswept" in r.getMessage()]
+    assert len(logged) == 1 and "M 7 (swept to 6)" in logged[0]
+    assert runs == []

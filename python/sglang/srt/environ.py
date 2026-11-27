@@ -2169,7 +2169,8 @@ class Envs:
     # ignored under context parallelism.
     SGLANG_OPT_DSV41_PREFILL_GRAPH_EAGER_INDEXER = EnvBool(False)
     # DeepSeek-V4.1 boot: run the low-ratio source projections (the GEMMs eager
-    # breaks issue at the live row count) at every M from 1 to MAX_ROWS (0: the
+    # breaks issue at the live row count), then every eager GEMM shape noted in
+    # layers/eager_gemm_shapes.py, at every M from 1 to MAX_ROWS (0: the
     # chunked-prefill size), so cuBLASLt loads every kernel they can pick first.
     SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS = EnvBool(True)
     SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS = EnvInt(0)

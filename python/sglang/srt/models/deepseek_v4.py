@@ -70,6 +70,7 @@ from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.layers import eager_gemm_shapes
 from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
@@ -518,6 +519,10 @@ def _wo_a_bf16_bmm_token_major(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Ten
     )
     # The strided destination keeps the einsum reduction while producing the
     # layout wo_b consumes; draft warmup/capture can enter with grad enabled.
+    if eager_gemm_shapes.active:
+        eager_gemm_shapes.note(
+            "wo_a_bmm", o, wo_a, lambda rows: _wo_a_bf16_bmm_token_major(rows, wo_a)
+        )
     with torch.no_grad():
         torch.bmm(o.transpose(0, 1), wo_a.transpose(1, 2), out=result.transpose(0, 1))
     return result
@@ -625,6 +630,13 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if eager_gemm_shapes.active:
+        eager_gemm_shapes.note(
+            "wo_a_einsum",
+            o,
+            wo_a,
+            lambda rows: torch.einsum("tgd,grd->tgr", rows, wo_a),
+        )
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
@@ -697,7 +709,7 @@ def hc_head_torch(
     shape, dtype = x.size(), x.dtype
     x = x.flatten(-2).float()
     rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
-    mixes = F.linear(x, hc_fn) * rsqrt
+    mixes = eager_gemm_shapes.linear("hc_head", x, hc_fn) * rsqrt
     pre = torch.sigmoid(mixes * hc_scale + hc_base) + hc_eps
     y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=-2)
     return y.to(dtype)

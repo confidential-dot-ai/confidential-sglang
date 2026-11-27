@@ -146,9 +146,12 @@ class ModuleLoadWatch:
         return self._shim.loaded
 
     def set_serving(self) -> None:
+        from sglang.srt.layers import eager_gemm_shapes
+
         if self.serving:
             return
         self.serving = True
+        eager_gemm_shapes.set_serving()
         threads = ", ".join(
             f"{t.native_id}={t.name}" for t in threading.enumerate() if t.native_id
         )
