@@ -579,6 +579,36 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   identical to no penalty. Tests: `test_penaltylib.py`
   `TestSpeculativeTokenBlock`.
 
+## A room that fails in PD bootstrap fails on decode at once (2026-11-27)
+
+- Seen on lane 12 (about 1 in 2,100 requests): decode sent a room's KV
+  indices, prefill timed the room out 300 s later in `KVPoll.Bootstrapping`
+  ("fail to receive the KV indices"), and decode held the request until the
+  client gave up 10 min later (the recipes set decode's
+  `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` to 1200 s; prefill's bootstrap
+  timeout stays 300 s).
+- `common/conn.py` `update_status` now runs under a status lock, and both
+  `clear()`s pop the room under it (ported from upstream #52976 and the
+  non-PP part of #53037). Unlocked, indices that arrived while the prefill
+  sender was opening the room could have their WaitingForInput overwritten
+  by the sender's Bootstrapping, leaving a room with its indices received to
+  wait out the bootstrap timeout. The lane 12 case fits this (indices sent in
+  the same second prefill opened the room), but the logs cannot confirm it.
+- A prefill bootstrap timeout now goes through `conclude_failure`, which sends
+  the Failed status to decode. Prefill does not know a room's decode until its
+  indices arrive, so mooncake's `bootstrap_failure_targets` adds every live
+  registered decode rank; a decode that does not hold the room drops the
+  status. Other backends keep the local-only failure. Upstream main
+  (2026-11-27) still fails the room on prefill only.
+- `common/index_log.py`: each manager keeps the last index-exchange lines of
+  4096 rooms (prefill: request opened, indices received from which decode rank;
+  decode: indices sent to which prefill rank). They are logged with the
+  prefill bootstrap timeout, with decode's waiting timeout and with every Failed
+  status decode gets from prefill. `SGLANG_LOG_DISAGG_KV_INDICES=1` also logs
+  every line at INFO.
+- Tests: `test_pd_bootstrap_failure.py` (real zmq status socket as the fake
+  decode; opening race replayed deterministically).
+
 ## dsv41-1m-ced: CED-split 1M profile for one 4x B200 pair (2026-11-25)
 
 - `recipes/deepseek-v41/container/dsv41-1m-ced.env` (baked as the launch plan
