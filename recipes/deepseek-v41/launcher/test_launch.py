@@ -1127,6 +1127,59 @@ class TestLaunch(unittest.TestCase):
             self.assertEqual(launch.main(["--model", "/missing/checkpoint"]), 1)
         self.assertEqual(err.getvalue(), "")
 
+    def test_teardown_waits_for_a_prefill_scheduler_that_outlives_its_server(self):
+        """decode-fail.tp0 on 4160d32b69: the launcher (the container's main
+        process) returned while prefill's PP0 scheduler still held its GPU, and
+        no "prefill exited with" line was logged; ending the container then
+        SIGKILLs what still runs. nvidia-smi listed none of the schedulers, so
+        teardown waited only for the servers. A GPU holder left in a worker
+        server's session is now waited for (bounded), and the server's exit code
+        is logged."""
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = os.path.join(tmp, "scheduler.pid")
+            scheduler = (
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "time.sleep(2)"
+            )
+            server_code = (
+                "import os, signal, subprocess, sys, time\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {scheduler!r}])\n"
+                f"open({pid_file!r}, 'w').write(str(child.pid))\n"
+                "signal.signal(signal.SIGTERM, lambda *a: os._exit(3))\n"
+                "time.sleep(60)\n"
+            )
+            decode = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
+            prefill = subprocess.Popen(
+                [sys.executable, "-c", server_code], start_new_session=True
+            )
+            procs = [("decode-0", decode), ("prefill-0", prefill)]
+            self.addCleanup(lambda: [p.kill() for _, p in procs])
+            decode.wait()
+            deadline = time.monotonic() + 10
+            while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.1)
+            scheduler_pid = int(open(pid_file).read())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                launch.teardown(
+                    procs,
+                    owned_pids=lambda: {prefill.pid},
+                    gpu_pids=lambda: set(),
+                    other_wait_s=0.2,
+                    gpu_wait_s=10.0,
+                    poll_s=0.05,
+                    gpu_holder=lambda pid: pid == scheduler_pid,
+                )
+            self.assertIsNone(launch._process_start(scheduler_pid))
+            text = out.getvalue()
+            self.assertIn(f"prefill-0 (pid {prefill.pid}) exited with 3", text)
+            self.assertIn(f"decode-0 (pid {decode.pid}) exited with 3", text)
+
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"
         prefill, decode = launch.build_plan(self.args())["workers"]

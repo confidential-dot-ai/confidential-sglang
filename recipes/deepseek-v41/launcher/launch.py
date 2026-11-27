@@ -1933,6 +1933,40 @@ def gpu_compute_pids(gpus):
 _EXITS_LOGGED = set()
 
 
+def holds_gpu(pid):
+    """Whether ``pid`` has a GPU device open (/dev/nvidia<N>): it may hold a CUDA
+    context. nvidia-smi's compute-app list does not show every such process on
+    these VMs, so teardown checks the descriptors too."""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/dev/nvidia") and target[len("/dev/nvidia") :].isdigit():
+            return True
+    return False
+
+
+def session_members(session_ids):
+    """Live processes in any of these sessions. Each worker server starts its
+    own session, and its schedulers stay in it after the server exits."""
+    members = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            if os.getsid(pid) in session_ids and _process_start(pid) is not None:
+                members.add(pid)
+        except OSError:
+            continue
+    return members
+
+
 def teardown(
     processes,
     *,
@@ -1943,13 +1977,19 @@ def teardown(
     gpu_wait_s=120.0,
     poll_s=0.5,
     kill=os.kill,
+    gpu_holder=holds_gpu,
 ):
     """Stop the pair: the router first (it stops taking requests the moment
     anything is wrong, instead of answering /health 200 for a dead pair), then
     SIGTERM to every owned process. A process still holding a GPU context is
     waited for, up to gpu_wait_s, and never SIGKILLed: SIGKILL of a GPU process
     has left these VMs' driver in NV_ERR_NO_MEMORY. Only processes without one
-    are SIGKILLed, after other_wait_s."""
+    are SIGKILLed, after other_wait_s.
+
+    Every process left in a worker server's session that holds a GPU is waited
+    for too, whether or not nvidia-smi lists it: the launcher is the
+    container's main process, and returning ends the container, whose PID
+    namespace teardown SIGKILLs whatever still runs."""
 
     def signal_pid(pid, sig):
         try:
@@ -1975,16 +2015,25 @@ def teardown(
                 signal_pid(proc.pid, signal.SIGKILL)  # no GPU context
                 proc.wait()
     reap()
-    owned = set(owned_pids())
+    sessions = {proc.pid for name, proc in processes if name != "router"}
+    try:
+        owned = set(owned_pids())
+    except Exception as exc:  # the wait below must still run
+        print(f"Teardown: could not list the GPU processes ({exc})", flush=True)
+        owned = {proc.pid for _, proc in processes if proc.poll() is None}
     for pid in owned:
         signal_pid(pid, signal.SIGTERM)
     start = time.monotonic()
     while True:
         reap()
         alive = {pid for pid in owned if _process_start(pid) is not None}
-        if not alive:
+        # Not signalled (their servers stop them); waited for while on a GPU.
+        on_gpu = {pid for pid in session_members(sessions) - owned if gpu_holder(pid)}
+        if not alive and not on_gpu:
+            reap()
             return
-        holding = alive & gpu_pids()
+        holding = (alive & gpu_pids()) | {pid for pid in alive if gpu_holder(pid)}
+        holding |= on_gpu
         elapsed = time.monotonic() - start
         if (not holding and elapsed >= other_wait_s) or elapsed >= gpu_wait_s:
             break
