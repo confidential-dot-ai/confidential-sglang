@@ -22,7 +22,8 @@ import logging
 import os
 import sys
 import threading
-from typing import Optional
+import time
+from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,35 @@ def clear_pair_lost(server_pid: int) -> None:
             os.unlink(path)
         except FileNotFoundError:
             pass
+
+
+class DecodeFailHook:
+    """Test hook: while <SGLANG_TEST_DECODE_FAIL_DIR>/decode-fail.tp<rank>
+    exists, that decode scheduler raises from its event loop, so a scheduler's
+    death (server marker, /health, exit code) is tested without SIGKILL.
+    Checked at most once a second; nothing when the directory is unset."""
+
+    def __init__(self, *, tp_rank: int, clock: Callable[[], float] = time.monotonic):
+        from sglang.srt.environ import envs
+
+        out = envs.SGLANG_TEST_DECODE_FAIL_DIR.get()
+        self._path = os.path.join(out, f"decode-fail.tp{tp_rank}") if out else None
+        self._tp_rank = tp_rank
+        self._clock = clock
+        self._next_check = 0.0
+
+    def check(self) -> None:
+        if self._path is None:
+            return
+        now = self._clock()
+        if now < self._next_check:
+            return
+        self._next_check = now + 1.0
+        if os.path.exists(self._path):
+            raise RuntimeError(
+                f"decode scheduler TP{self._tp_rank}: failure requested by "
+                f"{self._path} (test hook)"
+            )
 
 
 def quiesce_gpu(timeout_s: float = QUIESCE_S) -> bool:

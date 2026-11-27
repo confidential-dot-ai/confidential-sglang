@@ -459,6 +459,9 @@ class Envs:
     SGLANG_TEST_STUCK_DP_CONTROLLER = EnvFloat(0)
     SGLANG_TEST_STUCK_SCHEDULER_INIT = EnvFloat(0)
     SGLANG_TEST_STUCK_TOKENIZER = EnvFloat(0)
+    # While <dir>/decode-fail.tp<rank> exists, that PD decode scheduler raises
+    # from its event loop (checked at most once a second; unset: never).
+    SGLANG_TEST_DECODE_FAIL_DIR = EnvStr("")
     SGLANG_TEST_CRASH_AFTER_STREAM_OUTPUTS = EnvInt(0)
     SGLANG_TEST_REQUEST_TIME_STATS = EnvBool(False)
     SGLANG_TEST_DISAGG_FAILURE_PROB = EnvFloat(0.0)

@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
+from sglang.srt.disaggregation import ced_pair_stop
 from sglang.srt.disaggregation.ced_boundary import (
     build_ced_boundary_injection,
     ced_boundary_enabled,
@@ -4179,9 +4180,11 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_normal_disagg_decode(self: Scheduler):
         """A normal scheduler loop for decode worker in disaggregation mode."""
 
+        fail_hook = ced_pair_stop.DecodeFailHook(tp_rank=get_parallel().tp_rank)
         while True:
             if self.gracefully_exit:
                 break
+            fail_hook.check()
             self.increment_scheduler_iterations()
 
             # Pending rooms from the prior cycle can overlap request intake and
@@ -4233,9 +4236,11 @@ class SchedulerDisaggregationDecodeMixin:
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        fail_hook = ced_pair_stop.DecodeFailHook(tp_rank=get_parallel().tp_rank)
         while True:
             if self.gracefully_exit:
                 break
+            fail_hook.check()
             self.increment_scheduler_iterations()
 
             # Pending rooms from the prior cycle can overlap request intake and

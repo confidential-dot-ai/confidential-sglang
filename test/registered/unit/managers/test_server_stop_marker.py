@@ -2,6 +2,8 @@
 stop fails /health at once, stops without a drain, and exits nonzero, also
 under uvicorn's multi-worker supervisor (ced_pair_stop's markers)."""
 
+import pytest
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -223,3 +225,24 @@ def test_the_subprocess_watchdog_stops_a_uvicorn_supervisor(monkeypatch, tmp_pat
     assert "scheduler_1 (pid=7) exited with 1" in ced_pair_stop.read_pair_lost(
         os.getpid()
     )
+
+
+def test_the_decode_fail_hook_raises_while_its_file_exists(monkeypatch, tmp_path):
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    now = [100.0]
+    monkeypatch.setenv("SGLANG_TEST_DECODE_FAIL_DIR", str(tmp_path))
+    hook = ced_pair_stop.DecodeFailHook(tp_rank=1, clock=lambda: now[0])
+    hook.check()
+    (tmp_path / "decode-fail.tp0").write_text("")
+    now[0] += 2
+    hook.check()  # another rank's file
+    (tmp_path / "decode-fail.tp1").write_text("")
+    now[0] += 0.5
+    hook.check()  # checked at most once a second
+    now[0] += 1
+    with pytest.raises(RuntimeError, match="TP1"):
+        hook.check()
+
+    monkeypatch.delenv("SGLANG_TEST_DECODE_FAIL_DIR")
+    ced_pair_stop.DecodeFailHook(tp_rank=1).check()
