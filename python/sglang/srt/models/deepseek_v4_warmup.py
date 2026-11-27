@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Iterable, List, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import torch
 
@@ -235,3 +235,59 @@ def _random(rows: int, cols: int, *, dtype: torch.dtype, device) -> torch.Tensor
     if dtype.is_floating_point:
         return torch.randn(rows, cols, device=device).to(dtype)
     return torch.randint(0, 1 << 20, (rows, cols), device=device, dtype=dtype)
+
+
+def hc_mix_row_counts(*, max_rows: int, num_sms: Optional[int]) -> List[int]:
+    """Row counts reaching every mHC mix-stats kernel variant: Triton specializes
+    on a row count of 1 and on divisibility by 16, the path changes at 32 and
+    4096 rows (deepgemm, bf16x3), and the deepgemm path halves its slices past
+    one wave of prenorm blocks (_hc_mix_deepgemm_slices)."""
+    from sglang.kernels.ops.layernorm import mhc as mhc_ops
+
+    counts = {1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1000, 1024}
+    counts.update((4095, 4096, 4097, max_rows - 1, max_rows))
+    if num_sms is not None:
+        wave = (
+            num_sms // mhc_ops._HC_MIX_COMPENSATED_SLICES
+        ) * mhc_ops._HC_PRENORM_BLOCK_M
+        counts.update((wave - 1, wave, wave + 1))
+    return sorted(c for c in counts if 1 <= c <= max_rows)
+
+
+@torch.inference_mode()
+def warm_hc_mix_shapes(model, *, max_rows: int, device) -> int:
+    """Run the mHC mix stats (projection, reduce and Sinkhorn) of the stage's
+    first layer's attention and FFN hyper-connections at every row count of
+    hc_mix_row_counts: lane 10 loaded _hc_mix_reduce_sinkhorn_kernel at the
+    first stable prompt (a boundary post on a prefill shape no warmup ran).
+    Returns how many runs completed."""
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+
+    inner = model.model
+    layer = inner.layers[inner.start_layer]
+    hcs = [hc for hc in (layer.attn_hc, layer.ffn_hc) if hc is not None]
+    if not hcs:
+        return 0
+    num_sms = (
+        torch.cuda.get_device_properties(device).multi_processor_count
+        if torch.device(device).type == "cuda"
+        else None
+    )
+    counts = hc_mix_row_counts(max_rows=max_rows, num_sms=num_sms)
+    cfg = hcs[0].cfg
+    x = torch.randn(max_rows, cfg.mult, cfg.hidden, device=device).to(torch.bfloat16)
+    runs, start = 0, time.monotonic()
+    for hc in hcs:
+        for m in counts:
+            mhc.mix_stats(hc, x[:m])
+            runs += 1
+    del x
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+    logger.info(
+        "DSV4.1 mHC mix warmup: %d row counts x %d hyper-connections, %.1f s",
+        len(counts),
+        len(hcs),
+        time.monotonic() - start,
+    )
+    return runs

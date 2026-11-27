@@ -2578,6 +2578,7 @@ class Scheduler(
         from sglang.srt.layers import eager_gemm_shapes
         from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
         from sglang.srt.models.deepseek_v4_warmup import (
+            warm_hc_mix_shapes,
             warm_live_row_gemms,
             warm_moe_tiles,
             warm_torch_size_classes,
@@ -2607,6 +2608,7 @@ class Scheduler(
             warm_moe_tiles(model, max_rows=max_rows, device=self.device)
         if envs.SGLANG_OPT_DSV41_WARM_TORCH_OPS.get():
             warm_torch_size_classes(device=self.device)
+        warm_hc_mix_shapes(model, max_rows=max_rows, device=self.device)
 
     def init_module_load_watch(self) -> None:
         """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""

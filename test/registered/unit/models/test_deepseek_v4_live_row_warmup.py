@@ -225,3 +225,30 @@ def test_torch_size_class_warmup_sorts_every_length_class_and_row_shape(monkeypa
                 ):
                     assert (dtype, torch.Size([rows, length]), *flags) in sorts
     assert ops > len(sorts)
+
+
+def test_hc_mix_warmup_covers_every_kernel_variant_row_class(monkeypatch):
+    """Lane 10 loaded _hc_mix_reduce_sinkhorn_kernel at the first stable prompt:
+    a prefill row count no warmup ran. The warmup runs the first layer's
+    attention and FFN mix stats at a row count in every variant class: 1, both
+    sides of divisibility by 16, the 32 and 4096 path edges, and the edge where
+    the deepgemm path halves its slices."""
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+
+    counts = deepseek_v4_warmup.hc_mix_row_counts(max_rows=8192, num_sms=148)
+    assert {1, 15, 16, 17, 31, 32, 33, 4095, 4096, 4097, 8191, 8192} <= set(counts)
+    assert {575, 576, 577} <= set(counts)  # 148 // 16 waves of 64-row blocks
+    assert max(deepseek_v4_warmup.hc_mix_row_counts(max_rows=100, num_sms=None)) == 100
+
+    seen = []
+    monkeypatch.setattr(mhc, "mix_stats", lambda hc, x: seen.append((hc, x.shape)))
+    cfg = SimpleNamespace(mult=4, hidden=8)
+    layer = SimpleNamespace(
+        attn_hc=SimpleNamespace(cfg=cfg), ffn_hc=SimpleNamespace(cfg=cfg)
+    )
+    model = SimpleNamespace(model=SimpleNamespace(start_layer=3, layers={3: layer}))
+    runs = deepseek_v4_warmup.warm_hc_mix_shapes(model, max_rows=64, device="cpu")
+    expected = deepseek_v4_warmup.hc_mix_row_counts(max_rows=64, num_sms=None)
+    assert runs == 2 * len(expected)
+    assert [s[0] for _, s in seen] == expected + expected
+    assert all(s[1:] == (4, 8) for _, s in seen)
