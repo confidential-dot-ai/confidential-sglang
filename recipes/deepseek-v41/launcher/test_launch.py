@@ -1180,6 +1180,53 @@ class TestLaunch(unittest.TestCase):
             self.assertIn(f"prefill-0 (pid {prefill.pid}) exited with 3", text)
             self.assertIn(f"decode-0 (pid {decode.pid}) exited with 3", text)
 
+    def test_teardown_gives_a_server_its_grace_after_its_schedulers_exit(self):
+        """decode SIGTERM test on 3c03521948: no "decode exited with" line. A
+        server exits only after its schedulers, and the wait ended the moment
+        the last GPU holder was gone (other_wait_s counted from SIGTERM had long
+        passed), so the server was SIGKILLed just before it would have exited.
+        It now gets other_wait_s from the last GPU holder's exit."""
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = os.path.join(tmp, "scheduler.pid")
+            scheduler = "import time; time.sleep(1.5)"
+            server_code = (
+                "import signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {scheduler!r}])\n"
+                f"open({pid_file!r}, 'w').write(str(child.pid))\n"
+                "child.wait()\n"
+                "time.sleep(0.5)\n"
+                "sys.exit(3)\n"
+            )
+            decode = subprocess.Popen(
+                [sys.executable, "-c", server_code], start_new_session=True
+            )
+            procs = [("decode", decode)]
+            self.addCleanup(lambda: [p.kill() for _, p in procs])
+            deadline = time.monotonic() + 10
+            while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.1)
+            scheduler_pid = int(open(pid_file).read())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                launch.teardown(
+                    procs,
+                    owned_pids=lambda: {decode.pid},
+                    gpu_pids=lambda: set(),
+                    other_wait_s=1.0,
+                    gpu_wait_s=10.0,
+                    poll_s=0.05,
+                    gpu_holder=lambda pid: pid == scheduler_pid,
+                )
+            text = out.getvalue()
+            self.assertIn(f"decode (pid {decode.pid}) exited with 3", text)
+            self.assertIn("every worker process is gone", text)
+
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"
         prefill, decode = launch.build_plan(self.args())["workers"]

@@ -2024,6 +2024,10 @@ def teardown(
     for pid in owned:
         signal_pid(pid, signal.SIGTERM)
     start = time.monotonic()
+    # A server waits for its schedulers and exits after them: it gets
+    # other_wait_s from the last moment anything held a GPU, not from SIGTERM.
+    last_on_gpu = start
+    reported = None
     while True:
         reap()
         alive = {pid for pid in owned if _process_start(pid) is not None}
@@ -2031,11 +2035,27 @@ def teardown(
         on_gpu = {pid for pid in session_members(sessions) - owned if gpu_holder(pid)}
         if not alive and not on_gpu:
             reap()
+            print(
+                f"Teardown: every worker process is gone after "
+                f"{time.monotonic() - start:.1f} s",
+                flush=True,
+            )
             return
         holding = (alive & gpu_pids()) | {pid for pid in alive if gpu_holder(pid)}
         holding |= on_gpu
-        elapsed = time.monotonic() - start
-        if (not holding and elapsed >= other_wait_s) or elapsed >= gpu_wait_s:
+        now = time.monotonic()
+        if holding:
+            last_on_gpu = now
+        if holding != reported:
+            print(
+                f"Teardown at {now - start:.1f} s: waiting for {sorted(alive | on_gpu)}"
+                f", on a GPU: {sorted(holding)}",
+                flush=True,
+            )
+            reported = holding
+        if (not holding and now - last_on_gpu >= other_wait_s) or (
+            now - start >= gpu_wait_s
+        ):
             break
         time.sleep(poll_s)
     for pid in alive - holding:
@@ -2048,6 +2068,9 @@ def teardown(
             "SIGTERM; not killing them",
             flush=True,
         )
+    for name, proc in processes:
+        if proc.poll() is None:
+            print(f"{name} (pid {proc.pid}) still running at teardown's end", flush=True)
 
 
 def owned_cleanup_pids(processes, gpus, resident_engram_pid):
