@@ -319,6 +319,17 @@ class SubprocessWatchdog:
         for proc, name in zip(self._processes, self._names):
             if proc.is_alive() or proc.exitcode == 0:
                 continue
+            from sglang.srt.disaggregation import ced_pair_stop
+
+            if ced_pair_stop.orderly_stop(os.getpid()):
+                # The server is stopping its children itself: no crash path.
+                logger.info(
+                    "Subprocess %s (pid=%d) exited with %s during an orderly stop",
+                    name,
+                    proc.pid,
+                    proc.exitcode,
+                )
+                return True
 
             logger.error(
                 f"Subprocess {name} (pid={proc.pid}) crashed "
@@ -327,8 +338,6 @@ class SubprocessWatchdog:
             )
             # Uvicorn's multi-process supervisor ignores SIGQUIT: the marker
             # stops its tokenizer workers, and the exit deadline stays.
-            from sglang.srt.disaggregation import ced_pair_stop
-
             ced_pair_stop.mark_pair_lost(
                 os.getpid(), f"{name} (pid={proc.pid}) exited with {proc.exitcode}"
             )

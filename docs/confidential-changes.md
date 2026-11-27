@@ -598,7 +598,9 @@ name; the DSV4.1 launcher watches its marker path):
   503 for at least 3 s (a uvicorn worker until its supervisor's SIGTERM, up to
   30 s, so it is not restarted), and exits 3; the server process exits 3 at exit
   whenever its marker is there, also after an orderly stop. A deliberate stop
-  (`docker stop`) still exits 0.
+  (`docker stop`) still exits 0: once the orderly-stop marker is there (the
+  launcher's teardown, or `kill_process_tree` stopping any child), no failure
+  marker is written and the subprocess watchdog stops without the crash path.
 - Tests: `test_kill_process_tree_gpu.py`, `test_server_stop_marker.py`,
   `test_subprocess_watchdog.py`.
 

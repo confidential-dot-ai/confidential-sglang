@@ -42,6 +42,12 @@ def marker_path(server_pid: int) -> str:
 
 
 def mark_pair_lost(server_pid: int, reason: str) -> None:
+    """Leave the server's failure marker, unless the server is in an orderly
+    stop: a child or rank that goes then (SIGTERMed, or failing because a peer
+    already left) is part of that stop, which exits 0."""
+    if orderly_stop(server_pid):
+        logger.info("Server %d is stopping in order; not a failure: %s", server_pid, reason)
+        return
     try:
         with open(marker_path(server_pid), "w") as f:
             f.write(reason[:2000] + "\n")

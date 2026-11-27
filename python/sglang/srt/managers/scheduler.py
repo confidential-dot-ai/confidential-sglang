@@ -7176,12 +7176,11 @@ def _exit_after_quiescing_gpu(signum, _frame, *, exit_process=os._exit) -> None:
     still tearing down after the exit lingers; the launcher waits for it."""
     from sglang.srt.disaggregation import ced_pair_stop
 
-    # SIGTERM from the server's own orderly stop is not a failure; any other
-    # means this rank is going while the server still serves.
-    if not ced_pair_stop.orderly_stop(os.getppid()):
-        ced_pair_stop.mark_pair_lost(
-            os.getppid(), f"scheduler pid {os.getpid()} received signal {signum}"
-        )
+    # A no-op in the server's orderly stop; any other SIGTERM means this rank
+    # is going while the server still serves.
+    ced_pair_stop.mark_pair_lost(
+        os.getppid(), f"scheduler pid {os.getpid()} received signal {signum}"
+    )
     logger.warning("Scheduler received SIGTERM; quiescing the GPU and exiting")
     started = time.monotonic()
     drained = ced_pair_stop.quiesce_gpu()

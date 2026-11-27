@@ -174,11 +174,11 @@ def kill_process_tree(
 
     children = [child for child in children if child.pid != skip_pid]
     gpu_children = [child for child in children if holds_gpu(child.pid)]
-    if gpu_children:
+    if children:
         from sglang.srt.disaggregation import ced_pair_stop
 
-        # The schedulers this SIGTERMs are part of an orderly stop: they must
-        # not mark their server failed (a deliberate docker stop exits 0).
+        # Every child this stops is part of an orderly stop: neither a scheduler
+        # nor the server's subprocess watchdog may mark the server failed.
         ced_pair_stop.mark_orderly_stop(parent_pid)
     _stop_gpu_children(gpu_children)
     killed = []

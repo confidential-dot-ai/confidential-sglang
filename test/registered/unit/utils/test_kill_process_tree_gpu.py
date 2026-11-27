@@ -143,6 +143,23 @@ def test_kill_process_tree_marks_an_orderly_stop_before_sigterming_gpu_children(
         gpu.wait()
 
 
+def test_kill_process_tree_marks_an_orderly_stop_with_no_gpu_child(
+    monkeypatch, tmp_path
+):
+    """The server's subprocess watchdog reads the orderly-stop marker too: a
+    tree stopped after its schedulers are gone (only a detokenizer left) is
+    still an orderly stop, not a crash."""
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    monkeypatch.setattr(ced_pair_stop, "_marker_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(process_utils, "holds_gpu", lambda pid: False)
+    child = _spawn(_SLEEPER)
+    time.sleep(0.3)
+    process_utils.kill_process_tree(os.getpid(), include_parent=False, wait_timeout=10)
+    assert child.wait(timeout=10) == -9
+    assert ced_pair_stop.orderly_stop(os.getpid())
+
+
 def test_a_scheduler_that_raised_marks_its_server_and_exits_nonzero(
     monkeypatch, tmp_path
 ):

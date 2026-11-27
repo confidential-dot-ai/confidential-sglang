@@ -2,6 +2,8 @@
 stop fails /health at once, stops without a drain, and exits nonzero, also
 under uvicorn's multi-worker supervisor (ced_pair_stop's markers)."""
 
+import os
+
 import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -246,3 +248,25 @@ def test_the_decode_fail_hook_raises_while_its_file_exists(monkeypatch, tmp_path
 
     monkeypatch.delenv("SGLANG_TEST_DECODE_FAIL_DIR")
     ced_pair_stop.DecodeFailHook(tp_rank=1).check()
+
+
+def test_no_failure_marker_during_an_orderly_stop(monkeypatch, tmp_path):
+    """A rank that fails because its TP peer already left in an orderly stop
+    must not turn that stop into exit 3; a failure marked before the orderly
+    stop still exits 3."""
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    monkeypatch.setattr(ced_pair_stop, "_marker_dir", lambda: str(tmp_path))
+    pid = os.getpid()
+    ced_pair_stop.mark_orderly_stop(pid)
+    ced_pair_stop.mark_pair_lost(pid, "scheduler TP1 raised after TP0 left")
+    assert ced_pair_stop.read_pair_lost(pid) is None
+    exits = []
+    ced_pair_stop.exit_nonzero_after_a_stop(exit_process=exits.append)
+    assert exits == []
+
+    ced_pair_stop.clear_pair_lost(pid)
+    ced_pair_stop.mark_pair_lost(pid, "decode TP1 exited with 1")
+    ced_pair_stop.mark_orderly_stop(pid)
+    ced_pair_stop.exit_nonzero_after_a_stop(exit_process=exits.append)
+    assert exits == [ced_pair_stop.EXIT_PAIR_LOST]

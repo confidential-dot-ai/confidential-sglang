@@ -144,6 +144,21 @@ class TestSubprocessWatchdog(CustomTestCase):
             "SIGQUIT should not be triggered for normal exit (exitcode=0)",
         )
 
+    def test_a_child_stopped_in_an_orderly_stop_is_not_a_crash(self):
+        """A deliberate stop must exit 0: the server's orderly stop SIGTERMs its
+        children (a detokenizer exits -15) while this watchdog still runs, and
+        that exit must not take the crash path or mark the server failed."""
+        proc = self._spawn(healthy_worker)
+        ced_pair_stop.mark_orderly_stop(os.getpid())
+        proc.terminate()
+        proc.join(timeout=5)
+        monitor = self._watch(proc)
+        time.sleep(0.5)
+        self.assertEqual(proc.exitcode, -signal.SIGTERM)
+        self.assertFalse(self.sigquit_triggered.is_set())
+        self.assertIsNone(ced_pair_stop.read_pair_lost(os.getpid()))
+        self.assertFalse(monitor._thread.is_alive())
+
     def test_stop_from_any_thread(self):
         """The main thread, Rust mode's crash-dump grace and the monitor thread
         itself may all stop the watchdog; none of them raises."""
