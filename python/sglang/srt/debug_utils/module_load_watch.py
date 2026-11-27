@@ -89,8 +89,13 @@ def mark_path(server_port: int) -> str:
 
 
 def mark_serving(server_port: int) -> None:
-    """The warmups ended: this server's schedulers start watching."""
-    if not envs.SGLANG_MODULE_LOAD_WATCH.get():
+    """The warmups ended: this server's schedulers start watching (unless an
+    outside process marks: SGLANG_MODULE_LOAD_WATCH_MARK=external, e.g. the
+    DSV4.1 launcher after its pair warmup)."""
+    if (
+        not envs.SGLANG_MODULE_LOAD_WATCH.get()
+        or envs.SGLANG_MODULE_LOAD_WATCH_MARK.get() == "external"
+    ):
         return
     with open(mark_path(server_port), "w") as f:
         f.write(f"{os.getpid()} {time.time():.3f}\n")

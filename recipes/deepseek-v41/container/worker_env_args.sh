@@ -26,6 +26,8 @@ if [[ "${CUDA_LOAD_SHIM:-0}" == 1 ]]; then
     export SGLANG_MODULE_LOAD_WATCH=1
     export SGLANG_CUDA_LOAD_SHIM_LOG="${SGLANG_CUDA_LOAD_SHIM_LOG:-${OUTPUT_DIR:?}.cuda-loads}"
     echo "CUDA load shim $shim into the schedulers, log $SGLANG_CUDA_LOAD_SHIM_LOG/" >&2
+    # The launcher marks serving once the whole pair is warm (its pair warmup).
+    printf -- '--serving-mark-dir\n%s\n' "${SGLANG_MODULE_LOAD_WATCH_DIR:-/dev/shm}"
 fi
 
 FORWARD=(
@@ -37,6 +39,7 @@ FORWARD=(
     SGLANG_MODULE_LOAD_WATCH
     SGLANG_MODULE_LOAD_WATCH_FAIL
     SGLANG_MODULE_LOAD_WATCH_DIR
+    SGLANG_MODULE_LOAD_WATCH_MARK
     SGLANG_CUDA_LOAD_SHIM_PRELOAD
     SGLANG_CUDA_LOAD_SHIM_LOG
     SGLANG_CUDA_LOAD_SHIM_ALL

@@ -455,6 +455,22 @@ def parser():
     )
     p.add_argument("--smoke-timeout", type=int, default=600)
     p.add_argument(
+        "--pair-warmup",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="After the smoke test, run requests through the router at every "
+        "decode batch size and at assorted prompt and prefix lengths, so both "
+        "workers (and a CED decode's tail replays) load their kernels before the "
+        "pair serves; auto: on with --ced-split",
+    )
+    p.add_argument(
+        "--serving-mark-dir",
+        type=Path,
+        help="Module-load watch: the workers wait for this launcher's serving mark "
+        "(written here after the pair warmup) instead of marking at the end of "
+        "their own warmups, which never ran the pair's live shapes",
+    )
+    p.add_argument(
         "--resident-engram-pid",
         type=int,
         help="PID holding complete read-only mlocked Engram shards",
@@ -1213,11 +1229,15 @@ def build_plan(args):
                 "--disable-prefill-cuda-graph",
                 "--enable-decoder-swa-bounded-replay",
             ]
+        if args.serving_mark_dir is not None:
+            env["SGLANG_MODULE_LOAD_WATCH_MARK"] = "external"
+            env["SGLANG_MODULE_LOAD_WATCH_DIR"] = str(args.serving_mark_dir)
         worker = dict(
             name=spec["name"],
             command=command,
             env=env,
             url=f"http://127.0.0.1:{spec['port']}",
+            port=spec["port"],
         )
         if role == "prefill" and args.num_prefill > 1:
             worker["bootstrap_port"] = spec["bootstrap_port"]
@@ -1760,6 +1780,90 @@ def compact_host_memory():
     return blocks
 
 
+# Decode batch sizes the pair warmup runs (capped at --decode-requests): DSpark's
+# graph buckets and some between.
+PAIR_WARMUP_CONCURRENCY = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+# Prompt lengths (words, about a token each) its requests cycle through: short
+# prompts, chunk tails and a multi-chunk prompt.
+PAIR_WARMUP_PROMPT_WORDS = (7, 61, 130, 1000, 4100, 9000)
+# Suffixes on one cached prefix: extends at assorted lengths on a prefix hit.
+PAIR_WARMUP_PREFIX_WORDS = 9000
+PAIR_WARMUP_SUFFIX_WORDS = (1, 13, 100, 1000, 5000)
+
+
+def pair_warmup_enabled(args):
+    if args.pair_warmup == "auto":
+        return args.ced_split
+    return args.pair_warmup == "on"
+
+
+def _warmup_prompt(words, seed):
+    return " ".join(f"w{(seed * 7919 + i) % 30011}" for i in range(words))
+
+
+def _complete(url, prompt, max_tokens, timeout):
+    request = urllib.request.Request(
+        url + "/v1/completions",
+        data=json.dumps(
+            dict(
+                model="dsv41",
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=0,
+                ignore_eos=True,
+            )
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        json.load(response)
+
+
+def pair_warmup(url, *, decode_requests, context_length, timeout, max_tokens=32):
+    """Real requests through the router before the pair serves: every decode
+    batch size from 1 to decode_requests, prompts of assorted lengths (a CED
+    decode replays their tails in batches), and extends on a cached prefix.
+    Raises if a request fails."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    start = time.monotonic()
+    longest = max(16, context_length - max_tokens - 64)
+    lengths = [n for n in PAIR_WARMUP_PROMPT_WORDS if n <= longest]
+    sent = 0
+    for concurrency in PAIR_WARMUP_CONCURRENCY:
+        if concurrency > decode_requests:
+            break
+        prompts = [
+            _warmup_prompt(lengths[i % len(lengths)], seed=concurrency * 1000 + i)
+            for i in range(concurrency)
+        ]
+        with ThreadPoolExecutor(concurrency) as pool:
+            list(pool.map(lambda p: _complete(url, p, max_tokens, timeout), prompts))
+        sent += concurrency
+    if PAIR_WARMUP_PREFIX_WORDS + max(PAIR_WARMUP_SUFFIX_WORDS) <= longest:
+        prefix = _warmup_prompt(PAIR_WARMUP_PREFIX_WORDS, seed=7)
+        _complete(url, prefix, max_tokens, timeout)
+        for words in PAIR_WARMUP_SUFFIX_WORDS:
+            _complete(url, prefix + " " + _warmup_prompt(words, seed=words), max_tokens, timeout)
+        sent += 1 + len(PAIR_WARMUP_SUFFIX_WORDS)
+    print(
+        f"Pair warmup: {sent} requests, batch sizes up to "
+        f"{min(decode_requests, max(PAIR_WARMUP_CONCURRENCY))}, "
+        f"{time.monotonic() - start:.0f} s",
+        flush=True,
+    )
+
+
+def write_serving_marks(workers, directory):
+    """The module-load watch's serving mark for each worker (its HTTP port)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for worker in workers:
+        (directory / f"sglang-serving-{worker['port']}").write_text(
+            f"launcher {os.getpid()} {time.time():.3f}\n"
+        )
+    print(f"Serving marks written in {directory}", flush=True)
+
+
 def wait_ready(url, processes, timeout, path="/health"):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -2201,6 +2305,15 @@ def serve(args, plan):
             or not result["choices"][0].get("text", "").strip()
         ):
             raise RuntimeError("PD smoke returned no generated text")
+        if pair_warmup_enabled(args):
+            pair_warmup(
+                plan["router"]["url"],
+                decode_requests=args.decode_requests,
+                context_length=args.context_length,
+                timeout=args.smoke_timeout,
+            )
+        if args.serving_mark_dir is not None:
+            write_serving_marks(plan["workers"], args.serving_mark_dir)
         print(
             f"PD smoke passed: {plan['router']['url']}/v1 (model dsv41). Performance remains unqualified.",
             flush=True,

@@ -428,6 +428,10 @@ class Envs:
     SGLANG_MODULE_LOAD_WATCH = EnvBool(False)
     SGLANG_MODULE_LOAD_WATCH_FAIL = EnvBool(False)
     SGLANG_MODULE_LOAD_WATCH_DIR = EnvStr("/dev/shm")
+    # Who writes the serving mark: "warmup" (the end of the server's own warmups)
+    # or "external" (another process, such as the DSV4.1 launcher after warming
+    # the whole pair).
+    SGLANG_MODULE_LOAD_WATCH_MARK = EnvStr("warmup")
     # PRELOAD: the shim's .so, which the engine LD_PRELOADs into its scheduler
     # processes only. Read by the C shim itself (debug_utils/cuda_load_shim): its
     # log directory (cuda-loads.<pid> inside, made at the first line; else

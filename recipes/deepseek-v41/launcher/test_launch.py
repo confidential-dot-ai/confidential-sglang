@@ -977,6 +977,9 @@ class TestLaunch(unittest.TestCase):
             "SGLANG_CUDA_LOAD_SHIM_PRELOAD": str(shim),
             "SGLANG_CUDA_LOAD_SHIM_LOG": "/data/out/container-pd-x.cuda-loads",
             "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+            # The launcher marks serving after its pair warmup.
+            "SGLANG_MODULE_LOAD_WATCH_MARK": "external",
+            "SGLANG_MODULE_LOAD_WATCH_DIR": "/dev/shm",
         }
         for worker in plan["workers"]:
             for key, value in want.items():
@@ -1226,6 +1229,68 @@ class TestLaunch(unittest.TestCase):
             text = out.getvalue()
             self.assertIn(f"decode (pid {decode.pid}) exited with 3", text)
             self.assertIn("every worker process is gone", text)
+
+    def test_pair_warmup_runs_every_batch_size_then_marks_the_workers(self):
+        """Per-server warmups never run decode at its live batch sizes, nor a
+        CED decode's tail replays for real prompts (CED v2 lane boot 8: ~45-65
+        kernel loads after the mark). The launcher warms the pair through the
+        router at every decode batch size up to --decode-requests, with prefix
+        extends, and only then writes the workers' serving marks, which the
+        workers wait for (MARK=external)."""
+        import http.server
+        import threading
+
+        live, peak, bodies = [0], [0], []
+        lock = threading.Lock()
+
+        class Router(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with lock:
+                    live[0] += 1
+                    peak[0] = max(peak[0], live[0])
+                    bodies.append(body)
+                time.sleep(0.3)  # long enough that a level's requests overlap
+                with lock:
+                    live[0] -= 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"choices": [{"text": "x"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            request_queue_size = 64
+
+        server = Server(("127.0.0.1", 0), Router)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        launch.pair_warmup(url, decode_requests=16, context_length=1 << 20, timeout=30)
+        self.assertEqual(peak[0], 16)
+        sizes = [n for n in launch.PAIR_WARMUP_CONCURRENCY if n <= 16]
+        prefix = 1 + len(launch.PAIR_WARMUP_SUFFIX_WORDS)
+        self.assertEqual(len(bodies), sum(sizes) + prefix)
+        self.assertTrue(all(b["ignore_eos"] and b["max_tokens"] == 32 for b in bodies))
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.args("--serving-mark-dir", directory)
+            plan = launch.build_plan(args)
+            for worker in plan["workers"]:
+                self.assertEqual(worker["env"]["SGLANG_MODULE_LOAD_WATCH_MARK"], "external")
+                self.assertEqual(worker["env"]["SGLANG_MODULE_LOAD_WATCH_DIR"], directory)
+            launch.write_serving_marks(plan["workers"], Path(directory))
+            self.assertEqual(
+                sorted(os.listdir(directory)),
+                sorted(f"sglang-serving-{w['port']}" for w in plan["workers"]),
+            )
+        self.assertFalse(launch.pair_warmup_enabled(self.args()))
+        self.assertTrue(launch.pair_warmup_enabled(self.args("--pair-warmup", "on")))
+        ced = ("--cpu-engram-staging", "--split-cuda-graphs", "--ced-split")
+        self.assertTrue(launch.pair_warmup_enabled(self.args(*ced)))
+        self.assertFalse(
+            launch.pair_warmup_enabled(self.args(*ced, "--pair-warmup", "off"))
+        )
 
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"

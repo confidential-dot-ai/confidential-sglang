@@ -301,3 +301,19 @@ def test_only_the_scheduler_processes_get_the_shim(monkeypatch):
     monkeypatch.delenv("SGLANG_CUDA_LOAD_SHIM_PRELOAD")
     with mlw.preload_into_subprocess():
         assert os.environ["LD_PRELOAD"] == "/other.so"
+
+
+def test_the_warmup_end_leaves_the_mark_to_an_external_writer(monkeypatch, tmp_path):
+    """A CED prefill's own warmup ends before its side link and lane are up:
+    with MARK=external the warmup's end writes nothing, and the launcher's
+    mark (after warming the whole pair) is the one the schedulers wait for."""
+    from sglang.srt.debug_utils import module_load_watch as mlw
+
+    monkeypatch.setenv("SGLANG_MODULE_LOAD_WATCH", "1")
+    monkeypatch.setenv("SGLANG_MODULE_LOAD_WATCH_DIR", str(tmp_path))
+    monkeypatch.setenv("SGLANG_MODULE_LOAD_WATCH_MARK", "external")
+    mlw.mark_serving(30000)
+    assert not os.path.exists(mlw.mark_path(30000))
+    monkeypatch.setenv("SGLANG_MODULE_LOAD_WATCH_MARK", "warmup")
+    mlw.mark_serving(30000)
+    assert os.path.exists(mlw.mark_path(30000))
