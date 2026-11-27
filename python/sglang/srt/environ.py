@@ -414,6 +414,9 @@ class Envs:
     # else /tmp); see debug_utils/cuda_coredump.py.
     SGLANG_CUDA_COREDUMP_DIR = EnvStr(None)
     SGLANG_FORCE_SHUTDOWN = EnvBool(False)
+    # kill_process_tree SIGTERMs children holding a GPU device and waits this long
+    # for them instead of SIGKILLing them (utils/process.py).
+    SGLANG_KILL_TREE_GPU_WAIT_S = EnvFloat(30.0)
     SGLANG_PYSPY_DUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS = EnvFloat(60.0)

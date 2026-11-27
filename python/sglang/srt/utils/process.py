@@ -28,6 +28,7 @@ from typing import Optional
 
 import psutil
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,50 @@ def _wait_for_reap_or_raise(procs, wait_timeout: float) -> None:
         time.sleep(0.1)
 
 
+def holds_gpu(pid: int) -> bool:
+    """Whether ``pid`` has a GPU device open (/dev/nvidia<N>), i.e. may hold a
+    CUDA context. Unreadable (gone, or not ours) counts as no."""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/dev/nvidia") and target[len("/dev/nvidia") :].isdigit():
+            return True
+    return False
+
+
+def _stop_gpu_children(children) -> None:
+    """SIGTERM processes holding a GPU and wait for them, bounded; never SIGKILL
+    them: SIGKILL of a process holding a CUDA context has left the confidential
+    VMs' driver in NV_ERR_NO_MEMORY until a reboot. One still alive after the
+    wait is left running and named."""
+    if not children:
+        return
+    for child in children:
+        try:
+            child.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    wait_s = envs.SGLANG_KILL_TREE_GPU_WAIT_S.get()
+    deadline = time.monotonic() + wait_s
+    alive = _still_holding_resources(children)
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.1)
+        alive = _still_holding_resources(children)
+    if alive:
+        logger.warning(
+            "kill_process_tree: processes holding a GPU still alive %.0f s after "
+            "SIGTERM, not killed: %s",
+            wait_s,
+            [child.pid for child in alive],
+        )
+
+
 def kill_process_tree(
     parent_pid,
     include_parent: bool = True,
@@ -127,9 +172,18 @@ def kill_process_tree(
     except psutil.NoSuchProcess:
         return
 
+    children = [child for child in children if child.pid != skip_pid]
+    gpu_children = [child for child in children if holds_gpu(child.pid)]
+    if gpu_children:
+        from sglang.srt.disaggregation import ced_pair_stop
+
+        # The schedulers this SIGTERMs are part of an orderly stop: they must
+        # not mark their server failed (a deliberate docker stop exits 0).
+        ced_pair_stop.mark_orderly_stop(parent_pid)
+    _stop_gpu_children(gpu_children)
     killed = []
     for child in children:
-        if child.pid == skip_pid:
+        if child in gpu_children:
             continue
         try:
             child.kill()

@@ -7108,6 +7108,36 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+def _exit_after_quiescing_gpu(signum, _frame, *, exit_process=os._exit) -> None:
+    """A scheduler's SIGTERM: unless its server is stopping in order, leave the
+    server's stop marker first (the server fails /health and stops, the
+    launcher tears the pair down), let the GPU work it queued finish for at
+    most a second (on a thread), then exit at once (128 + signum), skipping
+    the exit handlers' NCCL and store teardown. Nothing here may wait on a
+    peer: a TP peer can already be gone, and the default action would end the
+    process with work in flight, as SIGKILL does. A process the driver is
+    still tearing down after the exit lingers; the launcher waits for it."""
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    # SIGTERM from the server's own orderly stop is not a failure; any other
+    # means this rank is going while the server still serves.
+    if not ced_pair_stop.orderly_stop(os.getppid()):
+        ced_pair_stop.mark_pair_lost(
+            os.getppid(), f"scheduler pid {os.getpid()} received signal {signum}"
+        )
+    logger.warning("Scheduler received SIGTERM; quiescing the GPU and exiting")
+    started = time.monotonic()
+    drained = ced_pair_stop.quiesce_gpu()
+    logger.warning(
+        "Scheduler: GPU work %s after %.1f s; exiting with %d",
+        "drained" if drained else "still running",
+        time.monotonic() - started,
+        128 + signum,
+    )
+    logging.shutdown()
+    exit_process(128 + signum)
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -7147,6 +7177,9 @@ def run_scheduler_process(
         display_moe_ep_rank=display_moe_ep_rank,
     )
     parent_process = psutil.Process().parent()
+    # A SIGTERM (kill_process_tree stopping a straggler that holds the GPU)
+    # lets this process's queued GPU work finish, bounded, before it exits.
+    signal.signal(signal.SIGTERM, _exit_after_quiescing_gpu)
 
     # Set up tracing
     if get_observability().enable_trace:
