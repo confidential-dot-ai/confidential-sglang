@@ -197,3 +197,31 @@ def test_moe_tile_warmup_reaches_every_tile_and_bucket(monkeypatch):
     )
     assert calls == [("A", m) for m in expected] + [("B", m) for m in expected]
     assert runs == 2 * len(expected)
+
+
+def test_torch_size_class_warmup_sorts_every_length_class_and_row_shape(monkeypatch):
+    """Lane 10 loaded torch sort kernels (warp merge, bitonic, medium radix),
+    index_fill_ and cat after the serving mark: torch picks the sort kernel by
+    slice length and row count. The warmup sorts every dtype at a length in
+    each class, one row and many, both directions, stable or not."""
+    sorts = []
+    real_sort = torch.sort
+
+    def sort(keys, **kwargs):
+        sorts.append((keys.dtype, keys.shape, kwargs["descending"], kwargs["stable"]))
+        return real_sort(keys, **kwargs)
+
+    monkeypatch.setattr(deepseek_v4_warmup, "TORCH_SORT_LENGTHS", (16, 100, 2000))
+    monkeypatch.setattr(torch, "sort", sort)
+    ops = deepseek_v4_warmup.warm_torch_size_classes(device="cpu")
+    for dtype in deepseek_v4_warmup.TORCH_WARM_DTYPES:
+        for length in (16, 100, 2000):
+            for rows in deepseek_v4_warmup.TORCH_SORT_ROWS:
+                for flags in (
+                    (False, False),
+                    (False, True),
+                    (True, False),
+                    (True, True),
+                ):
+                    assert (dtype, torch.Size([rows, length]), *flags) in sorts
+    assert ops > len(sorts)

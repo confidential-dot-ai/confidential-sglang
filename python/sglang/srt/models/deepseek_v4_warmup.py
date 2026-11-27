@@ -170,3 +170,68 @@ def warm_moe_tiles(model, *, max_rows: int, device) -> int:
         time.monotonic() - start,
     )
     return runs
+
+
+# Sort lengths, one per kernel family torch's CUDA sort picks by slice length:
+# bitonic (<= 32), warp merge (<= 128), block radix (<= 4096) and the cub
+# segmented or one-sweep radix sort above; the last is a vocabulary row.
+TORCH_SORT_LENGTHS = (16, 100, 2000, 5000, 131072)
+# One row takes cub's single-sequence radix sort, several the segmented one.
+TORCH_SORT_ROWS = (1, 64)
+TORCH_WARM_DTYPES = (
+    torch.float32,
+    torch.bfloat16,
+    torch.float16,
+    torch.int32,
+    torch.int64,
+)
+
+
+@torch.inference_mode()
+def warm_torch_size_classes(*, device) -> int:
+    """Run torch's sort, index_fill_ and cat once per dtype and size class the
+    sampling, grammar and boundary paths can reach: each picks a kernel by
+    slice length, row count, dtype or layout and loads it at first use.
+    Returns how many ops ran."""
+    ops, start = 0, time.monotonic()
+    for dtype in TORCH_WARM_DTYPES:
+        for length in TORCH_SORT_LENGTHS:
+            for rows in TORCH_SORT_ROWS:
+                keys = _random(rows, length, dtype=dtype, device=device)
+                for descending in (False, True):
+                    for stable in (False, True):
+                        torch.sort(keys, dim=-1, descending=descending, stable=stable)
+                        ops += 1
+                torch.argsort(keys, dim=0)
+                ops += 1
+        for rows in TORCH_SORT_ROWS:
+            target = _random(rows, 2048, dtype=dtype, device=device)
+            for dim, size in ((0, rows), (1, 2048)):
+                index = torch.arange(0, size, 2, device=device)
+                target.index_fill_(dim, index, 0)
+                ops += 1
+            parts = [target, target[:, :1000], target.t().contiguous().t()]
+            for dim in (0, 1):
+                torch.cat([p[:, :1000] for p in parts], dim=dim)
+                ops += 1
+            torch.cat([target.reshape(-1)] * 3)
+            torch.cat([target[i] for i in range(rows)] * (64 // rows))
+            ops += 2
+    bools = torch.zeros(64, 2048, dtype=torch.bool, device=device)
+    bools.index_fill_(1, torch.arange(0, 2048, 2, device=device), True)
+    torch.cat([bools, bools])
+    ops += 2
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+    logger.info(
+        "DSV4.1 torch size-class warmup: %d ops, %.1f s",
+        ops,
+        time.monotonic() - start,
+    )
+    return ops
+
+
+def _random(rows: int, cols: int, *, dtype: torch.dtype, device) -> torch.Tensor:
+    if dtype.is_floating_point:
+        return torch.randn(rows, cols, device=device).to(dtype)
+    return torch.randint(0, 1 << 20, (rows, cols), device=device, dtype=dtype)
