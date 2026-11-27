@@ -16,10 +16,12 @@
 import multiprocessing as mp
 import os
 import signal
+import tempfile
 import threading
 import time
 import unittest.mock
 
+from sglang.srt.disaggregation import ced_pair_stop
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -61,11 +63,19 @@ class TestSubprocessWatchdog(CustomTestCase):
 
         self._patcher = unittest.mock.patch("os.kill", side_effect=mock_kill)
         self._patcher.start()
+        # A crash leaves the server's stop marker: keep it out of /dev/shm.
+        self._marker_dir = tempfile.TemporaryDirectory()
+        self._marker_patcher = unittest.mock.patch.object(
+            ced_pair_stop, "_marker_dir", return_value=self._marker_dir.name
+        )
+        self._marker_patcher.start()
 
     def tearDown(self):
         if self._monitor is not None:
             self._monitor.stop()
         self._patcher.stop()
+        self._marker_patcher.stop()
+        self._marker_dir.cleanup()
         for p in self._procs:
             if p.is_alive():
                 p.terminate()

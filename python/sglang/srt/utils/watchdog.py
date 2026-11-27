@@ -6,6 +6,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from contextlib import contextmanager
 from multiprocessing import Process
 from typing import Callable, List, Optional
@@ -23,9 +24,11 @@ logger = logging.getLogger(__name__)
 
 def _arm_fatal_exit(grace: float = 30.0) -> threading.Timer:
     """Arm before diagnostics or NCCL cleanup; either operation may block."""
+
     def fatal_exit():
         try:
             from sglang.srt.utils.pair_progress import error_event
+
             error_event("fatal_exit_deadline")
         finally:
             os._exit(1)
@@ -322,12 +325,30 @@ class SubprocessWatchdog:
                 f"with exit code {proc.exitcode}. "
                 f"Triggering SIGQUIT for cleanup..."
             )
-            # Uvicorn's multi-process supervisor can ignore SIGQUIT. Always
-            # retain an exit deadline, independently of its signal handling.
+            # Uvicorn's multi-process supervisor ignores SIGQUIT: the marker
+            # stops its tokenizer workers, and the exit deadline stays.
+            from sglang.srt.disaggregation import ced_pair_stop
+
+            ced_pair_stop.mark_pair_lost(
+                os.getpid(), f"{name} (pid={proc.pid}) exited with {proc.exitcode}"
+            )
             _arm_fatal_exit()
             from sglang.srt.utils.pair_progress import error_event
 
             error_event("rank_failed")
             os.kill(os.getpid(), signal.SIGQUIT)
+            if _quit_is_queued_by_uvicorn():
+                # Its supervisor stops on SIGTERM only; the marker turns that
+                # orderly stop into a failure exit (ced_pair_stop).
+                os.kill(os.getpid(), signal.SIGTERM)
             return True
         return False
+
+
+def _quit_is_queued_by_uvicorn() -> bool:
+    """Whether SIGQUIT goes to uvicorn's multi-process supervisor, which queues
+    it and has no handler for it."""
+    handler = signal.getsignal(signal.SIGQUIT)
+    return isinstance(handler, types.FunctionType) and handler.__module__.startswith(
+        "uvicorn."
+    )

@@ -579,6 +579,29 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   identical to no penalty. Tests: `test_penaltylib.py`
   `TestSpeculativeTokenBlock`.
 
+## A lost rank takes its server down, nonzero and without SIGKILL (2026-11-27)
+
+Ported from the CED v2 lanes to plain PD (`ced_pair_stop`, generic despite its
+name; the DSV4.1 launcher watches its marker path):
+
+- `kill_process_tree` SIGTERMs children holding a GPU device and waits for them
+  (`SGLANG_KILL_TREE_GPU_WAIT_S`, 30 s), never SIGKILLs them (SIGKILL of a CUDA
+  process has left the confidential VMs' driver in NV_ERR_NO_MEMORY), and leaves
+  an orderly-stop marker for the server first.
+- A scheduler leaves its server's stop marker when its loop raises (then exits
+  1, not 0) or when it is SIGTERMed outside the server's orderly stop (then
+  drains its GPU work for at most 1 s and exits 143; it never aborts a
+  communicator). The server's subprocess watchdog leaves it for a child that
+  died, and SIGTERMs a uvicorn multi-worker supervisor, which drops SIGQUIT.
+- Each tokenizer polls the marker (its own pid, or its parent's under uvicorn)
+  every 0.5 s: /health answers 503, the stop skips the drain, keeps answering
+  503 for at least 3 s (a uvicorn worker until its supervisor's SIGTERM, up to
+  30 s, so it is not restarted), and exits 3; the server process exits 3 at exit
+  whenever its marker is there, also after an orderly stop. A deliberate stop
+  (`docker stop`) still exits 0.
+- Tests: `test_kill_process_tree_gpu.py`, `test_server_stop_marker.py`,
+  `test_subprocess_watchdog.py`.
+
 ## A room that fails in PD bootstrap fails on decode at once (2026-11-27)
 
 - Seen on lane 12 (about 1 in 2,100 requests): decode sent a room's KV

@@ -54,6 +54,7 @@ import numpy as np
 import pybase64
 import torch
 import uvloop
+import psutil
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
@@ -500,6 +501,25 @@ _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 
 # Grace period from ShutdownReq to SIGKILL for each scheduler.
 _SCHEDULER_EXIT_TIMEOUT_SECS = 15
+# How long /health keeps answering 503 before a marker stop exits. Arbitrary:
+# long enough for a probe every second or two to see it, short for a restart.
+_PAIR_LOST_HEALTH_HOLD_S = 3.0
+# How long a tokenizer worker waits for its supervisor's SIGTERM after a
+# marker stop. Arbitrary bound; the supervisor normally stops it in seconds.
+_PAIR_LOST_SUPERVISOR_WAIT_S = 30.0
+
+
+def _live(procs):
+    """The processes that have not exited (an exited child stays a zombie until
+    reaped, and still shows as a child)."""
+    out = []
+    for proc in procs:
+        try:
+            if proc.status() != psutil.STATUS_ZOMBIE:
+                out.append(proc)
+        except psutil.NoSuchProcess:
+            pass
+    return out
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -513,6 +533,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
     _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    # A SIGTERM arrived (gracefully_exit is also set without one, by a marker).
+    sigterm_received: bool = False
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -3711,8 +3733,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
     async def sigterm_watchdog(self):
+        from sglang.srt.disaggregation import ced_pair_stop
+
         while not self.gracefully_exit:
-            await asyncio.sleep(5)
+            # Cheap: a SIGTERM is acted on within half a second.
+            await asyncio.sleep(0.5)
+            if ced_pair_stop.read_server_stop() is not None:
+                # A scheduler died or was SIGTERMed: /health fails from now
+                # on, and the stop below skips the drain.
+                self.gracefully_exit = True
+
+        if await self._stop_on_server_marker():
+            return
 
         # Drain requests
         while True:
@@ -3778,6 +3810,55 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def force_exit_handler(self):
         """Put some custom force exit logic here."""
         pass
+
+    async def _stop_on_server_marker(
+        self,
+        *,
+        wait_s: float = 60.0,
+        health_hold_s: float = _PAIR_LOST_HEALTH_HOLD_S,
+        supervisor_wait_s: float = _PAIR_LOST_SUPERVISOR_WAIT_S,
+        exit_process=os._exit,
+    ) -> bool:
+        """A scheduler that died, raised or was SIGTERMed left the server's
+        stop marker (ced_pair_stop): no drain (its requests cannot finish),
+        wait for the schedulers to exit by themselves, and exit with
+        EXIT_PAIR_LOST. Never
+        SIGKILL a scheduler, which holds a GPU context; they exit within a few
+        seconds of the loss. /health answers 503 meanwhile, for at least
+        health_hold_s: a tokenizer worker has no schedulers to wait for, and
+        exiting at once would close the port before a probe sees the 503.
+        A tokenizer worker under a uvicorn supervisor (the marker is its
+        parent's) exits only when the supervisor SIGTERMs it, bounded by
+        supervisor_wait_s: a worker that exits by itself may be restarted.
+        Returns False for an ordinary SIGTERM."""
+        from sglang.srt.disaggregation import ced_pair_stop
+
+        reason = ced_pair_stop.read_server_stop()
+        if reason is None:
+            return False
+        logger.error("Server stop marker (%s): stopping without a drain", reason)
+        hold_until = time.monotonic() + health_hold_s
+        if self._subprocess_watchdog is not None:
+            self._subprocess_watchdog.stop()
+        self._dispatch_to_scheduler(ShutdownReq())
+        deadline = time.monotonic() + wait_s
+        while _live(collect_scheduler_processes()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        stragglers = [proc.pid for proc in _live(collect_scheduler_processes())]
+        if stragglers:
+            logger.error(
+                "Server stop: schedulers %s still running after %.0f s; exiting "
+                "without killing them",
+                stragglers,
+                wait_s,
+            )
+        if ced_pair_stop.read_pair_lost(os.getpid()) is None:
+            deadline = time.monotonic() + supervisor_wait_s
+            while not self.sigterm_received and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+        await asyncio.sleep(max(0.0, hold_until - time.monotonic()))
+        exit_process(ced_pair_stop.EXIT_PAIR_LOST)
+        return True
 
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):
@@ -4276,6 +4357,7 @@ class SignalHandler:
         logger.warning(
             f"SIGTERM received. {signum=} {frame=}. Draining requests and shutting down..."
         )
+        self.tokenizer_manager.sigterm_received = True
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):
