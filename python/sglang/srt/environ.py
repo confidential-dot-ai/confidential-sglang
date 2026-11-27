@@ -420,6 +420,26 @@ class Envs:
     SGLANG_PYSPY_DUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS = EnvFloat(60.0)
+    # Log every CUDA module or kernel load after the warmups ended (they stall or
+    # hang under Confidential Computing behind waiting GPU work): Triton loads in
+    # Python, everything else through the LD_PRELOAD shim (see
+    # debug_utils/module_load_watch.py). FAIL: a Triton load after warmup raises.
+    # DIR: where the warmups' end leaves its mark for the schedulers.
+    SGLANG_MODULE_LOAD_WATCH = EnvBool(False)
+    SGLANG_MODULE_LOAD_WATCH_FAIL = EnvBool(False)
+    SGLANG_MODULE_LOAD_WATCH_DIR = EnvStr("/dev/shm")
+    # PRELOAD: the shim's .so, which the engine LD_PRELOADs into its scheduler
+    # processes only. Read by the C shim itself (debug_utils/cuda_load_shim): its
+    # log directory (cuda-loads.<pid> inside, made at the first line; else
+    # stderr), "1" to log before the mark too, and "abort" / "error" to fail a
+    # load after the mark.
+    SGLANG_CUDA_LOAD_SHIM_PRELOAD = EnvStr(None)
+    SGLANG_CUDA_LOAD_SHIM_LOG = EnvStr(None)
+    SGLANG_CUDA_LOAD_SHIM_ALL = EnvBool(False)
+    SGLANG_CUDA_LOAD_SHIM_FAIL = EnvStr(None)
+    # Read by the shim: "1" adds a native backtrace (dladdr names) to each load
+    # it logs.
+    SGLANG_CUDA_LOAD_SHIM_BACKTRACE = EnvBool(False)
 
     # ===================================================================
     # Constrained decoding and grammar

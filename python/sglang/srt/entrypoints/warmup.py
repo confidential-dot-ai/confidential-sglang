@@ -100,6 +100,10 @@ async def _run_warmups(
             continue
         logger.info(f"Running warmup {warmup_name}")
         await _warmup_registry[warmup_name](disaggregation_mode, tokenizer_manager)
+    # SGLANG_MODULE_LOAD_WATCH: kernels loaded from here on are what warmup missed.
+    from sglang.srt.debug_utils.module_load_watch import mark_serving
+
+    mark_serving(tokenizer_manager.server_args.port)
 
 
 @warmup("whisper_autodetect")

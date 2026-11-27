@@ -56,6 +56,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.debug_utils import module_load_watch
 from sglang.srt.disaggregation import ced_pair_stop
 from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
@@ -988,6 +989,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         with (
                             memory_saver_adapter.configure_subprocess(),
                             numa_utils.configure_subprocess(server_args, gpu_id),
+                            module_load_watch.preload_into_subprocess(),
                         ):
                             proc.start()
 
@@ -1018,7 +1020,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 ),
             )
             try:
-                proc.start()
+                with module_load_watch.preload_into_subprocess():
+                    proc.start()
             finally:
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()

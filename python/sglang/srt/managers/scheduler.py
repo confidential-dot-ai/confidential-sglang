@@ -733,6 +733,7 @@ class Scheduler(
 
         # Init profiler
         self.init_profiler()
+        self.init_module_load_watch()
 
         # Start the embedded Rust frontend (rank 0). Must precede
         # init_disaggregation: on PD prefill the rust api listener also serves
@@ -2567,6 +2568,12 @@ class Scheduler(
                 raise TypeError(
                     f"Unsupported tokenized request type: {type(tokenized_req).__name__}"
                 )
+
+    def init_module_load_watch(self) -> None:
+        """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""
+        from sglang.srt.debug_utils import module_load_watch
+
+        module_load_watch.start(self.server_args.port)
 
     def init_profiler(self) -> None:
         self.profiler_manager = SchedulerProfilerManager(

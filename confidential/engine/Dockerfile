@@ -172,6 +172,14 @@ RUN --mount=type=bind,source=confidential/helpers,target=/run-src/helpers,readon
     && find /opt/sglang/python /opt/dsv41 -name __pycache__ -prune -exec rm -rf {} + \
     && chmod -R go-w /opt/sglang/python
 
+# The module-load watch's LD_PRELOAD shim, loaded from a fixed path (preloaded
+# into the schedulers with CUDA_LOAD_SHIM=1), so nothing compiles at run time.
+RUN mkdir -p /opt/sglang/lib \
+    && cc -O2 -shared -fPIC -o /opt/sglang/lib/libsglang_cuda_load_shim.so \
+        /opt/sglang/python/sglang/srt/debug_utils/cuda_load_shim/cuda_load_shim.c -ldl -lpthread \
+    && python -I -B -c "import ctypes; ctypes.CDLL('/opt/sglang/lib/libsglang_cuda_load_shim.so')" \
+    && chmod -R go-w /opt/sglang/lib
+
 # Both recipes, whole: the DeepSeek-V4.1 launcher, probes, docker recipe and
 # load tests (the stress suite runs from this image), and the Qwen3.5-0.8B
 # staging recipe.
