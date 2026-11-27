@@ -2611,6 +2611,15 @@ class Scheduler(
         if envs.SGLANG_OPT_DSV41_WARM_TORCH_OPS.get():
             warm_torch_size_classes(device=self.device)
         warm_hc_mix_shapes(model, max_rows=max_rows, device=self.device)
+        # The sweeps' activations (M up to max_rows) stay in the allocator cache;
+        # give them back so free memory at ready is what serving has.
+        reserved = torch.cuda.memory_reserved(self.device)
+        torch.cuda.empty_cache()
+        logger.info(
+            "Boot warmups: torch reserved %.2f GiB, %.2f GiB after empty_cache",
+            reserved / 2**30,
+            torch.cuda.memory_reserved(self.device) / 2**30,
+        )
 
     def init_module_load_watch(self) -> None:
         """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""
