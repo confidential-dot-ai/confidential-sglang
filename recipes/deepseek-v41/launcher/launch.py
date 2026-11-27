@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -1825,14 +1826,44 @@ def process_descendants(pid, keep=_spawned_worker):
     return found
 
 
-def watch_pair(processes, *, interval=2.0, rescan_s=30.0, keep=_spawned_worker):
+def _health_status(url, timeout=2.0):
+    """A worker's /health status code, or None if it did not answer in time (a
+    busy worker; not a verdict)."""
+    try:
+        with urllib.request.urlopen(url + "/health", timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except OSError:
+        return None
+
+
+def watch_pair(
+    processes,
+    *,
+    interval=2.0,
+    rescan_s=30.0,
+    keep=_spawned_worker,
+    health_urls=(),
+    health=_health_status,
+):
     """Return never: raise as soon as any process of the pair (a worker's
     server, router, or a worker's scheduler, which can die while its server
-    process lingers) exits, naming it. The caller tears everything down."""
+    process lingers) exits, or a worker's /health answers 503 twice in a row
+    (a worker that lost its CED pair answers 503 the moment it finds out,
+    seconds before it exits), naming it. The caller tears everything down,
+    the router first."""
     children = {}
+    unhealthy = {name: 0 for name, _ in health_urls}
     next_scan = 0.0
     while True:
         now = time.monotonic()
+        for name, url in health_urls:
+            unhealthy[name] = unhealthy[name] + 1 if health(url) == 503 else 0
+            if unhealthy[name] >= 2:
+                message = f"{name} /health answers 503 (pair lost); tearing the pair down"
+                print(message, flush=True)
+                raise RuntimeError(message)
         for name, proc in processes:
             if proc.poll() is not None:
                 message = f"{name} exited with {proc.returncode}; tearing the pair down"
@@ -1853,6 +1884,90 @@ def watch_pair(processes, *, interval=2.0, rescan_s=30.0, keep=_spawned_worker):
                     children.setdefault((name, pid), start)
             next_scan = now + rescan_s
         time.sleep(interval)
+
+
+def gpu_compute_pids(gpus):
+    """PIDs holding a CUDA context on the assigned GPUs."""
+    try:
+        inventory = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"],
+            text=True,
+        )
+        apps = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits"],
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    allowed = {
+        uuid.strip()
+        for line in inventory.splitlines()
+        for index, uuid in [line.split(",")]
+        if int(index) in gpus
+    }
+    return {
+        int(pid)
+        for line in apps.splitlines()
+        for pid, uuid in [line.split(",")]
+        if uuid.strip() in allowed
+    }
+
+
+def teardown(
+    processes,
+    *,
+    owned_pids,
+    gpu_pids,
+    router_wait_s=5.0,
+    other_wait_s=10.0,
+    gpu_wait_s=120.0,
+    poll_s=0.5,
+    kill=os.kill,
+):
+    """Stop the pair: the router first (it stops taking requests the moment
+    anything is wrong, instead of answering /health 200 for a dead pair), then
+    SIGTERM to every owned process. A process still holding a GPU context is
+    waited for, up to gpu_wait_s, and never SIGKILLed: SIGKILL of a GPU process
+    has left these VMs' driver in NV_ERR_NO_MEMORY. Only processes without one
+    are SIGKILLed, after other_wait_s."""
+
+    def signal_pid(pid, sig):
+        try:
+            kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+    for name, proc in processes:
+        if name == "router" and proc.poll() is None:
+            print("Stopping the router first", flush=True)
+            signal_pid(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=router_wait_s)
+            except subprocess.TimeoutExpired:
+                signal_pid(proc.pid, signal.SIGKILL)  # no GPU context
+    owned = set(owned_pids())
+    for pid in owned:
+        signal_pid(pid, signal.SIGTERM)
+    start = time.monotonic()
+    while True:
+        for _, proc in processes:
+            proc.poll()  # reap our children
+        alive = {pid for pid in owned if _process_start(pid) is not None}
+        if not alive:
+            return
+        holding = alive & gpu_pids()
+        elapsed = time.monotonic() - start
+        if (not holding and elapsed >= other_wait_s) or elapsed >= gpu_wait_s:
+            break
+        time.sleep(poll_s)
+    for pid in alive - holding:
+        signal_pid(pid, signal.SIGKILL)
+    if holding:
+        print(
+            f"Processes {sorted(holding)} still hold a GPU {gpu_wait_s:.0f} s after "
+            "SIGTERM; not killing them",
+            flush=True,
+        )
 
 
 def owned_cleanup_pids(processes, gpus, resident_engram_pid):
@@ -1981,22 +2096,20 @@ def serve(args, plan):
             f"PD smoke passed: {plan['router']['url']}/v1 (model dsv41). Performance remains unqualified.",
             flush=True,
         )
-        watch_pair(processes)
+        watch_pair(
+            processes,
+            health_urls=[(worker["name"], worker["url"]) for worker in plan["workers"]],
+        )
     finally:
         # Signal only verified exact PIDs, including orphaned GPU schedulers.
         gpus, _ = validate(args)
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            for pid in owned_cleanup_pids(processes, gpus, args.resident_engram_pid):
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
-            if sig == signal.SIGTERM:
-                for _, proc in processes:
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        pass
+        teardown(
+            processes,
+            owned_pids=lambda: owned_cleanup_pids(
+                processes, gpus, args.resident_engram_pid
+            ),
+            gpu_pids=lambda: gpu_compute_pids(gpus),
+        )
         for log in logs:
             log.close()
 

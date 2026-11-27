@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1015,6 +1016,61 @@ class TestLaunch(unittest.TestCase):
             # Every child counts here; the launcher keeps multiprocessing ones.
             launch.watch_pair(procs, interval=0.1, rescan_s=0.5, keep=lambda pid: True)
         self.assertLess(time.monotonic() - start, 15)
+
+    def test_a_worker_reporting_its_pair_lost_ends_the_watch(self):
+        """Lane 9: the workers answered /health 503 for 13 s before any process
+        exited, while the router still answered 200. Two 503s in a row from any
+        worker end the watch (one timeout or one 503 do not)."""
+        procs = self._fake_pair("import time; time.sleep(60)")
+        answers = {"prefill-0": iter([200, None, 503, 200, 503, 503])}
+
+        def health(url):
+            return next(answers[url])
+
+        with self.assertRaisesRegex(RuntimeError, "prefill-0 /health answers 503"):
+            launch.watch_pair(
+                procs, interval=0.01, health_urls=[("prefill-0", "prefill-0")], health=health
+            )
+        self.assertEqual(list(answers["prefill-0"]), [])  # stopped at the 2nd in a row
+
+    def test_teardown_stops_the_router_first_and_never_kills_a_gpu_process(self):
+        """The router goes first, so it stops answering for a dead pair; every
+        owned process gets SIGTERM; one still holding a GPU is waited for and
+        never SIGKILLed (SIGKILL of a GPU process has left the driver in
+        NV_ERR_NO_MEMORY); one without a GPU is SIGKILLed after its grace."""
+        router = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        # Ignores SIGTERM: a GPU holder that is slow to go, and a stuck helper.
+        stubborn = (
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "time.sleep(60)"
+        )
+        gpu = subprocess.Popen([sys.executable, "-c", stubborn])
+        helper = subprocess.Popen([sys.executable, "-c", stubborn])
+        procs = [("router", router), ("prefill-0", gpu), ("decode-0", helper)]
+        self.addCleanup(lambda: [p.kill() for _, p in procs])
+        time.sleep(0.5)
+        sent = []
+
+        def kill(pid, sig):
+            sent.append((pid, signal.Signals(sig).name))
+            if pid != gpu.pid or sig != signal.SIGKILL:
+                os.kill(pid, sig)
+
+        launch.teardown(
+            procs,
+            owned_pids=lambda: {gpu.pid, helper.pid},
+            gpu_pids=lambda: {gpu.pid},
+            other_wait_s=0.3,
+            gpu_wait_s=1.0,
+            poll_s=0.05,
+            kill=kill,
+        )
+        self.assertEqual(sent[0], (router.pid, "SIGTERM"))
+        self.assertIn((gpu.pid, "SIGTERM"), sent)
+        self.assertNotIn((gpu.pid, "SIGKILL"), sent)
+        self.assertIn((helper.pid, "SIGKILL"), sent)
+        self.assertIsNotNone(router.poll())
+        self.assertIsNone(gpu.poll())  # left running, not killed
 
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"
