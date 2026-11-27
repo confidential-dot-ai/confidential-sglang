@@ -2596,6 +2596,7 @@ class Scheduler(
             max_rows = chunk if chunk is not None and chunk > 0 else 8192
         with eager_gemm_shapes.covering(max_rows):
             warm_live_row_gemms(model, max_rows=max_rows, device=self.device)
+        torch.cuda.synchronize(self.device)
         start = time.monotonic()
         calls = eager_gemm_shapes.start_sweeping(max_rows=max_rows)
         torch.cuda.synchronize(self.device)

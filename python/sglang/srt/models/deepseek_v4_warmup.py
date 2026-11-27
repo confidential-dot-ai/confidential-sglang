@@ -22,6 +22,12 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _synchronize(device) -> None:
+    """Warmups time their own GPU work: drain what earlier work queued first."""
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+
+
 def live_row_projections(model) -> List[Tuple[str, object]]:
     """One (description, attention module) per distinct set of live-row
     projections among this stage's layers (layers share their shapes)."""
@@ -71,6 +77,7 @@ def warm_live_row_gemms(model, *, max_rows: int, device) -> int:
     x = torch.randn(max_rows, config.hidden_size, device=device).to(torch.bfloat16)
     q_lora = torch.randn(max_rows, config.q_lora_rank, device=device).to(torch.bfloat16)
     positions = torch.zeros(max_rows, dtype=torch.int64, device=device)
+    _synchronize(device)
     calls, start = 0, time.monotonic()
     for _, attn in targets:
         compressor, indexer = attn.compressor, attn.indexer
@@ -91,8 +98,7 @@ def warm_live_row_gemms(model, *, max_rows: int, device) -> int:
                 if latent is not None:
                     indexer.forward_wk(latent[:m])
                     calls += 1
-    if torch.device(device).type == "cuda":
-        torch.cuda.synchronize(device)
+    _synchronize(device)
     logger.info(
         "DSV4.1 live-row GEMM warmup: %d projection sets, M 1..%d, %d calls, %.1f s",
         len(targets),
@@ -146,6 +152,7 @@ def warm_moe_tiles(model, *, max_rows: int, device) -> int:
     count of moe_token_counts, so the trtllm-gen kernels of every tile and
     tactic load now. Returns how many runs completed."""
     targets = moe_representatives(model)
+    _synchronize(device)
     runs, start = 0, time.monotonic()
     for name, mlp in targets:
         counts = moe_token_counts(
@@ -161,8 +168,7 @@ def warm_moe_tiles(model, *, max_rows: int, device) -> int:
             mlp.experts(rows, mlp.topk(rows, mlp.gate(rows)))
             runs += 1
         logger.info("DSV4.1 MoE tile warmup: %s at %d token counts", name, len(counts))
-    if torch.device(device).type == "cuda":
-        torch.cuda.synchronize(device)
+    _synchronize(device)
     logger.info(
         "DSV4.1 MoE tile warmup: %d blocks, %d runs, %.1f s",
         len(targets),
@@ -178,6 +184,9 @@ def warm_moe_tiles(model, *, max_rows: int, device) -> int:
 TORCH_SORT_LENGTHS = (16, 100, 2000, 5000, 131072)
 # One row takes cub's single-sequence radix sort, several the segmented one.
 TORCH_SORT_ROWS = (1, 64)
+# Trailing shapes of cat inputs (after the row dim): ranks 1 to 3, rows a
+# multiple of 16 bytes or not, so every rank and alignment variant runs.
+TORCH_CAT_SHAPES = ((2048,), (7,), (4, 2048), (4, 5), (2, 4, 64), (3, 3, 3))
 TORCH_WARM_DTYPES = (
     torch.float32,
     torch.bfloat16,
@@ -193,6 +202,7 @@ def warm_torch_size_classes(*, device) -> int:
     sampling, grammar and boundary paths can reach: each picks a kernel by
     slice length, row count, dtype or layout and loads it at first use.
     Returns how many ops ran."""
+    _synchronize(device)
     ops, start = 0, time.monotonic()
     for dtype in TORCH_WARM_DTYPES:
         for length in TORCH_SORT_LENGTHS:
@@ -217,12 +227,19 @@ def warm_torch_size_classes(*, device) -> int:
             torch.cat([target.reshape(-1)] * 3)
             torch.cat([target[i] for i in range(rows)] * (64 // rows))
             ops += 2
+            # Contiguous same-shape inputs take CatArrayBatchedCopy_contig, one
+            # instance per rank, 16-byte aligned or not.
+            for shape in TORCH_CAT_SHAPES:
+                part = torch.zeros((rows, *shape), dtype=dtype, device=device)
+                for dim in range(len(shape) + 1):
+                    torch.cat([part, part], dim=dim)
+                    torch.cat([part] * 8, dim=dim)
+                    ops += 2
     bools = torch.zeros(64, 2048, dtype=torch.bool, device=device)
     bools.index_fill_(1, torch.arange(0, 2048, 2, device=device), True)
     torch.cat([bools, bools])
     ops += 2
-    if torch.device(device).type == "cuda":
-        torch.cuda.synchronize(device)
+    _synchronize(device)
     logger.info(
         "DSV4.1 torch size-class warmup: %d ops, %.1f s",
         ops,
@@ -276,14 +293,14 @@ def warm_hc_mix_shapes(model, *, max_rows: int, device) -> int:
     counts = hc_mix_row_counts(max_rows=max_rows, num_sms=num_sms)
     cfg = hcs[0].cfg
     x = torch.randn(max_rows, cfg.mult, cfg.hidden, device=device).to(torch.bfloat16)
+    _synchronize(device)
     runs, start = 0, time.monotonic()
     for hc in hcs:
         for m in counts:
             mhc.mix_stats(hc, x[:m])
             runs += 1
     del x
-    if torch.device(device).type == "cuda":
-        torch.cuda.synchronize(device)
+    _synchronize(device)
     logger.info(
         "DSV4.1 mHC mix warmup: %d row counts x %d hyper-connections, %.1f s",
         len(counts),

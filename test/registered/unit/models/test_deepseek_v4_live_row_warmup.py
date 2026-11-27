@@ -252,3 +252,27 @@ def test_hc_mix_warmup_covers_every_kernel_variant_row_class(monkeypatch):
     assert runs == 2 * len(expected)
     assert [s[0] for _, s in seen] == expected + expected
     assert all(s[1:] == (4, 8) for _, s in seen)
+
+
+def test_torch_warmup_cats_contiguous_same_shape_parts_of_every_rank(monkeypatch):
+    """Decode loaded CatArrayBatchedCopy_contig after the mark: torch picks it for
+    contiguous same-shape inputs, one instance per rank and alignment. The warmup
+    cats such parts at ranks 2 to 4 (rows included), aligned and not, along
+    every dim."""
+    cats = []
+    real_cat = torch.cat
+
+    def cat(parts, dim=0):
+        if all(p.is_contiguous() and p.shape == parts[0].shape for p in parts):
+            cats.append(
+                (parts[0].dim(), tuple(parts[0].shape[1:]), dim, parts[0].dtype)
+            )
+        return real_cat(parts, dim=dim)
+
+    monkeypatch.setattr(deepseek_v4_warmup, "TORCH_SORT_LENGTHS", (16,))
+    monkeypatch.setattr(torch, "cat", cat)
+    deepseek_v4_warmup.warm_torch_size_classes(device="cpu")
+    for dtype in deepseek_v4_warmup.TORCH_WARM_DTYPES:
+        for shape in deepseek_v4_warmup.TORCH_CAT_SHAPES:
+            for dim in range(len(shape) + 1):
+                assert (len(shape) + 1, shape, dim, dtype) in cats
