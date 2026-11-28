@@ -9,6 +9,7 @@ storage, refreshed before replay; no allocator/KV ownership changes happen here.
 """
 
 import copy
+import gc
 import logging
 import time
 from contextlib import contextmanager
@@ -273,7 +274,6 @@ class CedLateGraph:
                 backend.forward_metadata = saved
         return self.outputs
 
-
     def _check_exact(self, pool, pages, written_kv, expected, inputs):
         from sglang.srt.model_executor.runner.ced_graph_check import bitwise_equal
 
@@ -363,6 +363,7 @@ class CedLateGraph:
             " ".join("%.3f" % r for r in ratios),
         )
         return second
+
 
 def _late_spans(model):
     """Index-source layers refresh top-k using live variable-length metadata.
@@ -521,6 +522,30 @@ def _finish_eagerly(model, batch, inputs, capture_dspark, aux):
     return hidden, prev, *aux
 
 
+def _captured_tail_rows(model):
+    return sorted(
+        key[0][1][0][0]
+        for cache in (
+            getattr(model, "_ced_late_graphs", None) or {},
+            getattr(model, "_ced_full_late_graphs", None) or {},
+        )
+        for key in cache
+    )
+
+
+def _drop_late_graphs(model):
+    """Free every late graph captured so far and their pool, before startup
+    serves anything (nothing holds their outputs yet)."""
+    for name in ("_ced_late_graphs", "_ced_full_late_graphs"):
+        cache = getattr(model, name, None)
+        if cache:
+            cache.clear()
+    model._ced_full_late_pool = None
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
 def precapture_ced_late_graphs(*, model_runner, eager_runner) -> None:
     """Capture the late-layer graphs for the configured decode tail sizes at
     startup, then refuse every capture while serving."""
@@ -553,9 +578,8 @@ def precapture_ced_late_graphs(*, model_runner, eager_runner) -> None:
     )
     device = model_runner.device
     start = time.perf_counter()
-    # Largest first: every size shares one graph pool, and a smaller capture
-    # reuses the blocks a larger one freed (ascending, each needs new ones).
-    for num_reqs in sorted(sizes, reverse=True):
+
+    def capture(num_reqs):
         # Boundary state as prefill hands it over: the tail goes straight to the
         # late layers. Values only feed the capture; writes land in slot 0.
         rows = num_reqs * window
@@ -587,25 +611,35 @@ def precapture_ced_late_graphs(*, model_runner, eager_runner) -> None:
             )
         except Exception:
             # Deterministic on every TP rank. Serving stays correct without this
-            # graph: that tail size runs eagerly; the smaller ones still try.
+            # graph: that tail size runs eagerly; the other sizes still try.
             logger.exception("CED pre-capture failed at %d requests", num_reqs)
+
+    model = model_runner.model.model
+    # Largest first: every size shares one graph pool, and a smaller capture
+    # reuses the blocks a larger one freed (ascending, each needs new ones).
+    for num_reqs in sorted(sizes, reverse=True):
+        capture(num_reqs)
+    fitted = _captured_tail_rows(model)
+    if 0 < len(fitted) < len(sizes):
+        # Not all fit: the small tails are the common ones, so keep as many of
+        # them as fit instead of the large sizes that went first.
+        logger.info(
+            "CED pre-capture: largest first fit only tail rows %s; capturing "
+            "smallest first instead",
+            fitted,
+        )
+        _drop_late_graphs(model)
+        for num_reqs in sizes:
+            capture(num_reqs)
     torch.cuda.synchronize()
     freeze_captures()
-    model = model_runner.model.model
     span_graphs = getattr(model, "_ced_late_graphs", None) or {}
     num_spans = sum(capturable for _, _, capturable in _late_spans(model))
     for key in [k for k, graphs in span_graphs.items() if len(graphs) < num_spans]:
         # Span graphs are built lazily on replay: a size that failed part-way
         # would capture its missing spans while serving.
         del span_graphs[key]
-    captured = sorted(
-        key[0][1][0][0]
-        for cache in (
-            getattr(model, "_ced_late_graphs", None) or {},
-            getattr(model, "_ced_full_late_graphs", None) or {},
-        )
-        for key in cache
-    )
+    captured = _captured_tail_rows(model)
     logger.info(
         "Pre-captured CED late-layer graphs for tail rows %s in %.1fs; "
         "no CED capture after startup",

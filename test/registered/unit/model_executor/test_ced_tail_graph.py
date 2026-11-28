@@ -283,3 +283,74 @@ def test_precapture_takes_the_largest_tail_first(monkeypatch):
         model_runner=model_runner, eager_runner=eager_runner
     )
     assert order == [4, 3, 2, 1]
+
+
+def _precapture_with_free_memory(monkeypatch, free_gib):
+    """Pre-capture sizes 1-4 (128-512 tail rows) against a fake allocator: a
+    capture needs 8 GiB free first, costs 0.35 GiB per 128 rows, and reuses a
+    freed block of the shared pool that is large enough (as the late graphs'
+    pool does). Returns the capture order and the rows captured at the end."""
+    from types import SimpleNamespace
+
+    from sglang.srt import runtime_context
+    from sglang.srt.disaggregation import ced_boundary
+    from sglang.srt.model_executor.runner import ced_graph_cache, ced_tail_graph
+
+    monkeypatch.setenv("SGLANG_DSV41_CED_TAIL_GRAPH_PRECAPTURE_REQS", "1,2,3,4")
+    monkeypatch.setenv("SGLANG_DSV41_CED_TAIL_LATE_GRAPH", "1")
+    monkeypatch.setattr(ced_boundary, "ced_boundary_enabled", lambda: True)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_mode="decode"),
+    )
+    monkeypatch.setattr(ced_graph_cache, "freeze_captures", lambda: None)
+    for name in ("synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **kw: None)
+    model = SimpleNamespace(late_layer_start=0, end_layer=0, layers=[])
+    blocks, order = [], []
+
+    def dummy_run(num_reqs, **kwargs):
+        order.append(num_reqs)
+        if getattr(model, "_ced_full_late_pool", None) is None:
+            blocks.clear()
+            model._ced_full_late_pool = object()
+        if free_gib - sum(blocks) < 8.0:
+            return
+        cost = 0.35 * num_reqs
+        if not any(block >= cost for block in blocks):
+            blocks.append(cost)
+        rows = num_reqs * 128
+        cache = model.__dict__.setdefault("_ced_full_late_graphs", {})
+        cache[((None, ((rows, 4, 8), torch.bfloat16)), False)] = object()
+
+    model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(hc_mult=4, hidden_size=8)
+        ),
+        sliding_window_size=128,
+        page_size=256,
+        device="cpu",
+        model=SimpleNamespace(model=model),
+    )
+    ced_tail_graph.precapture_ced_late_graphs(
+        model_runner=model_runner,
+        eager_runner=Mock(_dummy_run=Mock(side_effect=dummy_run)),
+    )
+    return order, ced_tail_graph._captured_tail_rows(model)
+
+
+def test_precapture_keeps_the_small_tails_when_not_all_fit(monkeypatch):
+    """With 8.41 GiB free after the verify graphs, largest first captured only
+    the 512-row graph, so the common 128-384 row tails ran eagerly. When not
+    every size fits, the pre-capture starts over smallest first."""
+    order, captured = _precapture_with_free_memory(monkeypatch, free_gib=8.41)
+    assert order == [4, 3, 2, 1, 1, 2, 3, 4]
+    assert captured == [128, 256]
+
+
+def test_precapture_keeps_largest_first_when_all_fit(monkeypatch):
+    """Everything fits: one largest-first pass, sharing one block."""
+    order, captured = _precapture_with_free_memory(monkeypatch, free_gib=9.5)
+    assert order == [4, 3, 2, 1]
+    assert captured == [128, 256, 384, 512]
