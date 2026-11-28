@@ -22,6 +22,7 @@ import time
 import unittest.mock
 
 from sglang.srt.disaggregation import ced_pair_stop
+from sglang.srt.utils import watchdog
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -69,12 +70,16 @@ class TestSubprocessWatchdog(CustomTestCase):
             ced_pair_stop, "_marker_dir", return_value=self._marker_dir.name
         )
         self._marker_patcher.start()
+        # The real deadline exits the process: only the test that checks it.
+        self._arm_patcher = unittest.mock.patch.object(watchdog, "_arm_orderly_exit")
+        self._arm_orderly_exit = self._arm_patcher.start()
 
     def tearDown(self):
         if self._monitor is not None:
             self._monitor.stop()
         self._patcher.stop()
         self._marker_patcher.stop()
+        self._arm_patcher.stop()
         self._marker_dir.cleanup()
         for p in self._procs:
             if p.is_alive():
@@ -158,6 +163,45 @@ class TestSubprocessWatchdog(CustomTestCase):
         self.assertFalse(self.sigquit_triggered.is_set())
         self.assertIsNone(ced_pair_stop.read_pair_lost(os.getpid()))
         self.assertFalse(monitor._thread.is_alive())
+
+    def test_an_orderly_stop_that_does_not_finish_exits_anyway(self):
+        """A server whose schedulers are gone must not outlive its orderly stop
+        (a uvicorn worker that never exits kept the supervisor in its join
+        until the container was killed): a few seconds after a child exits
+        in the stop, the server stops what is left and exits 0, or 3 when it
+        was marked failed before the stop."""
+        for failed, code in ((False, 0), (True, ced_pair_stop.EXIT_PAIR_LOST)):
+            with self.subTest(failed=failed):
+                exits, trees = [], []
+                done = threading.Event()
+
+                def record_exit(value):
+                    exits.append(value)
+                    done.set()
+
+                ced_pair_stop.clear_pair_lost(os.getpid())
+                if failed:
+                    ced_pair_stop.mark_pair_lost(os.getpid(), "decode TP1 raised")
+                ced_pair_stop.mark_orderly_stop(os.getpid())
+                proc = self._spawn(healthy_worker)
+                proc.terminate()
+                proc.join(timeout=5)
+                with (
+                    unittest.mock.patch.object(
+                        watchdog, "_arm_orderly_exit", self._arm_patcher.temp_original
+                    ),
+                    unittest.mock.patch.object(watchdog, "_ORDERLY_EXIT_GRACE_S", 0.2),
+                    unittest.mock.patch.object(os, "_exit", side_effect=record_exit),
+                    unittest.mock.patch(
+                        "sglang.srt.utils.process.kill_process_tree",
+                        side_effect=lambda *a, **k: trees.append(k),
+                    ),
+                ):
+                    self._watch(proc)
+                    self.assertTrue(done.wait(timeout=5))
+                self._monitor.stop()
+                self.assertEqual(exits, [code])
+                self.assertFalse(trees[0]["include_parent"])
 
     def test_stop_from_any_thread(self):
         """The main thread, Rust mode's crash-dump grace and the monitor thread

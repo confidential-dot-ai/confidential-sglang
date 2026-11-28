@@ -39,6 +39,43 @@ def _arm_fatal_exit(grace: float = 30.0) -> threading.Timer:
     return timer
 
 
+# How long a server may take to exit by itself once a child exited in its
+# orderly stop. Arbitrary: an idle stop exits within a few seconds of it.
+_ORDERLY_EXIT_GRACE_S = 5.0
+
+
+def _arm_orderly_exit(grace: float) -> threading.Timer:
+    """Bound an orderly stop: if this server is still running ``grace`` seconds
+    after a child exited in it (a uvicorn worker that never exits keeps the
+    supervisor in its join), stop the children left and exit, 0 unless the
+    server was marked failed before the stop."""
+
+    def orderly_exit():
+        from sglang.srt.disaggregation import ced_pair_stop
+        from sglang.srt.utils.process import kill_process_tree
+
+        failed = ced_pair_stop.read_pair_lost(os.getpid()) is not None
+        code = ced_pair_stop.EXIT_PAIR_LOST if failed else 0
+        try:
+            left = [child.pid for child in psutil.Process().children(recursive=True)]
+            logger.warning(
+                "Server still running %.0f s into its orderly stop; stopping %s "
+                "and exiting with %d",
+                grace,
+                left,
+                code,
+            )
+            kill_process_tree(os.getpid(), include_parent=False, wait_timeout=10)
+        finally:
+            logging.shutdown()
+            os._exit(code)
+
+    timer = threading.Timer(grace, orderly_exit)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 # Grace between asking the parent to tear the group down and exiting anyway.
 # Long enough for an orderly shutdown to win, short enough that a wedged rank
 # does not sit in rotation.
@@ -322,13 +359,15 @@ class SubprocessWatchdog:
             from sglang.srt.disaggregation import ced_pair_stop
 
             if ced_pair_stop.orderly_stop(os.getpid()):
-                # The server is stopping its children itself: no crash path.
+                # The server is stopping its children itself: no crash path,
+                # but a bound on how long the rest of the stop may take.
                 logger.info(
                     "Subprocess %s (pid=%d) exited with %s during an orderly stop",
                     name,
                     proc.pid,
                     proc.exitcode,
                 )
+                _arm_orderly_exit(_ORDERLY_EXIT_GRACE_S)
                 return True
 
             logger.error(
