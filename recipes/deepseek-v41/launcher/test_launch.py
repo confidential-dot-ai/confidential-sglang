@@ -550,6 +550,67 @@ class TestLaunch(unittest.TestCase):
                     self.assertEqual(command[flag + 1], depth)
                 self.assertNotIn("--pp-async-batch-depth", decode["command"])
 
+    def test_two_ced_tp1_prefills_one_tp2_decode(self):
+        args = self.args(
+            "--cpu-engram-staging",
+            "--split-cuda-graphs",
+            "--ced-split",
+            "--num-prefill",
+            "2",
+            "--prefill-tp",
+            "1",
+            "--context-length",
+            "1048576",
+            "--memory-profile",
+            "B300",
+            "--max-total-tokens",
+            "auto",
+            "--custom-all-reduce",
+            "on",
+        )
+        plan = launch.build_plan(args)
+        workers = plan["workers"]
+        self.assertEqual(
+            [w["env"]["CUDA_VISIBLE_DEVICES"] for w in workers], ["0", "1", "2,3"]
+        )
+        self.assertTrue(
+            plan["topology"].startswith("2x(TP1 CED prefill) + 1x(TP2 decode)")
+        )
+
+        def flag(worker, name):
+            command = worker["command"]
+            return command[command.index(name) + 1] if name in command else None
+
+        for prefill in workers[:2]:
+            self.assertEqual(flag(prefill, "--tp-size"), "1")
+            self.assertEqual(flag(prefill, "--ep-size"), "1")
+            self.assertIsNone(flag(prefill, "--pp-size"))
+            self.assertNotIn("SGLANG_PP_LAYER_PARTITION", prefill["env"])
+            self.assertIsNone(flag(prefill, "--speculative-algorithm"))
+            self.assertEqual(prefill["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+        self.assertEqual(flag(workers[2], "--speculative-algorithm"), "DSPARK")
+        # One GPU holds the whole encoder: both stages' weights and KV slots.
+        prefill = plan["memory"]["per_rank"]["prefill"]
+        self.assertEqual(prefill["layers"], "0-20")
+        self.assertEqual(
+            prefill["weights_gib"],
+            round(sum(s["weights_gib"] for s in launch.CED_PP2_STAGES), 2),
+        )
+        self.assertEqual(prefill["kv_bytes_per_token"], 326 + 1304)
+        self.assertEqual(
+            flag(workers[0], "--max-total-tokens"), str(prefill["max_pool_tokens"])
+        )
+        # A single-GPU prefill has no TP all-reduce to probe or require.
+        self.assertEqual(launch.custom_all_reduce_probe_gpus(plan), ["2,3"])
+        self.assertFalse(launch.has_tp_group(workers[0]))
+        self.assertTrue(launch.has_tp_group(workers[2]))
+        with self.assertRaisesRegex(ValueError, "needs --ced-split"):
+            launch.build_plan(self.args("--prefill-tp", "1"))
+        with self.assertRaisesRegex(ValueError, "needs --prefill-tp 2"):
+            launch.build_plan(
+                self.args("--ced-split", "--prefill-tp", "1", "--prefill-pp", "2")
+            )
+
     def test_two_ced_pp2_prefills_two_tp2_decodes_with_stage_memory(self):
         args = self.args(
             "--cpu-engram-staging",
@@ -1519,6 +1580,32 @@ class TestLaunch(unittest.TestCase):
                             stage["free_gib"], stage["transient_reserve_gib"]
                         )
                     self.assertEqual(memory["decode"]["contexts_resident"], 6)
+                if env.name == "dsv41-b300-4x-ced.env":
+                    # A 4x B300: two single-GPU encoder prefills on GPUs 0 and 1
+                    # and a TP2 DSpark decode for 256 requests on GPUs 2-3.
+                    self.assertEqual(plan["physical_gpus"], [0, 1, 2, 3])
+                    p0, p1, decode = plan["workers"]
+                    self.assertEqual(
+                        [w["env"]["CUDA_VISIBLE_DEVICES"] for w in plan["workers"]],
+                        ["0", "1", "2,3"],
+                    )
+                    for prefill in (p0, p1):
+                        command = prefill["command"]
+                        self.assertEqual(command[command.index("--tp-size") + 1], "1")
+                        self.assertNotIn("--pp-size", command)
+                        self.assertNotIn("--speculative-algorithm", command)
+                    command = decode["command"]
+                    self.assertEqual(
+                        command[command.index("--max-running-requests") + 1], "256"
+                    )
+                    memory = plan["memory"]["per_rank"]
+                    self.assertEqual(memory["prefill"]["layers"], "0-20")
+                    self.assertGreater(memory["prefill"]["pool_tokens"], 32 * 1048576)
+                    self.assertGreaterEqual(
+                        memory["prefill"]["free_gib"],
+                        memory["prefill"]["transient_reserve_gib"],
+                    )
+                    self.assertEqual(memory["decode"]["contexts_resident"], 32)
                 if env.name == "dsv41-1m.env":
                     # One pair on a 4x B200: a full 1M prompt fits the prefill
                     # pool with room left, decode holds six 1M contexts, and

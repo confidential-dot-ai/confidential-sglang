@@ -26,8 +26,11 @@ SOURCE_RECORD = ROOT / "SOURCE_RECORD.json"
 GIB = 1024**3
 # The prefill graph cap the server applies when none is given (deepseek_v4_hook.py).
 CAPTURED_INDEXER_MAX_SEQ_LEN = 16384
-# Worker TP sizes. TP1 cannot hold the ~294 GiB of weights on one B200 or B300.
+# Worker TP sizes. TP1 cannot hold the ~294 GiB of weights on one B200 or B300,
+# but a CED-split prefill builds only the encoder (layers 0-20, ~148 GiB), which
+# fits one B300 (or one B200 with a small pool).
 TP_SIZES = (2, 4, 8)
+PREFILL_TP_SIZES = (1, *TP_SIZES)
 
 # Per-rank memory of a DSV4.1 FP8 worker, measured on the B200 CC VM from the
 # release-21eacbd216 TP2 pair's logs (2026-10-19). Pool sizing (--memory-profile)
@@ -61,6 +64,19 @@ CED_PP2_STAGES = (
     dict(layers="0-7", weights_gib=57.33, kv_bytes=326, ring_share=8 / 40),
     dict(layers="8-20", weights_gib=90.69, kv_bytes=1304, ring_share=13 / 40),
 )
+# A TP1 CED-split prefill holds both stages on one GPU: their weights, KV slots
+# and SWA rings add up (no embedding or LM head is counted twice: stage 0 has the
+# embedding and vision tower, stage 1 the LM head).
+CED_TP1_ENCODER = dict(
+    layers="0-20",
+    weights_gib=round(sum(s["weights_gib"] for s in CED_PP2_STAGES), 2),
+    kv_bytes=sum(s["kv_bytes"] for s in CED_PP2_STAGES),
+    ring_share=sum(s["ring_share"] for s in CED_PP2_STAGES),
+)
+
+
+def ced_tp1_prefill(args):
+    return args.ced_split and args.prefill_tp == 1 and args.prefill_pp == 1
 
 
 def pool_size(text):
@@ -77,13 +93,14 @@ def parser():
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--num-prefill", type=int, default=1, help="Prefill workers")
     p.add_argument("--num-decode", type=int, default=1, help="Decode workers")
-    for role in ("prefill", "decode"):
+    for role, sizes in (("prefill", PREFILL_TP_SIZES), ("decode", TP_SIZES)):
         p.add_argument(
             f"--{role}-tp",
             type=int,
-            choices=TP_SIZES,
+            choices=sizes,
             default=2,
-            help=f"TP (= EP) size of each {role} worker",
+            help=f"TP (= EP) size of each {role} worker"
+            + ("; 1 only with --ced-split (encoder layers only)" if role == "prefill" else ""),
         )
     p.add_argument(
         "--gpus",
@@ -637,6 +654,19 @@ def pool_estimate(args, role, tp, tokens=None):
             stages=stages,
             estimated="per-stage weights, KV bytes, graphs and SWA share",
         )
+    if role == "prefill" and ced_tp1_prefill(args):
+        return dict(
+            layers=CED_TP1_ENCODER["layers"],
+            **rank_budget(
+                args,
+                role,
+                weights=CED_TP1_ENCODER["weights_gib"],
+                kv_bytes=CED_TP1_ENCODER["kv_bytes"],
+                ring_share=CED_TP1_ENCODER["ring_share"],
+                tokens=tokens,
+            ),
+            estimated="sum of the two CED PP2 stages' weights, KV bytes and SWA share",
+        )
     return rank_budget(
         args, role, weights=weights_gib(tp), kv_bytes=KV_BYTES_PER_TOKEN, tokens=tokens
     )
@@ -656,6 +686,14 @@ def hicache_host_bytes(args, tp, tokens, ratio=None):
         return sum(
             int(ratio * (tokens * stage["kv_bytes"] + rings * stage["ring_share"]))
             for stage in CED_PP2_STAGES
+        )
+    if ced_tp1_prefill(args):
+        return int(
+            ratio
+            * (
+                tokens * CED_TP1_ENCODER["kv_bytes"]
+                + rings * CED_TP1_ENCODER["ring_share"]
+            )
         )
     device = tokens * KV_BYTES_PER_TOKEN + rings
     return int(ratio * device) * ranks
@@ -831,6 +869,10 @@ def validate(args):
         raise ValueError("num_prefill and num_decode must be positive")
     if args.prefill_pp > 1 and args.prefill_tp != 2:
         raise ValueError("--prefill-pp splits a two-GPU worker; needs --prefill-tp 2")
+    if args.prefill_tp == 1 and not args.ced_split:
+        raise ValueError(
+            "--prefill-tp 1 needs --ced-split: only the encoder layers fit one GPU"
+        )
     resolve_pool_sizes(args)
     resolve_hicache_ratio(args)
     num_gpus = args.num_prefill * args.prefill_tp + args.num_decode * args.decode_tp
@@ -1256,7 +1298,7 @@ def build_plan(args):
     prefill = (
         f"PP{args.prefill_pp}xTP1{' CED' if args.ced_split else ''} prefill"
         if args.prefill_pp > 1
-        else f"TP{ptp} prefill"
+        else f"TP{ptp}{' CED' if args.ced_split else ''} prefill"
     )
     if n == m == 1 and ptp == dtp == 2 and args.prefill_pp == 1:
         topology = "1x(TP2 prefill + TP2 decode)"
@@ -1491,12 +1533,21 @@ def resident_engram_bytes(model, pid):
     return sum(credited.values())
 
 
+def has_tp_group(worker):
+    command = worker["command"]
+    return (
+        "--pp-size" not in command
+        and command[command.index("--tp-size") + 1] != "1"
+    )
+
+
 def custom_all_reduce_probe_gpus(plan):
     return [
         worker["env"]["CUDA_VISIBLE_DEVICES"]
         for worker in plan["workers"]
-        # A PP worker runs TP1 per stage, so it has no TP all-reduce to probe.
-        if "--pp-size" not in worker["command"]
+        # A PP worker runs TP1 per stage and a TP1 worker has one GPU, so
+        # neither has a TP all-reduce to probe.
+        if has_tp_group(worker)
     ]
 
 
@@ -2330,8 +2381,7 @@ def serve(args, plan):
                         (
                             args.output_dir / f"{item['name']}-server-info.json"
                         ).write_bytes(response.read())
-                    has_tp_group = "--pp-size" not in item["command"]
-                    if args.custom_all_reduce == "on" and has_tp_group:
+                    if args.custom_all_reduce == "on" and has_tp_group(item):
                         log_path = args.output_dir / f"{item['name']}.log"
                         require_custom_all_reduce(log_path)
         # Exercise the full router -> prefill -> decode path, beyond /health.
