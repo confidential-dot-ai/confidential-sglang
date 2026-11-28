@@ -369,6 +369,27 @@ class TestLaunch(unittest.TestCase):
             self.assertNotIn("--enable-encoder-swa-bounded-replay", w["command"])
             self.assertNotIn("--enable-dp-attention", w["command"])
 
+    def test_decode_swa_prefix_tails_reach_decode_only(self):
+        """Decode's SWA prefix tails cost about 2 GiB per 256 on a 1M CED decode;
+        the flag reaches the decode server alone, 0 included (no radix tails),
+        and decode's ring budget counts them."""
+        for tails in ("0", "128"):
+            with self.subTest(tails=tails):
+                args = self.args("--decode-swa-prefix-tails", tails)
+                prefill, decode = launch.build_plan(args)["workers"]
+                command = decode["command"]
+                self.assertEqual(
+                    command[command.index("--swa-prefix-tails") + 1], tails
+                )
+                self.assertNotIn("--swa-prefix-tails", prefill["command"])
+                self.assertEqual(
+                    launch.swa_rings(args, "decode"), args.decode_requests + int(tails)
+                )
+        args = self.args()
+        _, decode = launch.build_plan(args)["workers"]
+        self.assertNotIn("--swa-prefix-tails", decode["command"])
+        self.assertEqual(launch.swa_rings(args, "decode"), args.decode_requests)
+
     def test_three_prefill_one_decode_plan(self):
         plan = launch.build_plan(
             self.args(

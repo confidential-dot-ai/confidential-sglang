@@ -330,6 +330,13 @@ def parser():
         help="Prefill-only --swa-prefix-tails; default keeps the server's 4x request cap",
     )
     p.add_argument(
+        "--decode-swa-prefix-tails",
+        type=int,
+        help="Decode-only --swa-prefix-tails: radix-cached prefixes whose SWA tail "
+        "decode keeps resumable (one window plus one page each, on every layer and "
+        "the draft's); default keeps the server's 4x request cap",
+    )
+    p.add_argument(
         "--prefill-hicache-ratio",
         type=hicache_ratio,
         help="Enable HiCache on prefill with a host pool this many times its GPU KV "
@@ -545,7 +552,7 @@ def weights_gib(tp):
 def swa_rings(args, role):
     """Requests plus prefix tails: each holds one sliding-window ring per rank."""
     if role == "decode":
-        return args.decode_requests
+        return args.decode_requests + (args.decode_swa_prefix_tails or 0)
     tails = args.prefill_swa_prefix_tails
     return args.prefill_requests * (5 if tails is None else 1) + (tails or 0)
 
@@ -1154,6 +1161,8 @@ def build_plan(args):
             command += ["--disaggregation-decode-enable-radix-cache"]
         if role == "prefill" and args.prefill_swa_prefix_tails is not None:
             command += ["--swa-prefix-tails", str(args.prefill_swa_prefix_tails)]
+        if role == "decode" and args.decode_swa_prefix_tails is not None:
+            command += ["--swa-prefix-tails", str(args.decode_swa_prefix_tails)]
         if role == "prefill" and (
             args.prefill_hicache_ratio is not None
             or args.prefill_hicache_size_gib is not None
