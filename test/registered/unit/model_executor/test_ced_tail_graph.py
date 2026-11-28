@@ -237,3 +237,49 @@ def test_tail_start_source_layer_is_eager_and_precedes_the_full_graph():
     assert [(a, b) for a, b, capture in spans if capture] == [(21, 24), (25, 40)]
     assert [i for a, b, _ in spans for i in range(a, b)] == list(range(20, 40))
     assert _full_graph_start(model) == 21
+
+
+def test_precapture_takes_the_largest_tail_first(monkeypatch):
+    """The late graphs share one pool, so capturing small to large made each
+    size allocate its own blocks (2.0 GiB for 128-384 rows on a 1M decode,
+    and no room left for 512). Sizes are captured largest first, and a size
+    that fails does not cost the smaller ones their graphs."""
+    from types import SimpleNamespace
+
+    from sglang.srt.disaggregation import ced_boundary
+    from sglang.srt.model_executor.runner import ced_graph_cache, ced_tail_graph
+    from sglang.srt import runtime_context
+
+    monkeypatch.setenv("SGLANG_DSV41_CED_TAIL_GRAPH_PRECAPTURE_REQS", "2,4,1,3")
+    monkeypatch.setenv("SGLANG_DSV41_CED_TAIL_LATE_GRAPH", "1")
+    monkeypatch.setattr(ced_boundary, "ced_boundary_enabled", lambda: True)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_mode="decode"),
+    )
+    monkeypatch.setattr(ced_graph_cache, "freeze_captures", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+    order = []
+
+    def dummy_run(num_reqs, **kwargs):
+        order.append(num_reqs)
+        if num_reqs == 4:
+            raise RuntimeError("out of memory")
+
+    eager_runner = Mock(_dummy_run=Mock(side_effect=dummy_run))
+    model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(hc_mult=4, hidden_size=8)
+        ),
+        sliding_window_size=128,
+        page_size=256,
+        device="cpu",
+        model=SimpleNamespace(
+            model=SimpleNamespace(late_layer_start=0, end_layer=0, layers=[])
+        ),
+    )
+    ced_tail_graph.precapture_ced_late_graphs(
+        model_runner=model_runner, eager_runner=eager_runner
+    )
+    assert order == [4, 3, 2, 1]

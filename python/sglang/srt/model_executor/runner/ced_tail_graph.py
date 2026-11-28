@@ -553,7 +553,9 @@ def precapture_ced_late_graphs(*, model_runner, eager_runner) -> None:
     )
     device = model_runner.device
     start = time.perf_counter()
-    for num_reqs in sizes:
+    # Largest first: every size shares one graph pool, and a smaller capture
+    # reuses the blocks a larger one freed (ascending, each needs new ones).
+    for num_reqs in sorted(sizes, reverse=True):
         # Boundary state as prefill hands it over: the tail goes straight to the
         # late layers. Values only feed the capture; writes land in slot 0.
         rows = num_reqs * window
@@ -584,10 +586,9 @@ def precapture_ced_late_graphs(*, model_runner, eager_runner) -> None:
                 prepare_forward_batch=attach_boundary,
             )
         except Exception:
-            # Deterministic on every TP rank. Serving stays correct without the
-            # remaining graphs: those tails run eagerly.
+            # Deterministic on every TP rank. Serving stays correct without this
+            # graph: that tail size runs eagerly; the smaller ones still try.
             logger.exception("CED pre-capture failed at %d requests", num_reqs)
-            break
     torch.cuda.synchronize()
     freeze_captures()
     model = model_runner.model.model
