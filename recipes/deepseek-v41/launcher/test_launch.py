@@ -1518,7 +1518,7 @@ class TestLaunch(unittest.TestCase):
                         self.assertGreaterEqual(
                             stage["free_gib"], stage["transient_reserve_gib"]
                         )
-                    self.assertEqual(memory["decode"]["contexts_resident"], 4)
+                    self.assertEqual(memory["decode"]["contexts_resident"], 6)
                 if env.name == "dsv41-1m.env":
                     # One pair on a 4x B200: a full 1M prompt fits the prefill
                     # pool with room left, decode holds six 1M contexts, and
