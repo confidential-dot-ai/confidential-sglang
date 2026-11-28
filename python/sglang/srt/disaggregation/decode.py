@@ -1950,7 +1950,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 > DECODE_PREALLOC_CAP_FRAC * self.scheduler.max_total_num_tokens
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                    self._release_matched_prefix_lock(decode_req.req)
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
                 break
 
             if uses_swa_tail_prealloc:
