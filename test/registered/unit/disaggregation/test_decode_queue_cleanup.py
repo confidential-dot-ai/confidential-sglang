@@ -352,6 +352,19 @@ def _local_reduce(flags, group, op):
     return flags
 
 
+class _OrderedStream:
+    """A stream context that logs entry and exit into a shared order."""
+
+    def __init__(self, order, stream):
+        self._order, self._stream = order, stream
+
+    def __enter__(self):
+        self._order.append(("enter", self._stream))
+
+    def __exit__(self, *exc):
+        self._order.append(("exit", self._stream))
+
+
 class _HoldingStorage:
     """The storage surface a deferred publish uses: the move count, the
     receive-row hold, and network-transfer recording (none: no rows move)."""
@@ -568,6 +581,72 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(args[1], decode_req.metadata_buffer_index)
         self.assertEqual(kwargs, {"decode_prefix_len": 0})
         self.assertEqual(decode_req.metadata_buffer_index, 0)
+
+    def test_request_state_reset_is_queued_behind_the_forward_in_flight(self):
+        """A reused row's previous request may still run one overlap step that
+        parks its kv in the row's ratio-2 ring; the reset must run after that
+        step, on the forward stream, and record the event the send waits on."""
+        queue = self._deferring_queue([])
+        queue.scheduler.enable_overlap = True
+        queue.scheduler.forward_stream = object()
+        order = []
+        torch.cuda.stream.side_effect = lambda stream: _OrderedStream(order, stream)
+        queue.token_to_kv_pool = MagicMock()
+        queue.token_to_kv_pool.clear_request_scoped_state.side_effect = (
+            lambda row: order.append(("clear", row))
+        )
+        event = MagicMock()
+        event.record.side_effect = lambda stream: order.append(("record", stream))
+        torch.cuda.Event.return_value = event
+
+        cleared = queue._clear_request_scoped_state(3)
+
+        stream = queue.scheduler.forward_stream
+        self.assertIs(cleared, event)
+        self.assertEqual(
+            order,
+            [("enter", stream), ("clear", 3), ("record", stream), ("exit", stream)],
+        )
+
+    def test_send_waits_for_the_request_state_reset_without_another_gate(self):
+        """Prefill's RDMA follows no stream: with no forward to wait for, the
+        send is held on the reset's event instead of going out at once."""
+        receiver = _PollingReceiver()
+        decode_req = self._decode_req(receiver)
+        decode_req.req.kv.req_pool_idx = 1
+        queue = self._deferring_queue([])
+        queue._defer_publish = False
+        queue._record_receive = MagicMock()
+        queue.scheduler.enable_overlap = False
+        cleared = MagicMock()
+        decode_req.request_state_cleared = cleared
+
+        queue._send_kv_metadata(decode_req, torch.arange(4), 1)
+
+        receiver.send_metadata.assert_not_called()
+        self.assertIs(decode_req.pending_metadata[0], cleared)
+        self.assertIsNone(decode_req.request_state_cleared)
+
+    def test_forward_gate_covers_the_request_state_reset(self):
+        """Under overlap the held send's event is recorded on the forward stream
+        after the reset, so it is the gate and the reset's own event is dropped."""
+        receiver = _PollingReceiver()
+        decode_req = self._decode_req(receiver)
+        decode_req.req.kv.req_pool_idx = 1
+        queue = self._deferring_queue([])
+        queue._defer_publish = False
+        queue._record_receive = MagicMock()
+        ready = SimpleNamespace(record=lambda stream: None)
+        queue.scheduler.enable_overlap = True
+        queue.scheduler.device_module = SimpleNamespace(Event=lambda: ready)
+        queue.scheduler.forward_stream = object()
+        decode_req.request_state_cleared = MagicMock()
+
+        queue._send_kv_metadata(decode_req, torch.arange(4), 1)
+
+        receiver.send_metadata.assert_not_called()
+        self.assertIs(decode_req.pending_metadata[0], ready)
+        self.assertIsNone(decode_req.request_state_cleared)
 
     def test_staging_readback_preserves_payload_and_waits_for_both_events(self):
         payloads = []
