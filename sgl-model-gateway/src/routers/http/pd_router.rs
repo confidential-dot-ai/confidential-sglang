@@ -88,6 +88,9 @@ struct PrefillStreamFailure {
 /// unpaired and select as before.
 pub const PD_PAIR_LABEL: &str = "pd_pair";
 
+/// `Retry-After` on a 429 the prefill engine returns when it sheds load.
+const PREFILL_BUSY_RETRY_AFTER_SECONDS: u64 = 5;
+
 fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
     worker
         .metadata()
@@ -1722,6 +1725,14 @@ impl PDRouter {
                 StatusCode::INTERNAL_SERVER_ERROR => error::internal_error(
                     "prefill_internal_error",
                     format!("Prefill server error ({}): {}", prefill_status, error_msg),
+                ),
+                // The prefill engine sheds load (its start deadline or queue
+                // limit): keep the 429 and tell the client when to retry,
+                // instead of reporting our own overload as a 500.
+                StatusCode::TOO_MANY_REQUESTS => error::too_many_requests(
+                    "prefill_busy",
+                    format!("Prefill server busy ({}): {}", prefill_status, error_msg),
+                    PREFILL_BUSY_RETRY_AFTER_SECONDS,
                 ),
                 StatusCode::SERVICE_UNAVAILABLE => error::service_unavailable(
                     "prefill_unavailable",
