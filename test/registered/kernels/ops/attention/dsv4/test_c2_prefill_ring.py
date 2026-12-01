@@ -188,5 +188,64 @@ class TestC2PrefillRing(CustomTestCase):
                     self.assertTrue(torch.equal(latents[0], latents[1]))
 
 
+class TestC2LatentUnwrittenRows(CustomTestCase):
+    @unittest.skipUnless(_fused_c2_device(), "the c2 JIT kernels need SM90 or SM100")
+    def test_unwritten_latent_rows_are_zero_on_poisoned_memory(self):
+        """Verify rows, six per request plus a padded block. PP1's verify check
+        saw NaN in the indexer's wk output for some rows of one eager rerun
+        only: the c2 kernels never write the latent of an even-position or
+        padded row, and wk multiplies every row. On memory the allocator hands
+        back NaN-filled, those rows must come back zero, with the written rows
+        unchanged."""
+        layout, ring_size = KVLayout.V41_FP4, 8
+        gen = torch.Generator(device="cuda").manual_seed(3)
+        weight = torch.randn(HEAD_DIM, generator=gen, device="cuda").to(torch.bfloat16)
+        angles = torch.randn(4096, ROPE_DIM // 2, generator=gen, device="cuda")
+        freqs = torch.view_as_real(
+            torch.polar(torch.ones_like(angles), angles)
+        ).flatten(-2)
+        rows = [(0, p) for p in range(10, 16)] + [(1, p) for p in range(3, 9)]
+        req, pos, loc = _row_tensors(rows, pad=6)
+        kv = _make_inputs(gen, len(rows) + 6)
+        latents = []
+        for poison in (False, True):
+            if poison:
+                # Freed NaN bytes: the next allocations of these sizes reuse them.
+                junk = torch.full((1 << 24,), 0xFF, dtype=torch.uint8, device="cuda")
+                del junk
+            cache = torch.zeros(
+                NUM_PAGES,
+                layout.page_bytes(PAGE_SIZE),
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            state = torch.zeros(
+                3 * ring_size, 2 * HEAD_DIM, dtype=torch.float32, device="cuda"
+            )
+            latents.append(
+                c2_decode_norm_rope_store(
+                    kv,
+                    state,
+                    weight,
+                    pos,
+                    req,
+                    loc,
+                    EPS,
+                    freqs,
+                    cache,
+                    page_size=PAGE_SIZE,
+                    ring_size=ring_size,
+                    draft_len=6,
+                    layout=layout,
+                )
+            )
+        unwritten = [i for i, (_, p) in enumerate(rows) if p % 2 == 0]
+        unwritten += list(range(len(rows), len(rows) + 6))
+        for latent in latents:
+            self.assertTrue(torch.isfinite(latent).all())
+            self.assertTrue((latent[unwritten] == 0).all())
+        self.assertTrue(torch.equal(latents[0], latents[1]))
+
+
 if __name__ == "__main__":
     unittest.main()

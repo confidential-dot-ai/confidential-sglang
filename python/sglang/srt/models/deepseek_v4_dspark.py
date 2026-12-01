@@ -18,6 +18,7 @@ from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers import eager_gemm_shapes
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -494,8 +495,10 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     ) -> torch.Tensor:
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
-            return F.linear(latent_states.to(weight.dtype), weight).float()
-        return F.linear(latent_states.float(), weight)
+            return eager_gemm_shapes.linear(
+                "markov_w2", latent_states.to(weight.dtype), weight
+            ).float()
+        return eager_gemm_shapes.linear("markov_w2", latent_states.float(), weight)
 
     def step_bias(
         self,
@@ -514,8 +517,16 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         ]
         if self._opt_markov_w2_bf16:
             # Keep the bias in BF16; the step add upcasts it to FP32.
-            return F.linear(latent.to(weight_local.dtype), weight_local), state
-        return F.linear(latent.float(), weight_local), state
+            return (
+                eager_gemm_shapes.linear(
+                    "markov_w2", latent.to(weight_local.dtype), weight_local
+                ),
+                state,
+            )
+        return (
+            eager_gemm_shapes.linear("markov_w2", latent.float(), weight_local),
+            state,
+        )
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias is FP32 or upcast into an FP32 add, sharded or not.

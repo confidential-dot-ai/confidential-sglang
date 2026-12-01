@@ -33,7 +33,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.layers import deep_gemm_wrapper, offloader
+from sglang.srt.layers import deep_gemm_wrapper, eager_gemm_shapes, offloader
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
 from sglang.srt.runtime_context import (
     get_exec,
@@ -1743,6 +1743,23 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
 ) -> torch.Tensor:
     output_dtype = torch.bfloat16 if input_scale is not None else input.dtype
     input_2d = input.view(-1, input.shape[-1])
+    if eager_gemm_shapes.active:
+        # Swept from BF16 rows (quantized here): the same DeepGEMM GEMM at that M
+        # whether or not the call site hands in pre-quantized FP8.
+        eager_gemm_shapes.note(
+            "fp8_block_linear",
+            input_2d,
+            weight,
+            lambda rows: deepgemm_w8a8_block_fp8_linear_with_fallback(
+                rows.to(torch.bfloat16),
+                weight,
+                block_size,
+                weight_scale,
+                bias=bias,
+                act_scale_ue8m0=act_scale_ue8m0,
+                weight_bf16=weight_bf16,
+            ),
+        )
     if (
         input_scale is not None
         and input_scale.dtype == torch.float32

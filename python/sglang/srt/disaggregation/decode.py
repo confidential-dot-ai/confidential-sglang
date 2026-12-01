@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
+from sglang.srt.disaggregation import ced_pair_stop
 from sglang.srt.disaggregation.ced_boundary import (
     build_ced_boundary_injection,
     ced_boundary_enabled,
@@ -469,11 +470,13 @@ class DecodeRequest:
     host_staged: bool = False
     # Queued for transfer but its destination not yet sent to any prefill rank.
     awaiting_publish: bool = False
-    # Overlap without the deferred publish: (ready event, send_metadata args,
-    # kwargs) until the forward and any pinned metadata readback are done.
+    # (ready event, send_metadata args, kwargs) until the forward in flight, any
+    # pinned metadata readback and the request-state reset are done.
     pending_metadata: Optional[Tuple[Any, tuple, dict]] = None
     # The receive rows of that held send, while no peer has their ids.
     pending_receive: Optional[_PendingReceive] = None
+    # Recorded after this row's request-scoped state reset; the send waits on it.
+    request_state_cleared: Optional[torch.cuda.Event] = None
     # When a page move first saw this rank's receive fail (`time.monotonic()`);
     # the release timeout of a later hold starts there.
     receive_failed_at: Optional[float] = None
@@ -1949,7 +1952,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 > DECODE_PREALLOC_CAP_FRAC * self.scheduler.max_total_num_tokens
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                    self._release_matched_prefix_lock(decode_req.req)
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
                 break
 
             if uses_swa_tail_prealloc:
@@ -2324,9 +2328,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
         ):
-            # TODO(ch-wan): this C128 ring and pending-pair reset races the row's
-            # previous forward; order it after that forward, before the transfer.
-            self.token_to_kv_pool.clear_request_scoped_state(
+            decode_req.request_state_cleared = self._clear_request_scoped_state(
                 int(decode_req.req.kv.req_pool_idx)
             )
         payloads = {
@@ -2417,6 +2419,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             refresh=refresh,
             **metadata_kwargs,
         )
+
+    def _clear_request_scoped_state(self, row: int) -> torch.cuda.Event:
+        # The previous request's extra overlap step may still be queued on the
+        # forward stream; behind it, its late write cannot land after the reset.
+        stream = (
+            self.scheduler.forward_stream
+            if self.scheduler.enable_overlap
+            else torch.cuda.current_stream()
+        )
+        with torch.cuda.stream(stream):
+            self.token_to_kv_pool.clear_request_scoped_state(row)
+            cleared = torch.cuda.Event()
+            cleared.record(stream)
+        return cleared
 
     def _record_receive(
         self, decode_req, page_indices, page_size, state_indices
@@ -2513,6 +2529,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # given, and prefill's RDMA follows no stream: send once it is done.
             ready = self.scheduler.device_module.Event()
             ready.record(stream=self.scheduler.forward_stream)
+        if ready is None:
+            # Both events above are recorded after the reset; with neither, the
+            # send still must not reach prefill before the reset has run.
+            ready = decode_req.request_state_cleared
+        decode_req.request_state_cleared = None
         if held and receive_rows is not None and refresh is not None:
             storage = self._storage()
             storage.hold_receive_rows(
@@ -4179,9 +4200,11 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_normal_disagg_decode(self: Scheduler):
         """A normal scheduler loop for decode worker in disaggregation mode."""
 
+        fail_hook = ced_pair_stop.DecodeFailHook(tp_rank=get_parallel().tp_rank)
         while True:
             if self.gracefully_exit:
                 break
+            fail_hook.check()
             self.increment_scheduler_iterations()
 
             # Pending rooms from the prior cycle can overlap request intake and
@@ -4233,9 +4256,11 @@ class SchedulerDisaggregationDecodeMixin:
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        fail_hook = ced_pair_stop.DecodeFailHook(tp_rank=get_parallel().tp_rank)
         while True:
             if self.gracefully_exit:
                 break
+            fail_hook.check()
             self.increment_scheduler_iterations()
 
             # Pending rooms from the prior cycle can overlap request intake and

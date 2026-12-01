@@ -8,6 +8,7 @@ import torch
 from sglang.srt.disaggregation.ced_boundary import (
     CedBoundaryLayout,
     build_ced_boundary_capture,
+    set_ced_prefill_recompute_rows,
     build_ced_boundary_injection,
     fill_ced_boundary_for_forward,
     finalize_ced_boundary_slot,
@@ -178,3 +179,24 @@ def test_retried_prefill_that_rewrites_its_window_falls_back():
     run_chunk([r], [0], [10], buf)
     finalize_ced_boundary_slot(req=r, slots=buf, layout=LAYOUT)
     assert take_ced_boundary_slot(req=r, slots=buf, idx=0, layout=LAYOUT) is None
+
+
+def test_prefill_never_takes_the_last_window_from_the_prefix_cache():
+    # A prefix hit inside the last window left no boundary state: decode re-ran
+    # the encoder over the tail (473 requests in one 4x B200 load run).
+    from sglang.srt.managers.schedule_batch import Req
+
+    plain = SimpleNamespace(
+        dllm_config=None,
+        return_logprob=False,
+        logprob_start_len=-1,
+        is_dllm=lambda: False,
+    )
+    try:
+        assert Req._compute_max_prefix_len(plain, 1000) == 999
+        set_ced_prefill_recompute_rows(128)
+        assert Req._compute_max_prefix_len(plain, 1000) == 872
+        # A prompt shorter than the window is computed whole.
+        assert Req._compute_max_prefix_len(plain, 100) == 0
+    finally:
+        set_ced_prefill_recompute_rows(0)

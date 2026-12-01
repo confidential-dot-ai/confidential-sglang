@@ -19,6 +19,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -92,7 +93,11 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
-from sglang.srt.disaggregation.ced_boundary import maybe_ced_boundary_layout
+from sglang.srt.disaggregation.ced_boundary import (
+    ced_boundary_enabled,
+    maybe_ced_boundary_layout,
+    set_ced_prefill_recompute_rows,
+)
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -680,6 +685,7 @@ class Scheduler(
 
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
+        self.init_live_row_gemm_warmup()
 
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
@@ -783,6 +789,7 @@ class Scheduler(
 
         # Init profiler
         self.init_profiler()
+        self.init_module_load_watch()
 
         # Start the embedded Rust frontend (rank 0). Must precede
         # init_disaggregation: on PD prefill the rust api listener also serves
@@ -1733,6 +1740,15 @@ class Scheduler(
             ),
         )
 
+        # Every prefill stage caps its prefix match the same way: a prefix hit
+        # inside the last window leaves no boundary state to hand over.
+        if (
+            ced_boundary_enabled()
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.sliding_window_size
+        ):
+            set_ced_prefill_recompute_rows(int(self.sliding_window_size))
+
         # The PD metadata wire schema must match on P and D even when only D
         # enables spec decoding; a seedless prefill writes the invalid sentinel.
         output_dsa_topk_indices_dim = get_dsa_seed_metadata_dim(
@@ -1941,6 +1957,12 @@ class Scheduler(
         ``SchedulerBatchResultProcessor._wait_result_copy``).
         """
         if self.enable_cc_async_copy:
+            # Snapshot before src_ready: the copies are ordered behind the producing
+            # forward and ahead of the next one, whatever the worker's latency.
+            if isinstance(result, GenerationBatchResult):
+                result.own_device_outputs(
+                    producer_stream or self.device_module.current_stream()
+                )
             src_ready = self.device_module.Event()
             src_ready.record(stream=producer_stream)
             result.copy_ready_cpu = self.d2h_worker.submit(src_ready, copy_fn)
@@ -2602,6 +2624,62 @@ class Scheduler(
                 raise TypeError(
                     f"Unsupported tokenized request type: {type(tokenized_req).__name__}"
                 )
+
+    def init_live_row_gemm_warmup(self) -> None:
+        """DeepSeek-V4.1: run the GEMMs eager paths issue at the live row count
+        at every M a batch can have, so cuBLASLt loads its kernels now: the
+        low-ratio projections, then every noted eager GEMM shape
+        (layers/eager_gemm_shapes.py); a shape first noted later is swept then."""
+        from sglang.srt.layers import eager_gemm_shapes
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+        from sglang.srt.models.deepseek_v4_warmup import (
+            warm_hc_mix_shapes,
+            warm_live_row_gemms,
+            warm_moe_tiles,
+            warm_torch_size_classes,
+        )
+
+        model = self.tp_worker.model_runner.model
+        if not envs.SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS.get() or not isinstance(
+            model, DeepseekV4ForCausalLM
+        ):
+            eager_gemm_shapes.stop()
+            return
+        max_rows = envs.SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS.get()
+        if max_rows <= 0:
+            chunk = self.server_args.chunked_prefill_size
+            max_rows = chunk if chunk is not None and chunk > 0 else 8192
+        with eager_gemm_shapes.covering(max_rows):
+            warm_live_row_gemms(model, max_rows=max_rows, device=self.device)
+        torch.cuda.synchronize(self.device)
+        start = time.monotonic()
+        calls = eager_gemm_shapes.start_sweeping(max_rows=max_rows)
+        torch.cuda.synchronize(self.device)
+        logger.info(
+            "Eager GEMM warmup: %d GEMMs over the shapes noted at boot, %.1f s",
+            calls,
+            time.monotonic() - start,
+        )
+        if envs.SGLANG_OPT_DSV41_WARM_MOE_TILES.get():
+            warm_moe_tiles(model, max_rows=max_rows, device=self.device)
+        if envs.SGLANG_OPT_DSV41_WARM_TORCH_OPS.get():
+            warm_torch_size_classes(device=self.device)
+        warm_hc_mix_shapes(model, max_rows=max_rows, device=self.device)
+        # The sweeps' activations (M up to max_rows) stay in the allocator cache;
+        # give them back so free memory at ready is what serving has.
+        reserved = torch.cuda.memory_reserved(self.device)
+        torch.cuda.empty_cache()
+        logger.info(
+            "Boot warmups: torch reserved %.2f GiB, %.2f GiB after empty_cache",
+            reserved / 2**30,
+            torch.cuda.memory_reserved(self.device) / 2**30,
+        )
+
+    def init_module_load_watch(self) -> None:
+        """Log CUDA module loads after the warmups (SGLANG_MODULE_LOAD_WATCH)."""
+        from sglang.srt.debug_utils import module_load_watch
+
+        module_load_watch.start(self.server_args.port)
 
     def init_profiler(self) -> None:
         self.profiler_manager = SchedulerProfilerManager(
@@ -3603,6 +3681,8 @@ class Scheduler(
         if (
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.is_some()
+            # DSpark's sampled verify applies min-p to the target distribution.
+            and not self.spec_algorithm.is_dspark()
             and req.sampling_params.min_p > 0
         ):
             error_msg = (
@@ -3613,6 +3693,24 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
+            return
+
+        if (
+            self.disaggregation_mode != DisaggregationMode.NULL
+            and req.return_logprob
+            and req.logprob.top_logprobs_num
+            > self.disagg_metadata_buffers.max_top_logprobs_num
+        ):
+            # Prefill sends the first token's top logprobs in a fixed-width
+            # metadata row; a wider request would raise in set_buf and take
+            # the prefill scheduler down (upstream #49686 rejects it the same way).
+            self._reject_sampling_mask_request(
+                req,
+                f"top_logprobs_num {req.logprob.top_logprobs_num} exceeds the "
+                "disaggregation metadata capacity "
+                f"{self.disagg_metadata_buffers.max_top_logprobs_num}. Lower "
+                "top_logprobs.",
+            )
             return
 
         if req.return_sampling_mask:
@@ -3974,7 +4072,8 @@ class Scheduler(
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
 
     def _reject_sampling_mask_request(self, req: Req, error_msg: str) -> None:
-        """Return a sampling-mask validation error without running the model."""
+        """Return a validation error (sampling mask, PD top_logprobs width) as a
+        400 without running the model."""
         logger.error(f"{error_msg}, {req.rid=}")
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
         self.request_retirer.retire_unadmitted(req)
@@ -7230,6 +7329,77 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+def _mark_server_stopped(parent_process, reason: str) -> None:
+    """A uvicorn multi-worker server ignores the SIGQUIT: the marker is what
+    fails its /health and makes it exit nonzero (ced_pair_stop)."""
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    ced_pair_stop.mark_pair_lost(parent_process.pid, reason)
+
+
+def _exit_after_quiescing_gpu(signum, _frame, *, exit_process=os._exit) -> None:
+    """A scheduler's SIGTERM: unless its server is stopping in order, leave the
+    server's stop marker first (the server fails /health and stops, the
+    launcher tears the pair down), let the GPU work it queued finish for at
+    most a second (on a thread), then exit at once (128 + signum), skipping
+    the exit handlers' NCCL and store teardown. Nothing here may wait on a
+    peer: a TP peer can already be gone, and the default action would end the
+    process with work in flight, as SIGKILL does. A process the driver is
+    still tearing down after the exit lingers; the launcher waits for it."""
+    from sglang.srt.disaggregation import ced_pair_stop
+
+    # Runs on the main thread and on the wakeup thread: whichever comes second
+    # returns, never waits (the main thread may hold a logging lock here).
+    if not _SIGTERM_EXIT.acquire(blocking=False):
+        return
+    try:
+        # A no-op in the server's orderly stop; any other SIGTERM means this
+        # rank is going while the server still serves.
+        ced_pair_stop.mark_pair_lost(
+            os.getppid(), f"scheduler pid {os.getpid()} received signal {signum}"
+        )
+        logger.warning("Scheduler received SIGTERM; quiescing the GPU and exiting")
+        started = time.monotonic()
+        drained = ced_pair_stop.quiesce_gpu()
+        logger.warning(
+            "Scheduler: GPU work %s after %.1f s; exiting with %d",
+            "drained" if drained else "still running",
+            time.monotonic() - started,
+            128 + signum,
+        )
+        logging.shutdown()
+        exit_process(128 + signum)
+    finally:
+        _SIGTERM_EXIT.release()
+
+
+_SIGTERM_EXIT = threading.Lock()
+
+
+def _install_sigterm_exit() -> None:
+    """SIGTERM exits within about a second even when the main thread is blocked
+    in a C call (a TP collective whose peer is gone), where Python would never
+    run the handler: the C-level handler writes the signal to the wakeup fd at
+    once, and a thread reading it runs the exit. Main thread only."""
+    signal.signal(signal.SIGTERM, _exit_after_quiescing_gpu)
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    signal.set_wakeup_fd(write_fd, warn_on_full_buffer=False)
+    threading.Thread(
+        target=_exit_on_sigterm_wakeups,
+        kwargs={"read_fd": read_fd},
+        name="scheduler-sigterm",
+        daemon=True,
+    ).start()
+
+
+def _exit_on_sigterm_wakeups(*, read_fd: int) -> None:
+    # One byte per caught signal (any with a Python handler), in arrival order.
+    while data := os.read(read_fd, 64):
+        if signal.SIGTERM in data:
+            _exit_after_quiescing_gpu(signal.SIGTERM, None)
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -7269,6 +7439,9 @@ def run_scheduler_process(
         display_moe_ep_rank=display_moe_ep_rank,
     )
     parent_process = psutil.Process().parent()
+    # A SIGTERM (kill_process_tree stopping a straggler that holds the GPU)
+    # lets this process's queued GPU work finish, bounded, before it exits.
+    _install_sigterm_exit()
 
     # Set up tracing
     if get_observability().enable_trace:
@@ -7286,6 +7459,7 @@ def run_scheduler_process(
 
     # Create a scheduler and run the event loop
     scheduler = None
+    failed = False
     try:
         scheduler = Scheduler(server_args, port_args)
         pair_progress.scheduler_ready(scheduler)
@@ -7296,10 +7470,12 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
-    except Exception:
+    except Exception as error:
+        failed = True
         logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
         if scheduler is not None:
             scheduler.dump_requests_before_crash()
+        _mark_server_stopped(parent_process, f"scheduler TP{tp_rank} raised {error!r}")
         parent_process.send_signal(signal.SIGQUIT)
         # Opt-in: SIGKILL the pgroup so sibling ranks don't spew thousands
         # of NCCL/TCPStore tracebacks before they finally die.
@@ -7326,3 +7502,7 @@ def run_scheduler_process(
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()
+    if failed:
+        # The server's subprocess watchdog and the launchers read exit code 0
+        # as a clean shutdown.
+        sys.exit(1)

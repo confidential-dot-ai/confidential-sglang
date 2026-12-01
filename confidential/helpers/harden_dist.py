@@ -24,7 +24,18 @@ FORK_HASHES = {
     "decode": "cb45d59bc8c6aaed3dbcc671575d8b7ead6632b0e907d96eb0c7bb1c5d798ca0",
     "conn": "191462aee5901aa47a7e7b44073f8cd66723b5f85316e0f742b982fa16491d4f",
 }
-SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
+# dsv41-1m-ced-v1fixes with the decode request-state reset ordering: engine.py,
+# decode.py and common/conn.py changed; every edit below still applies to them.
+CED_V1_HASHES = {
+    **FORK_HASHES,
+    "engine": "dc06509ec7ba494f632696ec2d2258b25ad0663e4d2a8b2ea299a504fde634bd",
+    "decode": "07e03b4dad371d04ef07160a2b57e55d6d06f33ce6578431f2d83936295555d9",
+    "conn": "6ccecc12036c23c2a4b89eb8c118d7ca8696a33ee76a2e5d79adbdbd56e1d101",
+}
+SOURCE_HASHES = {
+    "confidential-sglang": FORK_HASHES,
+    "confidential-sglang-ced-v1": CED_V1_HASHES,
+}
 PATHS = {"bootstrap": "srt/distributed/bootstrap.py", "engine": "srt/entrypoints/engine.py",
          "network": "srt/utils/network.py", "disagg_service": "srt/managers/disagg_service.py",
          "decode": "srt/disaggregation/decode.py", "conn": "srt/disaggregation/common/conn.py"}

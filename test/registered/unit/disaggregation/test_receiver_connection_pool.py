@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
 )
+from sglang.srt.disaggregation.common.index_log import IndexExchangeLog
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mooncake.conn import (
     KVArgsRegisterInfo as MooncakeKVArgsRegisterInfo,
@@ -134,6 +135,7 @@ class TestReceiverConnectionPool(CustomTestCase):
         receiver.kv_mgr.waiting_timeout = 1.0
         receiver.kv_mgr.record_failure = Mock()
         receiver.kv_mgr.update_status = Mock()
+        receiver.kv_mgr.index_log = IndexExchangeLog()
 
         self.assertEqual(receiver._check_waiting_timeout(), KVPoll.Failed)
         self.assertEqual(receiver.kv_mgr.connection_pool, {})

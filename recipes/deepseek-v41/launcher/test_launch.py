@@ -4,8 +4,11 @@ import argparse
 import importlib.util
 import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -366,6 +369,27 @@ class TestLaunch(unittest.TestCase):
             self.assertNotIn("--enable-encoder-swa-bounded-replay", w["command"])
             self.assertNotIn("--enable-dp-attention", w["command"])
 
+    def test_decode_swa_prefix_tails_reach_decode_only(self):
+        """Decode's SWA prefix tails cost about 2 GiB per 256 on a 1M CED decode;
+        the flag reaches the decode server alone, 0 included (no radix tails),
+        and decode's ring budget counts them."""
+        for tails in ("0", "128"):
+            with self.subTest(tails=tails):
+                args = self.args("--decode-swa-prefix-tails", tails)
+                prefill, decode = launch.build_plan(args)["workers"]
+                command = decode["command"]
+                self.assertEqual(
+                    command[command.index("--swa-prefix-tails") + 1], tails
+                )
+                self.assertNotIn("--swa-prefix-tails", prefill["command"])
+                self.assertEqual(
+                    launch.swa_rings(args, "decode"), args.decode_requests + int(tails)
+                )
+        args = self.args()
+        _, decode = launch.build_plan(args)["workers"]
+        self.assertNotIn("--swa-prefix-tails", decode["command"])
+        self.assertEqual(launch.swa_rings(args, "decode"), args.decode_requests)
+
     def test_three_prefill_one_decode_plan(self):
         plan = launch.build_plan(
             self.args(
@@ -525,6 +549,67 @@ class TestLaunch(unittest.TestCase):
                     flag = command.index("--pp-async-batch-depth")
                     self.assertEqual(command[flag + 1], depth)
                 self.assertNotIn("--pp-async-batch-depth", decode["command"])
+
+    def test_two_ced_tp1_prefills_one_tp2_decode(self):
+        args = self.args(
+            "--cpu-engram-staging",
+            "--split-cuda-graphs",
+            "--ced-split",
+            "--num-prefill",
+            "2",
+            "--prefill-tp",
+            "1",
+            "--context-length",
+            "1048576",
+            "--memory-profile",
+            "B300",
+            "--max-total-tokens",
+            "auto",
+            "--custom-all-reduce",
+            "on",
+        )
+        plan = launch.build_plan(args)
+        workers = plan["workers"]
+        self.assertEqual(
+            [w["env"]["CUDA_VISIBLE_DEVICES"] for w in workers], ["0", "1", "2,3"]
+        )
+        self.assertTrue(
+            plan["topology"].startswith("2x(TP1 CED prefill) + 1x(TP2 decode)")
+        )
+
+        def flag(worker, name):
+            command = worker["command"]
+            return command[command.index(name) + 1] if name in command else None
+
+        for prefill in workers[:2]:
+            self.assertEqual(flag(prefill, "--tp-size"), "1")
+            self.assertEqual(flag(prefill, "--ep-size"), "1")
+            self.assertIsNone(flag(prefill, "--pp-size"))
+            self.assertNotIn("SGLANG_PP_LAYER_PARTITION", prefill["env"])
+            self.assertIsNone(flag(prefill, "--speculative-algorithm"))
+            self.assertEqual(prefill["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+        self.assertEqual(flag(workers[2], "--speculative-algorithm"), "DSPARK")
+        # One GPU holds the whole encoder: both stages' weights and KV slots.
+        prefill = plan["memory"]["per_rank"]["prefill"]
+        self.assertEqual(prefill["layers"], "0-20")
+        self.assertEqual(
+            prefill["weights_gib"],
+            round(sum(s["weights_gib"] for s in launch.CED_PP2_STAGES), 2),
+        )
+        self.assertEqual(prefill["kv_bytes_per_token"], 326 + 1304)
+        self.assertEqual(
+            flag(workers[0], "--max-total-tokens"), str(prefill["max_pool_tokens"])
+        )
+        # A single-GPU prefill has no TP all-reduce to probe or require.
+        self.assertEqual(launch.custom_all_reduce_probe_gpus(plan), ["2,3"])
+        self.assertFalse(launch.has_tp_group(workers[0]))
+        self.assertTrue(launch.has_tp_group(workers[2]))
+        with self.assertRaisesRegex(ValueError, "needs --ced-split"):
+            launch.build_plan(self.args("--prefill-tp", "1"))
+        with self.assertRaisesRegex(ValueError, "needs --prefill-tp 2"):
+            launch.build_plan(
+                self.args("--ced-split", "--prefill-tp", "1", "--prefill-pp", "2")
+            )
 
     def test_two_ced_pp2_prefills_two_tp2_decodes_with_stage_memory(self):
         args = self.args(
@@ -944,6 +1029,429 @@ class TestLaunch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.build_plan(self.args("--prefill-env", bad))
 
+    def test_container_worker_knobs_reach_both_workers(self):
+        """The launcher drops SGLANG_* from the worker environment, so the
+        container's knobs go as --prefill-env/--decode-env flags
+        (container/worker_env_args.sh): with CUDA_LOAD_SHIM=1 the module-load
+        watch, and any forwarded knob set in the container, reach both
+        workers; an unset knob is not passed at all."""
+        script = (
+            Path(launch.__file__).resolve().parent.parent
+            / "container"
+            / "worker_env_args.sh"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / "shim.so"
+            shim.write_bytes(b"")
+            env = {
+                "PATH": os.environ["PATH"],
+                "CUDA_LOAD_SHIM": "1",
+                "CUDA_LOAD_SHIM_PATH": str(shim),
+                "OUTPUT_DIR": "/data/out/container-pd-x",
+                "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+                "SGLANG_TEST_DECODE_FAIL_DIR": "/data/out/fail",
+                "SGLANG_OPT_DSV41_WARM_MOE_TILES": "0",
+            }
+            flags = subprocess.run(
+                ["bash", str(script)], env=env, check=True, capture_output=True, text=True
+            ).stdout.splitlines()
+        plan = launch.build_plan(self.args(*flags))
+        want = {
+            "SGLANG_MODULE_LOAD_WATCH": "1",
+            "SGLANG_CUDA_LOAD_SHIM_PRELOAD": str(shim),
+            "SGLANG_CUDA_LOAD_SHIM_LOG": "/data/out/container-pd-x.cuda-loads",
+            "SGLANG_LOG_DISAGG_KV_INDICES": "1",
+            "SGLANG_TEST_DECODE_FAIL_DIR": "/data/out/fail",
+            "SGLANG_OPT_DSV41_WARM_MOE_TILES": "0",
+            # The launcher marks serving after its pair warmup.
+            "SGLANG_MODULE_LOAD_WATCH_MARK": "external",
+            "SGLANG_MODULE_LOAD_WATCH_DIR": "/dev/shm",
+        }
+        for worker in plan["workers"]:
+            for key, value in want.items():
+                self.assertEqual(worker["env"].get(key), value, key)
+            self.assertNotIn("SGLANG_KILL_TREE_GPU_WAIT_S", worker["env"])
+
+    def _fake_pair(self, script):
+        procs = [
+            ("router", subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])),
+            ("prefill-0", subprocess.Popen([sys.executable, "-c", script])),
+        ]
+        self.addCleanup(lambda: [p.kill() for _, p in procs])
+        return procs
+
+    def test_the_pair_comes_down_on_the_first_worker_exit_of_any_role(self):
+        """Lane boot: both prefill stages exited, and the launcher tore the
+        pair down only 30 s later, on decode's exit: any process of the pair
+        exiting ends the watch at once, naming it."""
+        procs = self._fake_pair("import time; time.sleep(1); raise SystemExit(3)")
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "prefill-0 exited with 3"):
+            launch.watch_pair(procs, interval=0.1)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_worker_whose_scheduler_dies_comes_down_too(self):
+        """A server process can outlive its scheduler for a while (it waits
+        for the tree it kills to be reaped): a watched child exiting is a
+        worker exit."""
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'])\n"
+            "time.sleep(60)\n"
+        )
+        procs = self._fake_pair(script)
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "prefill-0: its process .* exited"):
+            # Every child counts here; the launcher keeps multiprocessing ones.
+            launch.watch_pair(procs, interval=0.1, rescan_s=0.5, keep=lambda pid: True)
+        self.assertLess(time.monotonic() - start, 15)
+
+    def test_the_pair_reads_ready_only_after_its_warmup_and_until_it_comes_down(self):
+        """Lane 10: the compose healthcheck went healthy during the pair warmup,
+        about 80 s before the serving marks. ready.json, which the healthcheck
+        requires, appears only after the smoke, the warmup and the marks, and
+        is gone when the pair comes down; one left by an earlier run is removed
+        before any worker starts, along with dead servers' pair-lost markers."""
+        import contextlib
+        import io
+
+        events = []
+        with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as shm:
+            out, shm = Path(out), Path(shm)
+            ready = out / launch.READY_FILE
+            ready.write_text("{}\n")
+            dead = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead.wait()
+            stale = shm / f"sglang-ced-pair-lost-{dead.pid}"
+            stale_orderly = shm / f"sglang-orderly-stop-{dead.pid}"
+            live = shm / f"sglang-ced-pair-lost-{os.getpid()}"
+            orderly = shm / f"sglang-orderly-stop-{os.getpid()}"
+            stale.write_text("old\n")
+            stale_orderly.write_text("old\n")
+            live.write_text("another pair\n")
+
+            def popen(command, **kwargs):
+                events.append(
+                    ("start", ready.exists(), stale.exists() or stale_orderly.exists())
+                )
+                return Mock(pid=os.getpid(), poll=Mock(return_value=None))
+
+            def urlopen(request, timeout):
+                body = b'{"choices": [{"text": "Paris"}]}'
+                return contextlib.nullcontext(io.BytesIO(body))
+
+            def record(name):
+                return lambda *args, **kwargs: events.append((name, ready.exists()))
+
+            def record_teardown(*args, **kwargs):
+                # The workers' schedulers see an orderly stop before any signal.
+                events.append(("teardown", ready.exists(), orderly.exists()))
+
+            args = self.args(
+                "--output-dir", str(out), "--serving-mark-dir", str(out / "marks"),
+                "--pair-warmup", "on",
+            )
+            plan = launch.build_plan(args)
+            self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+            with (
+                patch.object(launch.subprocess, "Popen", side_effect=popen),
+                patch.object(launch, "wait_ready"),
+                patch.object(launch.urllib.request, "urlopen", side_effect=urlopen),
+                patch.object(launch, "pair_warmup", side_effect=record("warmup")),
+                patch.object(launch, "watch_pair", side_effect=record("watch")),
+                patch.object(launch, "teardown", side_effect=record_teardown),
+                patch.object(launch, "validate", return_value=("0,1,2,3", None)),
+                patch.object(
+                    launch, "pair_lost_marker",
+                    side_effect=lambda pid: str(shm / f"sglang-ced-pair-lost-{pid}"),
+                ),
+            ):
+                launch.serve(args, plan)
+            self.assertFalse(stale.exists())
+            self.assertFalse(stale_orderly.exists())
+            self.assertTrue(live.exists())
+            self.assertFalse(ready.exists())
+            self.assertTrue((out / "marks").is_dir())
+        starts = [event for event in events if event[0] == "start"]
+        self.assertEqual(len(starts), len(plan["workers"]) + 1)
+        self.assertEqual(set(starts), {("start", False, False)})
+        self.assertEqual(
+            events[len(starts):],
+            [("warmup", False), ("watch", True), ("teardown", False, True)],
+        )
+
+    def test_a_worker_reporting_its_pair_lost_ends_the_watch(self):
+        """Lane 9: the workers reported the lost pair 13 s before any process
+        exited. The watch ends on a worker's pair-lost marker, but never on its
+        /health answering 503, which also happens when the health check's
+        generation does not finish in time under load: here a worker answering
+        503 on every /health for many rounds does not end it."""
+        import http.server
+        import threading
+
+        from sglang.srt.disaggregation import ced_pair_stop
+
+        class Unhealthy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(503)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Unhealthy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        procs = self._fake_pair("import time; time.sleep(60)")
+        worker = procs[1][1]
+        marker = launch.pair_lost_marker(worker.pid)
+        self.assertEqual(marker, ced_pair_stop.marker_path(worker.pid))
+        self.addCleanup(lambda: os.path.exists(marker) and os.unlink(marker))
+        # A generic 503: the worker's /health keeps failing; the watch goes on.
+        launch.watch_pair(procs, interval=0.01, marker_names=["prefill-0"], rounds=50)
+        with open(marker, "w") as f:
+            f.write("side link rank 0: rank 2 exited\n")
+        with self.assertRaisesRegex(RuntimeError, "prefill-0 reports its CED pair lost"):
+            launch.watch_pair(procs, interval=0.01, marker_names=["prefill-0"], rounds=5)
+
+    def test_teardown_stops_the_router_first_and_never_kills_a_gpu_process(self):
+        """The router goes first, so it stops answering for a dead pair; every
+        owned process gets SIGTERM; one still holding a GPU is waited for and
+        never SIGKILLed (SIGKILL of a GPU process has left the driver in
+        NV_ERR_NO_MEMORY); one without a GPU is SIGKILLed after its grace."""
+        router = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        # Ignores SIGTERM: a GPU holder that is slow to go, and a stuck helper.
+        stubborn = (
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "time.sleep(60)"
+        )
+        gpu = subprocess.Popen([sys.executable, "-c", stubborn])
+        helper = subprocess.Popen([sys.executable, "-c", stubborn])
+        procs = [("router", router), ("prefill-0", gpu), ("decode-0", helper)]
+        self.addCleanup(lambda: [p.kill() for _, p in procs])
+        time.sleep(0.5)
+        sent = []
+
+        def kill(pid, sig):
+            sent.append((pid, signal.Signals(sig).name))
+            if pid != gpu.pid or sig != signal.SIGKILL:
+                os.kill(pid, sig)
+
+        launch.teardown(
+            procs,
+            owned_pids=lambda: {gpu.pid, helper.pid},
+            gpu_pids=lambda: {gpu.pid},
+            other_wait_s=0.3,
+            gpu_wait_s=1.0,
+            poll_s=0.05,
+            kill=kill,
+        )
+        self.assertEqual(sent[0], (router.pid, "SIGTERM"))
+        self.assertIn((gpu.pid, "SIGTERM"), sent)
+        self.assertNotIn((gpu.pid, "SIGKILL"), sent)
+        self.assertIn((helper.pid, "SIGKILL"), sent)
+        self.assertIsNotNone(router.poll())
+        self.assertIsNone(gpu.poll())  # left running, not killed
+
+    def test_teardown_logs_each_exit_code_once_and_a_lost_pair_is_logged_once(self):
+        """Lane 11: the decode-death teardown logged "reports its CED pair lost"
+        twice (the watch, then main reprinting the error) and no child's exit
+        code, so exit code 3 could not be confirmed. Teardown logs each child's
+        exit code once however often it polls; the watch's error is a PairDown,
+        which main does not print again."""
+        import contextlib
+        import io
+
+        server = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
+        router = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        procs = [("router", router), ("prefill-0", server)]
+        self.addCleanup(lambda: [p.kill() for _, p in procs])
+        server.wait()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            launch.teardown(
+                procs,
+                owned_pids=lambda: set(),
+                gpu_pids=lambda: set(),
+                other_wait_s=0.2,
+                poll_s=0.05,
+            )
+            launch.teardown(
+                procs, owned_pids=lambda: set(), gpu_pids=lambda: set(), poll_s=0.05
+            )
+        text = out.getvalue()
+        self.assertEqual(text.count(f"prefill-0 (pid {server.pid}) exited with 3"), 1)
+        self.assertEqual(text.count(f"router (pid {router.pid}) exited with"), 1)
+        self.assertTrue(issubclass(launch.PairDown, RuntimeError))
+        with (
+            patch.object(launch, "build_plan", side_effect=launch.PairDown("lost")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(launch.main(["--model", "/missing/checkpoint"]), 1)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_teardown_waits_for_a_prefill_scheduler_that_outlives_its_server(self):
+        """decode-fail.tp0 on 4160d32b69: the launcher (the container's main
+        process) returned while prefill's PP0 scheduler still held its GPU, and
+        no "prefill exited with" line was logged; ending the container then
+        SIGKILLs what still runs. nvidia-smi listed none of the schedulers, so
+        teardown waited only for the servers. A GPU holder left in a worker
+        server's session is now waited for (bounded), and the server's exit code
+        is logged."""
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = os.path.join(tmp, "scheduler.pid")
+            scheduler = (
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "time.sleep(2)"
+            )
+            server_code = (
+                "import os, signal, subprocess, sys, time\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {scheduler!r}])\n"
+                f"open({pid_file!r}, 'w').write(str(child.pid))\n"
+                "signal.signal(signal.SIGTERM, lambda *a: os._exit(3))\n"
+                "time.sleep(60)\n"
+            )
+            decode = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"])
+            prefill = subprocess.Popen(
+                [sys.executable, "-c", server_code], start_new_session=True
+            )
+            procs = [("decode-0", decode), ("prefill-0", prefill)]
+            self.addCleanup(lambda: [p.kill() for _, p in procs])
+            decode.wait()
+            deadline = time.monotonic() + 10
+            while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.1)
+            scheduler_pid = int(open(pid_file).read())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                launch.teardown(
+                    procs,
+                    owned_pids=lambda: {prefill.pid},
+                    gpu_pids=lambda: set(),
+                    other_wait_s=0.2,
+                    gpu_wait_s=10.0,
+                    poll_s=0.05,
+                    gpu_holder=lambda pid: pid == scheduler_pid,
+                )
+            self.assertIsNone(launch._process_start(scheduler_pid))
+            text = out.getvalue()
+            self.assertIn(f"prefill-0 (pid {prefill.pid}) exited with 3", text)
+            self.assertIn(f"decode-0 (pid {decode.pid}) exited with 3", text)
+
+    def test_teardown_gives_a_server_its_grace_after_its_schedulers_exit(self):
+        """decode SIGTERM test on 3c03521948: no "decode exited with" line. A
+        server exits only after its schedulers, and the wait ended the moment
+        the last GPU holder was gone (other_wait_s counted from SIGTERM had long
+        passed), so the server was SIGKILLed just before it would have exited.
+        It now gets other_wait_s from the last GPU holder's exit."""
+        import contextlib
+        import io
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = os.path.join(tmp, "scheduler.pid")
+            scheduler = "import time; time.sleep(1.5)"
+            server_code = (
+                "import signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {scheduler!r}])\n"
+                f"open({pid_file!r}, 'w').write(str(child.pid))\n"
+                "child.wait()\n"
+                "time.sleep(0.5)\n"
+                "sys.exit(3)\n"
+            )
+            decode = subprocess.Popen(
+                [sys.executable, "-c", server_code], start_new_session=True
+            )
+            procs = [("decode", decode)]
+            self.addCleanup(lambda: [p.kill() for _, p in procs])
+            deadline = time.monotonic() + 10
+            while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.1)
+            scheduler_pid = int(open(pid_file).read())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                launch.teardown(
+                    procs,
+                    owned_pids=lambda: {decode.pid},
+                    gpu_pids=lambda: set(),
+                    other_wait_s=1.0,
+                    gpu_wait_s=10.0,
+                    poll_s=0.05,
+                    gpu_holder=lambda pid: pid == scheduler_pid,
+                )
+            text = out.getvalue()
+            self.assertIn(f"decode (pid {decode.pid}) exited with 3", text)
+            self.assertIn("every worker process is gone", text)
+
+    def test_pair_warmup_runs_every_batch_size_then_marks_the_workers(self):
+        """Per-server warmups never run decode at its live batch sizes, nor a
+        CED decode's tail replays for real prompts (CED v2 lane boot 8: ~45-65
+        kernel loads after the mark). The launcher warms the pair through the
+        router at every decode batch size up to --decode-requests, with prefix
+        extends, and only then writes the workers' serving marks, which the
+        workers wait for (MARK=external)."""
+        import http.server
+        import threading
+
+        live, peak, bodies = [0], [0], []
+        lock = threading.Lock()
+
+        class Router(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with lock:
+                    live[0] += 1
+                    peak[0] = max(peak[0], live[0])
+                    bodies.append(body)
+                time.sleep(0.3)  # long enough that a level's requests overlap
+                with lock:
+                    live[0] -= 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"choices": [{"text": "x"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            request_queue_size = 64
+
+        server = Server(("127.0.0.1", 0), Router)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        launch.pair_warmup(url, decode_requests=16, context_length=1 << 20, timeout=30)
+        self.assertEqual(peak[0], 16)
+        sizes = [n for n in launch.PAIR_WARMUP_CONCURRENCY if n <= 16]
+        prefix = 1 + len(launch.PAIR_WARMUP_SUFFIX_WORDS)
+        self.assertEqual(len(bodies), sum(sizes) + prefix)
+        self.assertTrue(all(b["ignore_eos"] and b["max_tokens"] == 32 for b in bodies))
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.args("--serving-mark-dir", directory)
+            plan = launch.build_plan(args)
+            for worker in plan["workers"]:
+                self.assertEqual(worker["env"]["SGLANG_MODULE_LOAD_WATCH_MARK"], "external")
+                self.assertEqual(worker["env"]["SGLANG_MODULE_LOAD_WATCH_DIR"], directory)
+            launch.write_serving_marks(plan["workers"], Path(directory))
+            self.assertEqual(
+                sorted(os.listdir(directory)),
+                sorted(f"sglang-serving-{w['port']}" for w in plan["workers"]),
+            )
+        self.assertFalse(launch.pair_warmup_enabled(self.args()))
+        self.assertTrue(launch.pair_warmup_enabled(self.args("--pair-warmup", "on")))
+        ced = ("--cpu-engram-staging", "--split-cuda-graphs", "--ced-split")
+        self.assertTrue(launch.pair_warmup_enabled(self.args(*ced)))
+        self.assertFalse(
+            launch.pair_warmup_enabled(self.args(*ced, "--pair-warmup", "off"))
+        )
+
     def test_decode_radix_cache_is_decode_only(self):
         flag = "--disaggregation-decode-enable-radix-cache"
         prefill, decode = launch.build_plan(self.args())["workers"]
@@ -1051,6 +1559,71 @@ class TestLaunch(unittest.TestCase):
                     self.assertEqual(plan["hicache_auto"]["ratio"], 8.0)
                     prefill = [w for w in plan["workers"] if "--hicache-ratio" in w["command"]]
                     self.assertEqual(len(prefill), 2)
+                if env.name == "dsv41-1m-ced.env":
+                    # One CED pair on a 4x B200: a two-stage encoder prefill
+                    # without DSpark on GPUs 0-1 whose shared pool holds dozens
+                    # of 1M prompts, a TP2 DSpark decode on GPUs 2-3.
+                    self.assertEqual(plan["physical_gpus"], [0, 1, 2, 3])
+                    prefill, decode = plan["workers"]
+                    self.assertEqual(prefill["env"]["CUDA_VISIBLE_DEVICES"], "0,1")
+                    self.assertEqual(prefill["env"]["SGLANG_PP_LAYER_PARTITION"], "8,13")
+                    self.assertEqual(prefill["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+                    self.assertNotIn("--speculative-algorithm", prefill["command"])
+                    self.assertIn("--speculative-algorithm", decode["command"])
+                    self.assertEqual(
+                        decode["env"]["SGLANG_OPT_DSV41_CED_BOUNDARY_HANDOFF"], "1"
+                    )
+                    memory = plan["memory"]["per_rank"]
+                    self.assertGreater(memory["prefill"]["pool_tokens"], 32 * 1048576)
+                    for stage in memory["prefill"]["stages"]:
+                        self.assertGreaterEqual(
+                            stage["free_gib"], stage["transient_reserve_gib"]
+                        )
+                    self.assertEqual(memory["decode"]["contexts_resident"], 6)
+                if env.name == "dsv41-b300-4x-ced.env":
+                    # A 4x B300: two single-GPU encoder prefills on GPUs 0 and 1
+                    # and a TP2 DSpark decode for 256 requests on GPUs 2-3.
+                    self.assertEqual(plan["physical_gpus"], [0, 1, 2, 3])
+                    p0, p1, decode = plan["workers"]
+                    self.assertEqual(
+                        [w["env"]["CUDA_VISIBLE_DEVICES"] for w in plan["workers"]],
+                        ["0", "1", "2,3"],
+                    )
+                    for prefill in (p0, p1):
+                        command = prefill["command"]
+                        self.assertEqual(command[command.index("--tp-size") + 1], "1")
+                        self.assertNotIn("--pp-size", command)
+                        self.assertNotIn("--speculative-algorithm", command)
+                    command = decode["command"]
+                    self.assertEqual(
+                        command[command.index("--max-running-requests") + 1], "256"
+                    )
+                    memory = plan["memory"]["per_rank"]
+                    self.assertEqual(memory["prefill"]["layers"], "0-20")
+                    self.assertGreater(memory["prefill"]["pool_tokens"], 32 * 1048576)
+                    self.assertGreaterEqual(
+                        memory["prefill"]["free_gib"],
+                        memory["prefill"]["transient_reserve_gib"],
+                    )
+                    self.assertEqual(memory["decode"]["contexts_resident"], 32)
+                if env.name == "dsv41-1m.env":
+                    # One pair on a 4x B200: a full 1M prompt fits the prefill
+                    # pool with room left, decode holds six 1M contexts, and
+                    # both roles wait 20 min for a KV handoff.
+                    self.assertEqual(args.context_length, 1048576)
+                    self.assertEqual(plan["physical_gpus"], [0, 1, 2, 3])
+                    self.assertEqual(plan["hicache_auto"]["ratio"], 8.0)
+                    memory = plan["memory"]["per_rank"]
+                    self.assertGreater(memory["prefill"]["pool_tokens"], 1048576)
+                    self.assertEqual(memory["decode"]["contexts_resident"], 6)
+                    for role in ("prefill", "decode"):
+                        self.assertGreaterEqual(
+                            memory[role]["free_gib"], memory[role]["transient_reserve_gib"]
+                        )
+                    for worker in plan["workers"]:
+                        self.assertEqual(
+                            worker["env"]["SGLANG_DISAGGREGATION_WAITING_TIMEOUT"], "1200"
+                        )
 
     def test_hicache_auto_ratio_fits_host_ram(self):
         resident = ("--cpu-engram-staging", "--resident-engram-pid", "1")

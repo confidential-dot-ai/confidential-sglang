@@ -113,6 +113,20 @@ def window_start(seq_len: int, window: int) -> int:
     return max(0, seq_len - window)
 
 
+# Prefill only: rows at the end of every prompt that must be computed, not taken
+# from the prefix cache, so the boundary state of the whole last window exists.
+_prefill_recompute_rows = 0
+
+
+def set_ced_prefill_recompute_rows(rows: int) -> None:
+    global _prefill_recompute_rows
+    _prefill_recompute_rows = rows
+
+
+def ced_prefill_recompute_rows() -> int:
+    return _prefill_recompute_rows
+
+
 # --- prefill: capture --------------------------------------------------------
 
 

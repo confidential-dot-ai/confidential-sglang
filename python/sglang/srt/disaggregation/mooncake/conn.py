@@ -938,6 +938,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         return None
 
+    def bootstrap_failure_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
+        """The room's own decode ranks if its indices arrived, else every live
+        registered one; decode drops a status for a room it does not hold."""
+        targets = self._room_notify_targets(bootstrap_room)
+        with self.session_lock:
+            peers = [
+                info
+                for session_id, info in self.decode_kv_args_table.items()
+                if session_id not in self.failed_sessions
+            ]
+        for info in peers:
+            target = (info.endpoint, info.dst_port)
+            if target not in targets:
+                targets.append(target)
+        return targets
+
     def _publish_peer_registration(
         self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
     ) -> Optional[str]:
@@ -3343,8 +3359,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if room not in self.transfer_infos:
                         self.transfer_infos[room] = {}
 
-                    self.transfer_infos[room][mooncake_session_id] = (
-                        TransferInfo.from_zmq(waiting_req_bytes)
+                    info = TransferInfo.from_zmq(waiting_req_bytes)
+                    self.transfer_infos[room][mooncake_session_id] = info
+                    self.index_log.note(
+                        room,
+                        f"received indices from {info.endpoint}:{info.dst_port} "
+                        f"({len(self.transfer_infos[room])} of "
+                        f"{required_dst_info_num} decode ranks)",
                     )
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:

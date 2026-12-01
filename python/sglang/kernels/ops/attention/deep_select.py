@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -210,6 +210,17 @@ class _CachedModuleDispatch:
     def __init__(self, mods: list[Module], rows: list[int], fallback: Module):
         self._clusters = tuple(zip(rows, mods, strict=True))
         self._fallback = fallback
+        self.warmed = False
+
+    def warm(self, launch: Callable[["Module", int, int], None]) -> None:
+        """Launch every module once, each on a shape that dispatches to it: CUDA
+        loads a module's kernels at their first launch, which after warmup can
+        stall under Confidential Computing behind GPU work waiting on another
+        process (lane 10 loaded cluster sizes 2, 3, 4, 8 and 16 while serving)."""
+        self.warmed = True
+        for max_rows, module in self._clusters:
+            launch(module, max_rows, 2 * _CLUSTER_MIN_VOCAB_SIZE)
+        launch(self._fallback, 1, _CLUSTER_MIN_VOCAB_SIZE)
 
     def __call__(self, rows: int, vocab_size: int):
         # NOTE: deficiency: cluster + sorted_index supports up to 1M context
@@ -336,6 +347,66 @@ def topk_page_transform(
     return indices
 
 
+def _may_warm(input: torch.Tensor) -> bool:
+    # Extra launches inside a capture would join the graph.
+    return input.is_cuda and not torch.cuda.is_current_stream_capturing()
+
+
+def _warm_launch(
+    module: "Module",
+    rows: int,
+    vocab_size: int,
+    *,
+    topk: int,
+    dtype: torch.dtype,
+    indices_type: torch.dtype,
+    page_size: Optional[int],
+    return_value: bool,
+    device: torch.device,
+) -> None:
+    """One launch of ``module`` on random rows of the call's kind."""
+    input = aligned_new_empty(
+        (rows, vocab_size),
+        dtype,
+        device,
+        alignment_bytes=_INPUT_STRIDE_ALIGNMENT_BYTES,
+    )
+    input.normal_()
+    out = aligned_new_empty(
+        (rows, topk),
+        indices_type,
+        device,
+        alignment_bytes=_OUTPUT_STRIDE_ALIGNMENT_BYTES,
+    )
+    values = (
+        aligned_new_empty(
+            (rows, topk), dtype, device, alignment_bytes=_OUTPUT_STRIDE_ALIGNMENT_BYTES
+        )
+        if return_value
+        else None
+    )
+    page_table = None
+    if page_size is not None:
+        pages = -(-vocab_size // page_size)
+        page_table = torch.zeros((rows, pages), dtype=torch.int32, device=device)
+    module.topk(
+        input,
+        values,
+        out,
+        None,
+        None,
+        None,
+        page_table,
+        page_size or 0,
+        topk,
+        input.untyped_storage().nbytes()
+        - input.storage_offset() * input.element_size(),
+        -1,
+        0.0,
+        False,
+    )
+
+
 def _launch_topk_impl(
     input: torch.Tensor,
     topk: int,
@@ -365,6 +436,18 @@ def _launch_topk_impl(
         return_value=return_value,
         page_transform=page_table is not None,
     )
+    if not dispatch.warmed and _may_warm(input):
+        dispatch.warm(
+            functools.partial(
+                _warm_launch,
+                topk=topk,
+                dtype=dtype,
+                indices_type=indices_type,
+                page_size=page_size if page_table is not None else None,
+                return_value=return_value,
+                device=input.device,
+            )
+        )
     values = None
     if return_value:
         values = aligned_new_empty(
