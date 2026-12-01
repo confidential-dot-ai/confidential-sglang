@@ -346,7 +346,12 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.common import (
+    _req_radix_key,
+    checkpoint_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -542,6 +547,8 @@ class Scheduler(
         self.watchdog_heartbeats: int = 0
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
+        # Prefill-rate estimate for the PD prefill start deadline; built on first use.
+        self._admit_rate_state: Optional[dict] = None
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         self.init_soft_watchdog()
 
@@ -2373,7 +2380,7 @@ class Scheduler(
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
         ):
-            local_reqs = self._poll_timeout_aborts()
+            local_reqs = self._poll_timeout_aborts() + self._prefill_admit_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
@@ -3902,6 +3909,7 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self._prefill_admit_note(req, is_retracted)
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
@@ -4015,6 +4023,120 @@ class Scheduler(
             status_code=HTTPStatus.TOO_MANY_REQUESTS,
         )
         return True
+
+    def _prefill_admit_note(self, req: Req, is_retracted: bool) -> None:
+        """confidential-sglang: record what a new PD prefill request costs, its
+        prompt tokens the prefix cache does not hold, for the start deadline
+        (`_prefill_admit_aborts`). Runs on every rank in the same order, so the
+        cache walk does the same on each; only rank 0 decides."""
+        req.admit_state = None
+        if is_retracted or envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() <= 0:
+            return
+        tokens = req.origin_input_ids
+        cached = 0
+        try:
+            key = _req_radix_key(self.tree_cache, req, tokens)
+            cached = self.tree_cache.match_prefix(
+                MatchPrefixParams(key=key)
+            ).device_prefix_len
+        except Exception as e:  # an estimate only; count the whole prompt
+            logger.debug(f"prefill admit: prefix match failed: {e!r}")
+        req.admit_uncached = max(1, len(tokens) - cached)
+        req.admit_t = time.perf_counter()
+        req.admit_state = "new"
+
+    def _prefill_admit_aborts(self) -> List[AbortReq]:
+        """confidential-sglang: refuse with 429 each new PD prefill request
+        whose prefill would end more than SGLANG_PREFILL_ADMIT_DEADLINE_S after
+        it arrived. Estimate: the uncached tokens of the requests admitted
+        before it (queued or chunking) plus its own, over the prefill rate
+        measured while this worker had queued work. Rank 0 only; the aborts
+        go to every rank through the request broadcast. A request with nothing
+        ahead of it is admitted whatever its size."""
+        deadline_s = envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get()
+        if deadline_s <= 0 or self.disagg_prefill_bootstrap_queue is None:
+            return []
+        now = time.perf_counter()
+        st = self._admit_rate_state
+        if st is None:
+            st = self._admit_rate_state = {
+                "t": now, "tok": self.processed_tokens_counter, "busy": False,
+                "acc_s": 0.0, "acc_tok": 0, "rate": None, "log_t": 0.0,
+            }
+        if st["busy"]:
+            st["acc_s"] += now - st["t"]
+            st["acc_tok"] += self.processed_tokens_counter - st["tok"]
+            if st["acc_s"] >= 2.0:
+                sample = st["acc_tok"] / st["acc_s"]
+                if sample > 0:
+                    st["rate"] = (
+                        sample if st["rate"] is None
+                        else 0.7 * st["rate"] + 0.3 * sample
+                    )
+                st["acc_s"], st["acc_tok"] = 0.0, 0
+        st["t"], st["tok"] = now, self.processed_tokens_counter
+        waiting = list(self.waiting_queue)
+        chunked = self.chunked_req
+        st["busy"] = bool(waiting) or chunked is not None
+        rate = max(
+            envs.SGLANG_PREFILL_ADMIT_MIN_TOK_S.get(),
+            st["rate"] or envs.SGLANG_PREFILL_ADMIT_INIT_TOK_S.get(),
+        )
+
+        pending = [
+            r
+            for r in list(self.disagg_prefill_bootstrap_queue.queue) + waiting
+            if r.admit_state in ("new", "admitted")
+        ]
+        if not any(r.admit_state == "new" for r in pending):
+            return []
+        pending.sort(key=lambda r: r.admit_t)
+        chunk_left = 0
+        if chunked is not None and chunked.admit_state == "admitted":
+            chunk_left = max(
+                0, len(chunked.origin_input_ids) - len(chunked.fill_ids)
+            )
+        # HRRN ages by processed tokens over size**exponent, so a request is
+        # overtaken by smaller ones almost at once and waits only for those.
+        size_ordered = self.schedule_policy == "hrrn"
+        margin = envs.SGLANG_PREFILL_ADMIT_MARGIN_S.get()
+        admitted: List[int] = []
+        aborts: List[AbortReq] = []
+        for r in pending:
+            if r.admit_state == "admitted":
+                admitted.append(r.admit_uncached)
+                continue
+            ahead = chunk_left + sum(
+                n for n in admitted if not size_ordered or n <= r.admit_uncached
+            )
+            eta = (now - r.admit_t) + (ahead + r.admit_uncached) / rate + margin
+            if ahead > 0 and eta > deadline_s:
+                r.admit_state = "refused"
+                msg = (
+                    f"Server busy: this request cannot start within "
+                    f"{deadline_s:g} s. Retry later."
+                )
+                aborts.append(
+                    AbortReq(
+                        rid=r.rid,
+                        abort_message=msg,
+                        finished_reason={
+                            "type": "abort",
+                            "status_code": HTTPStatus.TOO_MANY_REQUESTS,
+                            "message": msg,
+                        },
+                    )
+                )
+                if now - st["log_t"] > 1.0:
+                    st["log_t"] = now
+                    logger.info(
+                        f"prefill admit: refused {r.rid} uncached={r.admit_uncached} "
+                        f"ahead={ahead} rate={rate:.0f} tok/s eta={eta:.1f}s"
+                    )
+            else:
+                r.admit_state = "admitted"
+                admitted.append(r.admit_uncached)
+        return aborts
 
     def _poll_timeout_aborts(self) -> List[AbortReq]:
         """Emit aborts only; every rank must drop the same requests in the
