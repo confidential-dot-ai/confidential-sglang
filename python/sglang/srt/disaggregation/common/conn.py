@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.index_log import IndexExchangeLog
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -313,6 +314,8 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
+    _status_lock = threading.Lock()
+    index_log = IndexExchangeLog()
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -437,6 +440,10 @@ class CommonKVManager(BaseKVManager):
         logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
+        self._status_lock = threading.Lock()
+        self.index_log = IndexExchangeLog(
+            verbose=envs.SGLANG_LOG_DISAGG_KV_INDICES.get()
+        )
         self._socket_cache: Dict[str, zmq.Socket] = {}
         self._monitor_cache: Dict[str, zmq.Socket] = {}
         self._socket_send_locks: Dict[str, threading.Lock] = {}
@@ -721,34 +728,39 @@ class CommonKVManager(BaseKVManager):
             )
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
-        current = self.request_status.get(bootstrap_room)
-        if current is None:
-            # The room does not exist yet, or clear() already popped it. Only a
-            # request's opening status may create it: Bootstrapping normally, or
-            # WaitingForInput for a dummy CP rank (see CommonKVSender.__init__).
-            # Anything else would resurrect a concluded room and pollute a later
-            # request that reuses the same bootstrap_room.
-            if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
-                # A new room lifecycle drops deferred-ACK state left by the
-                # previous request that used this bootstrap_room.
-                self._deferred_ack_targets.pop(bootstrap_room, None)
-                self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
-                self._staging_outstanding.pop(bootstrap_room, None)
-                self._forget_sends(bootstrap_room)
-                self.request_status[bootstrap_room] = status
-            return
-        if status == KVPoll.Failed:
+        # The bootstrap thread and the scheduler thread can both open the same
+        # room: unlocked, the sender's late Bootstrapping could overwrite the
+        # WaitingForInput the indices just set, and the room then waited out
+        # the bootstrap timeout with its indices received (upstream #52976).
+        with self._status_lock:
+            current = self.request_status.get(bootstrap_room)
+            if current is None:
+                # The room does not exist yet, or clear() already popped it. Only
+                # a request's opening status may create it: Bootstrapping
+                # normally, or WaitingForInput for a dummy CP rank or indices
+                # that arrive before the sender. Anything else would resurrect a
+                # concluded room and pollute a later request that reuses the
+                # same bootstrap_room.
+                if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+                    # A new room lifecycle drops deferred-ACK state left by the
+                    # previous request that used this bootstrap_room.
+                    self._deferred_ack_targets.pop(bootstrap_room, None)
+                    self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+                    self._staging_outstanding.pop(bootstrap_room, None)
+                    self._forget_sends(bootstrap_room)
+                    self.request_status[bootstrap_room] = status
+                return
+            if status != KVPoll.Failed:
+                if current != KVPoll.Failed:
+                    # Failed is terminal and sorts lowest, so max() must not
+                    # see it.
+                    self.request_status[bootstrap_room] = max(current, status)
+                return
             self.request_status[bootstrap_room] = KVPoll.Failed
-            if self.deferred_bootstrap is not None:
-                self._notify_bootstrap(
-                    bootstrap_room, self.deferred_bootstrap.fail(bootstrap_room)
-                )
-            return
-        if current == KVPoll.Failed:
-            # Failed is terminal. It also sorts lowest, so the max() below would
-            # happily promote it back to Transferring or Success.
-            return
-        self.request_status[bootstrap_room] = max(current, status)
+            if self.deferred_bootstrap is None:
+                return
+            notification = self.deferred_bootstrap.fail(bootstrap_room)
+        self._notify_bootstrap(bootstrap_room, notification)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -822,6 +834,18 @@ class CommonKVManager(BaseKVManager):
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
             self.failure_records[bootstrap_room] = failure_reason
+
+    def bootstrap_failure_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
+        """Decode endpoints told when a room fails in bootstrap. None here: a
+        backend that knows its registered decode ranks overrides this."""
+        return []
+
+    def describe_bootstrap(self, bootstrap_room: int) -> str:
+        """Prefill's view of a room's index exchange, for its failure log."""
+        return (
+            f"index messages from {len(self.transfer_infos.get(bootstrap_room, ()))} "
+            f"decode ranks; {self.index_log.describe(bootstrap_room)}"
+        )
 
     def _room_notify_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
         infos = self.transfer_infos.get(bootstrap_room)
@@ -1068,9 +1092,15 @@ class CommonKVManager(BaseKVManager):
             self.update_status(bootstrap_room, KVPoll.Success)
             return
         if status == KVPoll.Failed:
-            self.record_failure(
-                bootstrap_room, failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
+            reason = failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
+            logger.warning(
+                "Prefill rank %s failed room %s: %s; index messages: %s",
+                prefill_rank,
+                bootstrap_room,
+                reason,
+                self.index_log.describe(bootstrap_room),
             )
+            self.record_failure(bootstrap_room, reason)
             self.update_status(bootstrap_room, KVPoll.Failed)
             return
         logger.warning(
@@ -2342,6 +2372,7 @@ class CommonKVSender(BaseKVSender):
                 return
         # Bootstrap timeout clock starts after the registration above.
         self.init_time = time.time()
+        self.kv_mgr.index_log.note(bootstrap_room, "prefill request opened")
 
     def _register_prefill_dp_rank(self):
         """Register this request's prefill dp_rank to the bootstrap server."""
@@ -2559,12 +2590,24 @@ class CommonKVSender(BaseKVSender):
             "which means prefill instances fail to receive the KV indices from the decode instance of this request. "
             "If a greater mean TTFT is acceptable, you can 'export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600' (10 minutes) to relax the timeout condition. "
         )
-        self.kv_mgr.record_failure(
-            self.bootstrap_room,
+        reason = (
             f"Request {self.bootstrap_room} timed out after {elapsed:.1f}s "
-            f"in KVPoll.Bootstrapping",
+            f"in KVPoll.Bootstrapping"
         )
-        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        # Without its indices prefill may not know which decode holds the room;
+        # unnotified, decode would hold it until its own waiting timeout.
+        targets = self.kv_mgr.bootstrap_failure_targets(self.bootstrap_room)
+        logger.warning(
+            "%s; %s; failing it on decode at %s",
+            reason,
+            self.kv_mgr.describe_bootstrap(self.bootstrap_room),
+            targets or "no known endpoint",
+        )
+        self.kv_mgr.conclude_failure(
+            bootstrap_room=self.bootstrap_room,
+            failure_reason=reason,
+            targets=targets,
+        )
         return KVPoll.Failed
 
     def clear(self) -> None:
@@ -2583,7 +2626,10 @@ class CommonKVSender(BaseKVSender):
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
             if status in (KVPoll.Success, KVPoll.Failed):
                 self.conclude_state = status
-        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        # Under the status lock: a status write that read the room before this
+        # pop must not write it back after (upstream #53037).
+        with self.kv_mgr._status_lock:
+            self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self._retire_sends()
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
@@ -3056,6 +3102,12 @@ class CommonKVReceiver(BaseKVReceiver):
             ):
                 self.invalidate_cached_bootstrap_infos()
                 return
+            self.kv_mgr.index_log.note(
+                self.bootstrap_room,
+                f"sent {len(kv_indices)} indices to "
+                f"{bootstrap_info['rank_ip']}:{bootstrap_info['rank_port']}"
+                + (" (dummy)" if bootstrap_info["is_dummy"] else ""),
+            )
 
         self.init_time = time.time()
 
@@ -3068,6 +3120,12 @@ class CommonKVReceiver(BaseKVReceiver):
         logger.warning_once(
             "Some requests fail to receive KV Cache transfer done signal after bootstrapping. "
             "If a greater mean TTFT is acceptable, you can 'export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=600' (10 minutes) to relax the timeout condition. "
+        )
+        logger.warning(
+            "Room %s got no transfer status from prefill in %.1f s; index messages: %s",
+            self.bootstrap_room,
+            elapsed,
+            self.kv_mgr.index_log.describe(self.bootstrap_room),
         )
         self.kv_mgr.record_failure(
             self.bootstrap_room,
@@ -3106,7 +3164,10 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = (
                 status if status in (KVPoll.Success, KVPoll.Failed) else KVPoll.Failed
             )
-        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        # Under the status lock: a status write that read the room before this
+        # pop must not write it back after (upstream #53037).
+        with self.kv_mgr._status_lock:
+            self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

@@ -56,6 +56,8 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.debug_utils import module_load_watch
+from sglang.srt.disaggregation import ced_pair_stop
 from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
     EngineInfoBootstrapServer,
@@ -932,6 +934,9 @@ class Engine(EngineScoreMixin, EngineBase):
             Tuple of (SchedulerInitResult, scheduler_procs).
             scheduler_procs is None for RayEngine (uses Ray actors instead).
         """
+        # A marker under this pid is an earlier process's (pid reuse).
+        ced_pair_stop.clear_pair_lost(os.getpid())
+        atexit.register(ced_pair_stop.exit_nonzero_after_a_stop)
         scheduler_procs = []
         use_dp_controller = (
             get_parallel().num_dp_ranks > 1 or get_exec().moe.ep_join_mode == "scale"
@@ -984,6 +989,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         with (
                             memory_saver_adapter.configure_subprocess(),
                             numa_utils.configure_subprocess(server_args, gpu_id),
+                            module_load_watch.preload_into_subprocess(),
                         ):
                             proc.start()
 
@@ -1014,7 +1020,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 ),
             )
             try:
-                proc.start()
+                with module_load_watch.preload_into_subprocess():
+                    proc.start()
             finally:
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()

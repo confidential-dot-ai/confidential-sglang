@@ -5,6 +5,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers import eager_gemm_shapes
 
 _linear_bf16_fp32_algo = envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get()
 _HPC_GEMM_WEIGHT_CACHE_ATTR = "_sglang_bf16xfp32_weight_cache"
@@ -140,6 +141,13 @@ def linear_bf16_fp32(
     *,
     hpc_kernel_min_m: Optional[int] = None,
 ) -> torch.Tensor:
+    if eager_gemm_shapes.active:
+        eager_gemm_shapes.note(
+            "linear_bf16_fp32",
+            x,
+            y,
+            lambda rows: linear_bf16_fp32(rows, y, hpc_kernel_min_m=hpc_kernel_min_m),
+        )
     if hpc_kernel_min_m is not None:
         output = _linear_bf16_fp32_hpc(x, y, min_m=hpc_kernel_min_m)
         if output is not None:

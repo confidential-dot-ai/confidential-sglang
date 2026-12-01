@@ -103,6 +103,11 @@ for path in layouts.glob("*.json"):
     assert "/data0" not in path.read_text(), f"{path} names a host path"
 print("layouts:", " ".join(names))
 
+# The module-load shim, loaded from a fixed path (no compiler at run time).
+import ctypes
+ctypes.CDLL("/opt/sglang/lib/libsglang_cuda_load_shim.so")
+print("C helpers: cuda_load_shim")
+
 # CPU simulator (chart inference.mode: simulator), outside the default import path.
 import sys
 sys.path.insert(0, "/opt/confidential-inference/sglang-simulator/src")

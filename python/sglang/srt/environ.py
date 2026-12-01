@@ -337,6 +337,12 @@ class Envs:
     # ===================================================================
     # Decompress request bodies tagged with `x-body-compressed`.
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
+    # confidential-sglang: a stream whose first chunk takes longer than this (a long
+    # prefill, a queue) gets its HTTP 200 right away and an SSE keep-alive comment
+    # every _INTERVAL_S until output starts, so proxies and OpenRouter do not time
+    # out a silent connection. Errors after that go in-stream. 0 disables.
+    SGLANG_STREAM_KEEPALIVE_AFTER_S = EnvFloat(5.0)
+    SGLANG_STREAM_KEEPALIVE_INTERVAL_S = EnvFloat(10.0)
     # Override parsed request fields from headers.
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
     # Name prefix of the usage accounting response headers on the kimi_k3 chat
@@ -408,9 +414,36 @@ class Envs:
     # else /tmp); see debug_utils/cuda_coredump.py.
     SGLANG_CUDA_COREDUMP_DIR = EnvStr(None)
     SGLANG_FORCE_SHUTDOWN = EnvBool(False)
+    # kill_process_tree SIGTERMs children holding a GPU device and waits this long
+    # for them instead of SIGKILLing them (utils/process.py).
+    SGLANG_KILL_TREE_GPU_WAIT_S = EnvFloat(30.0)
     SGLANG_PYSPY_DUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH = EnvBool(True)
     SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS = EnvFloat(60.0)
+    # Log every CUDA module or kernel load after the warmups ended (they stall or
+    # hang under Confidential Computing behind waiting GPU work): Triton loads in
+    # Python, everything else through the LD_PRELOAD shim (see
+    # debug_utils/module_load_watch.py). FAIL: a Triton load after warmup raises.
+    # DIR: where the warmups' end leaves its mark for the schedulers.
+    SGLANG_MODULE_LOAD_WATCH = EnvBool(False)
+    SGLANG_MODULE_LOAD_WATCH_FAIL = EnvBool(False)
+    SGLANG_MODULE_LOAD_WATCH_DIR = EnvStr("/dev/shm")
+    # Who writes the serving mark: "warmup" (the end of the server's own warmups)
+    # or "external" (another process, such as the DSV4.1 launcher after warming
+    # the whole pair).
+    SGLANG_MODULE_LOAD_WATCH_MARK = EnvStr("warmup")
+    # PRELOAD: the shim's .so, which the engine LD_PRELOADs into its scheduler
+    # processes only. Read by the C shim itself (debug_utils/cuda_load_shim): its
+    # log directory (cuda-loads.<pid> inside, made at the first line; else
+    # stderr), "1" to log before the mark too, and "abort" / "error" to fail a
+    # load after the mark.
+    SGLANG_CUDA_LOAD_SHIM_PRELOAD = EnvStr(None)
+    SGLANG_CUDA_LOAD_SHIM_LOG = EnvStr(None)
+    SGLANG_CUDA_LOAD_SHIM_ALL = EnvBool(False)
+    SGLANG_CUDA_LOAD_SHIM_FAIL = EnvStr(None)
+    # Read by the shim: "1" adds a native backtrace (dladdr names) to each load
+    # it logs.
+    SGLANG_CUDA_LOAD_SHIM_BACKTRACE = EnvBool(False)
 
     # ===================================================================
     # Constrained decoding and grammar
@@ -426,6 +459,9 @@ class Envs:
     SGLANG_TEST_STUCK_DP_CONTROLLER = EnvFloat(0)
     SGLANG_TEST_STUCK_SCHEDULER_INIT = EnvFloat(0)
     SGLANG_TEST_STUCK_TOKENIZER = EnvFloat(0)
+    # While <dir>/decode-fail.tp<rank> exists, that PD decode scheduler raises
+    # from its event loop (checked at most once a second; unset: never).
+    SGLANG_TEST_DECODE_FAIL_DIR = EnvStr("")
     SGLANG_TEST_CRASH_AFTER_STREAM_OUTPUTS = EnvInt(0)
     SGLANG_TEST_REQUEST_TIME_STATS = EnvBool(False)
     SGLANG_TEST_DISAGG_FAILURE_PROB = EnvFloat(0.0)
@@ -716,6 +752,10 @@ class Envs:
     # classic HRRN; above 1 leans toward shortest-first (warm turns ahead of cold
     # prompts) while still aging every request.
     SGLANG_HRRN_SIZE_EXPONENT = EnvFloat(1.0)
+    # Under HRRN, a long prompt's next chunk leaves room for shorter waiting
+    # requests but keeps at least this share of the chunk budget; 1 disables the
+    # reservation. 0.25 is a judgment call, not measured.
+    SGLANG_HRRN_CHUNK_MIN_SHARE = EnvFloat(0.25)
     # Window for the token-weighted recent cache-hit rate used to estimate
     # waiting-queue prefill load.
     SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS = EnvFloat(15.0)
@@ -869,6 +909,9 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # Log every KV index message (decode send, prefill receipt) per room; off,
+    # the last lines per room are kept and logged only when the room fails.
+    SGLANG_LOG_DISAGG_KV_INDICES = EnvBool(False)
     # Seconds a unified-memory page move waits for network transfers before it
     # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
     SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)
@@ -2144,6 +2187,20 @@ class Envs:
     # leave an unset prefill max_seq_len uncapped. Not validated with bounded SWA replay;
     # ignored under context parallelism.
     SGLANG_OPT_DSV41_PREFILL_GRAPH_EAGER_INDEXER = EnvBool(False)
+    # DeepSeek-V4.1 boot: run the low-ratio source projections (the GEMMs eager
+    # breaks issue at the live row count), then every eager GEMM shape noted in
+    # layers/eager_gemm_shapes.py, at every M from 1 to MAX_ROWS (0: the
+    # chunked-prefill size), so cuBLASLt loads every kernel they can pick first.
+    SGLANG_OPT_DSV41_WARM_LIVE_ROW_GEMMS = EnvBool(True)
+    # With it: run each distinct routed MoE block at every power-of-two token
+    # count and at each trtllm-gen tile's tokens-per-expert threshold, so every
+    # tile's and tactic's kernels load at boot.
+    SGLANG_OPT_DSV41_WARM_MOE_TILES = EnvBool(True)
+    # With it: run torch's sort, index_fill_ and cat once per dtype and size
+    # class (deepseek_v4_warmup.warm_torch_size_classes) so their kernels load
+    # at boot.
+    SGLANG_OPT_DSV41_WARM_TORCH_OPS = EnvBool(True)
+    SGLANG_DSV41_WARM_LIVE_ROW_GEMMS_MAX_ROWS = EnvInt(0)
     # DeepSeek-V4.1 CED split for PD (set on both workers): prefill builds and runs
     # only the encoder layers (through the last kv_source layer) and hands their KV
     # plus a wider SWA window to decode; decode replays each prompt's tail through

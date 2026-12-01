@@ -26,8 +26,11 @@ SOURCE_RECORD = ROOT / "SOURCE_RECORD.json"
 GIB = 1024**3
 # The prefill graph cap the server applies when none is given (deepseek_v4_hook.py).
 CAPTURED_INDEXER_MAX_SEQ_LEN = 16384
-# Worker TP sizes. TP1 cannot hold the ~294 GiB of weights on one B200 or B300.
+# Worker TP sizes. TP1 cannot hold the ~294 GiB of weights on one B200 or B300,
+# but a CED-split prefill builds only the encoder (layers 0-20, ~148 GiB), which
+# fits one B300 (or one B200 with a small pool).
 TP_SIZES = (2, 4, 8)
+PREFILL_TP_SIZES = (1, *TP_SIZES)
 
 # Per-rank memory of a DSV4.1 FP8 worker, measured on the B200 CC VM from the
 # release-21eacbd216 TP2 pair's logs (2026-10-19). Pool sizing (--memory-profile)
@@ -61,6 +64,19 @@ CED_PP2_STAGES = (
     dict(layers="0-7", weights_gib=57.33, kv_bytes=326, ring_share=8 / 40),
     dict(layers="8-20", weights_gib=90.69, kv_bytes=1304, ring_share=13 / 40),
 )
+# A TP1 CED-split prefill holds both stages on one GPU: their weights, KV slots
+# and SWA rings add up (no embedding or LM head is counted twice: stage 0 has the
+# embedding and vision tower, stage 1 the LM head).
+CED_TP1_ENCODER = dict(
+    layers="0-20",
+    weights_gib=round(sum(s["weights_gib"] for s in CED_PP2_STAGES), 2),
+    kv_bytes=sum(s["kv_bytes"] for s in CED_PP2_STAGES),
+    ring_share=sum(s["ring_share"] for s in CED_PP2_STAGES),
+)
+
+
+def ced_tp1_prefill(args):
+    return args.ced_split and args.prefill_tp == 1 and args.prefill_pp == 1
 
 
 def pool_size(text):
@@ -77,13 +93,14 @@ def parser():
     p.add_argument("--python", default=sys.executable)
     p.add_argument("--num-prefill", type=int, default=1, help="Prefill workers")
     p.add_argument("--num-decode", type=int, default=1, help="Decode workers")
-    for role in ("prefill", "decode"):
+    for role, sizes in (("prefill", PREFILL_TP_SIZES), ("decode", TP_SIZES)):
         p.add_argument(
             f"--{role}-tp",
             type=int,
-            choices=TP_SIZES,
+            choices=sizes,
             default=2,
-            help=f"TP (= EP) size of each {role} worker",
+            help=f"TP (= EP) size of each {role} worker"
+            + ("; 1 only with --ced-split (encoder layers only)" if role == "prefill" else ""),
         )
     p.add_argument(
         "--gpus",
@@ -330,6 +347,13 @@ def parser():
         help="Prefill-only --swa-prefix-tails; default keeps the server's 4x request cap",
     )
     p.add_argument(
+        "--decode-swa-prefix-tails",
+        type=int,
+        help="Decode-only --swa-prefix-tails: radix-cached prefixes whose SWA tail "
+        "decode keeps resumable (one window plus one page each, on every layer and "
+        "the draft's); default keeps the server's 4x request cap",
+    )
+    p.add_argument(
         "--prefill-hicache-ratio",
         type=hicache_ratio,
         help="Enable HiCache on prefill with a host pool this many times its GPU KV "
@@ -455,6 +479,22 @@ def parser():
     )
     p.add_argument("--smoke-timeout", type=int, default=600)
     p.add_argument(
+        "--pair-warmup",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="After the smoke test, run requests through the router at every "
+        "decode batch size and at assorted prompt and prefix lengths, so both "
+        "workers (and a CED decode's tail replays) load their kernels before the "
+        "pair serves; auto: on with --ced-split",
+    )
+    p.add_argument(
+        "--serving-mark-dir",
+        type=Path,
+        help="Module-load watch: the workers wait for this launcher's serving mark "
+        "(written here after the pair warmup) instead of marking at the end of "
+        "their own warmups, which never ran the pair's live shapes",
+    )
+    p.add_argument(
         "--resident-engram-pid",
         type=int,
         help="PID holding complete read-only mlocked Engram shards",
@@ -529,7 +569,7 @@ def weights_gib(tp):
 def swa_rings(args, role):
     """Requests plus prefix tails: each holds one sliding-window ring per rank."""
     if role == "decode":
-        return args.decode_requests
+        return args.decode_requests + (args.decode_swa_prefix_tails or 0)
     tails = args.prefill_swa_prefix_tails
     return args.prefill_requests * (5 if tails is None else 1) + (tails or 0)
 
@@ -614,6 +654,19 @@ def pool_estimate(args, role, tp, tokens=None):
             stages=stages,
             estimated="per-stage weights, KV bytes, graphs and SWA share",
         )
+    if role == "prefill" and ced_tp1_prefill(args):
+        return dict(
+            layers=CED_TP1_ENCODER["layers"],
+            **rank_budget(
+                args,
+                role,
+                weights=CED_TP1_ENCODER["weights_gib"],
+                kv_bytes=CED_TP1_ENCODER["kv_bytes"],
+                ring_share=CED_TP1_ENCODER["ring_share"],
+                tokens=tokens,
+            ),
+            estimated="sum of the two CED PP2 stages' weights, KV bytes and SWA share",
+        )
     return rank_budget(
         args, role, weights=weights_gib(tp), kv_bytes=KV_BYTES_PER_TOKEN, tokens=tokens
     )
@@ -633,6 +686,14 @@ def hicache_host_bytes(args, tp, tokens, ratio=None):
         return sum(
             int(ratio * (tokens * stage["kv_bytes"] + rings * stage["ring_share"]))
             for stage in CED_PP2_STAGES
+        )
+    if ced_tp1_prefill(args):
+        return int(
+            ratio
+            * (
+                tokens * CED_TP1_ENCODER["kv_bytes"]
+                + rings * CED_TP1_ENCODER["ring_share"]
+            )
         )
     device = tokens * KV_BYTES_PER_TOKEN + rings
     return int(ratio * device) * ranks
@@ -808,6 +869,10 @@ def validate(args):
         raise ValueError("num_prefill and num_decode must be positive")
     if args.prefill_pp > 1 and args.prefill_tp != 2:
         raise ValueError("--prefill-pp splits a two-GPU worker; needs --prefill-tp 2")
+    if args.prefill_tp == 1 and not args.ced_split:
+        raise ValueError(
+            "--prefill-tp 1 needs --ced-split: only the encoder layers fit one GPU"
+        )
     resolve_pool_sizes(args)
     resolve_hicache_ratio(args)
     num_gpus = args.num_prefill * args.prefill_tp + args.num_decode * args.decode_tp
@@ -1042,6 +1107,12 @@ def build_plan(args):
             FLASHINFER_WORKSPACE_BASE=str(cache / "flashinfer"),
             CUDA_CACHE_PATH=str(cache / "nv"),
             SGLANG_CACHE_DIR=str(cache),
+            # These three default under HOME, not SGLANG_CACHE_DIR: without them a
+            # kernel-cache seed of this tree misses SGLang JIT modules, torch
+            # extensions (HiCache's hash) and CuTe DSL kernels.
+            SGLANG_JIT_CACHE_DIR=str(cache / "jit"),
+            TORCH_EXTENSIONS_DIR=str(cache / "torch_extensions"),
+            CUTE_DSL_CACHE_DIR=str(cache / "cute_dsl"),
         )
         if args.prefill_bounded_replay:
             env["SGLANG_OPT_DSV41_PREFILL_TAIL"] = "1"
@@ -1132,6 +1203,8 @@ def build_plan(args):
             command += ["--disaggregation-decode-enable-radix-cache"]
         if role == "prefill" and args.prefill_swa_prefix_tails is not None:
             command += ["--swa-prefix-tails", str(args.prefill_swa_prefix_tails)]
+        if role == "decode" and args.decode_swa_prefix_tails is not None:
+            command += ["--swa-prefix-tails", str(args.decode_swa_prefix_tails)]
         if role == "prefill" and (
             args.prefill_hicache_ratio is not None
             or args.prefill_hicache_size_gib is not None
@@ -1207,11 +1280,15 @@ def build_plan(args):
                 "--disable-prefill-cuda-graph",
                 "--enable-decoder-swa-bounded-replay",
             ]
+        if args.serving_mark_dir is not None:
+            env["SGLANG_MODULE_LOAD_WATCH_MARK"] = "external"
+            env["SGLANG_MODULE_LOAD_WATCH_DIR"] = str(args.serving_mark_dir)
         worker = dict(
             name=spec["name"],
             command=command,
             env=env,
             url=f"http://127.0.0.1:{spec['port']}",
+            port=spec["port"],
         )
         if role == "prefill" and args.num_prefill > 1:
             worker["bootstrap_port"] = spec["bootstrap_port"]
@@ -1221,7 +1298,7 @@ def build_plan(args):
     prefill = (
         f"PP{args.prefill_pp}xTP1{' CED' if args.ced_split else ''} prefill"
         if args.prefill_pp > 1
-        else f"TP{ptp} prefill"
+        else f"TP{ptp}{' CED' if args.ced_split else ''} prefill"
     )
     if n == m == 1 and ptp == dtp == 2 and args.prefill_pp == 1:
         topology = "1x(TP2 prefill + TP2 decode)"
@@ -1456,12 +1533,21 @@ def resident_engram_bytes(model, pid):
     return sum(credited.values())
 
 
+def has_tp_group(worker):
+    command = worker["command"]
+    return (
+        "--pp-size" not in command
+        and command[command.index("--tp-size") + 1] != "1"
+    )
+
+
 def custom_all_reduce_probe_gpus(plan):
     return [
         worker["env"]["CUDA_VISIBLE_DEVICES"]
         for worker in plan["workers"]
-        # A PP worker runs TP1 per stage, so it has no TP all-reduce to probe.
-        if "--pp-size" not in worker["command"]
+        # A PP worker runs TP1 per stage and a TP1 worker has one GPU, so
+        # neither has a TP all-reduce to probe.
+        if has_tp_group(worker)
     ]
 
 
@@ -1754,6 +1840,105 @@ def compact_host_memory():
     return blocks
 
 
+# Decode batch sizes the pair warmup runs (capped at --decode-requests): DSpark's
+# graph buckets and some between.
+PAIR_WARMUP_CONCURRENCY = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+# Prompt lengths (words, about a token each) its requests cycle through: short
+# prompts, chunk tails and a multi-chunk prompt.
+PAIR_WARMUP_PROMPT_WORDS = (7, 61, 130, 1000, 4100, 9000)
+# Suffixes on one cached prefix: extends at assorted lengths on a prefix hit.
+PAIR_WARMUP_PREFIX_WORDS = 9000
+PAIR_WARMUP_SUFFIX_WORDS = (1, 13, 100, 1000, 5000)
+
+
+def pair_warmup_enabled(args):
+    if args.pair_warmup == "auto":
+        return args.ced_split
+    return args.pair_warmup == "on"
+
+
+def _warmup_prompt(words, seed):
+    return " ".join(f"w{(seed * 7919 + i) % 30011}" for i in range(words))
+
+
+def _complete(url, prompt, max_tokens, timeout):
+    request = urllib.request.Request(
+        url + "/v1/completions",
+        data=json.dumps(
+            dict(
+                model="dsv41",
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=0,
+                ignore_eos=True,
+            )
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        json.load(response)
+
+
+def pair_warmup(url, *, decode_requests, context_length, timeout, max_tokens=32):
+    """Real requests through the router before the pair serves: every decode
+    batch size from 1 to decode_requests, prompts of assorted lengths (a CED
+    decode replays their tails in batches), and extends on a cached prefix.
+    Raises if a request fails."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    start = time.monotonic()
+    longest = max(16, context_length - max_tokens - 64)
+    lengths = [n for n in PAIR_WARMUP_PROMPT_WORDS if n <= longest]
+    sent = 0
+    for concurrency in PAIR_WARMUP_CONCURRENCY:
+        if concurrency > decode_requests:
+            break
+        prompts = [
+            _warmup_prompt(lengths[i % len(lengths)], seed=concurrency * 1000 + i)
+            for i in range(concurrency)
+        ]
+        with ThreadPoolExecutor(concurrency) as pool:
+            list(pool.map(lambda p: _complete(url, p, max_tokens, timeout), prompts))
+        sent += concurrency
+    if PAIR_WARMUP_PREFIX_WORDS + max(PAIR_WARMUP_SUFFIX_WORDS) <= longest:
+        prefix = _warmup_prompt(PAIR_WARMUP_PREFIX_WORDS, seed=7)
+        _complete(url, prefix, max_tokens, timeout)
+        for words in PAIR_WARMUP_SUFFIX_WORDS:
+            _complete(url, prefix + " " + _warmup_prompt(words, seed=words), max_tokens, timeout)
+        sent += 1 + len(PAIR_WARMUP_SUFFIX_WORDS)
+    print(
+        f"Pair warmup: {sent} requests, batch sizes up to "
+        f"{min(decode_requests, max(PAIR_WARMUP_CONCURRENCY))}, "
+        f"{time.monotonic() - start:.0f} s",
+        flush=True,
+    )
+
+
+def write_serving_marks(workers, directory):
+    """The module-load watch's serving mark for each worker (its HTTP port)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for worker in workers:
+        (directory / f"sglang-serving-{worker['port']}").write_text(
+            f"launcher {os.getpid()} {time.time():.3f}\n"
+        )
+    print(f"Serving marks written in {directory}", flush=True)
+
+
+# What the container healthcheck waits for: present only while the pair serves.
+READY_FILE = "ready.json"
+
+
+def write_ready(output_dir, *, router_url):
+    """Mark the pair ready: after the routed smoke, the pair warmup and the
+    serving marks, so no request arrives before the warmup is over."""
+    path = output_dir / READY_FILE
+    temp = path.with_suffix(".tmp")
+    ready = dict(router=router_url, launcher_pid=os.getpid(), time=time.time())
+    temp.write_text(json.dumps(ready) + "\n")
+    temp.replace(path)
+    print(f"Ready: {path}", flush=True)
+
+
 def wait_ready(url, processes, timeout, path="/health"):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1770,6 +1955,324 @@ def wait_ready(url, processes, timeout, path="/health"):
             pass
         time.sleep(2)
     raise TimeoutError(f"{url} did not become ready within {timeout}s")
+
+
+def _process_start(pid):
+    """(state, start time) of a live process, or None (gone or a zombie)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rindex(")") + 2 :].split()
+    if fields[0] in ("Z", "X"):
+        return None
+    return int(fields[19])
+
+
+def _spawned_worker(pid):
+    """A multiprocessing child of a server (scheduler, detokenizer, DP
+    controller): long-lived, unlike compiler or tool subprocesses."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"multiprocessing.spawn" in cmdline and b"resource_tracker" not in cmdline
+
+
+def process_descendants(pid, keep=_spawned_worker):
+    """Every live descendant of ``pid`` that ``keep`` accepts: {pid: start time}
+    (the walk goes through the others)."""
+    parents = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        parents[int(entry.name)] = int(stat[stat.rindex(")") + 2 :].split()[1])
+    found, seen, frontier = {}, set(), [pid]
+    while frontier:
+        parent = frontier.pop()
+        for child, ppid in parents.items():
+            if ppid == parent and child not in seen:
+                seen.add(child)
+                frontier.append(child)
+                start = _process_start(child)
+                if start is not None and keep(child):
+                    found[child] = start
+    return found
+
+
+def pair_lost_marker(server_pid):
+    """The file a worker's scheduler leaves when it finds the CED pair lost (it
+    must match sglang.srt.disaggregation.ced_pair_stop.marker_path). Unlike a
+    503 from /health, which also means a health check that did not finish in
+    time under load, it means only that."""
+    base = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
+    return os.path.join(base, f"sglang-ced-pair-lost-{server_pid}")
+
+
+def orderly_stop_marker(server_pid):
+    """The file that tells a worker's schedulers its server is stopping in
+    order, so a SIGTERM then is not a failure (it must match
+    sglang.srt.disaggregation.ced_pair_stop._orderly_path)."""
+    directory = os.path.dirname(pair_lost_marker(server_pid))
+    return os.path.join(directory, f"sglang-orderly-stop-{server_pid}")
+
+
+def mark_workers_orderly(processes, worker_names):
+    """Before a teardown signals anything: the schedulers it SIGTERMs (directly,
+    when nvidia-smi lists them) must not mark their servers failed, so a
+    deliberate stop exits 0; a server already marked lost still exits 3."""
+    for name, proc in processes:
+        if name in worker_names and proc.poll() is None:
+            try:
+                Path(orderly_stop_marker(proc.pid)).write_text("launcher teardown\n")
+            except OSError as error:
+                print(f"{name}: could not write its orderly-stop marker: {error}", flush=True)
+
+
+def clear_stale_pair_lost_markers():
+    """Remove the stop markers (pair lost, orderly stop) of processes that are
+    gone, so a later server that reuses the pid does not read them. A live pid's
+    marker may belong to another pair on this host; each server also clears its
+    own pid's at start."""
+    removed = []
+    directory = Path(pair_lost_marker(0)).parent
+    for pattern in ("sglang-ced-pair-lost-*", "sglang-orderly-stop-*"):
+        for path in sorted(directory.glob(pattern)):
+            pid = path.name.rsplit("-", 1)[1]
+            if pid.isdigit() and _process_start(int(pid)) is not None:
+                continue
+            path.unlink(missing_ok=True)
+            removed.append(path)
+    return removed
+
+
+class PairDown(RuntimeError):
+    """The pair is coming down; the message is already logged."""
+
+
+def watch_pair(
+    processes,
+    *,
+    interval=2.0,
+    rescan_s=30.0,
+    keep=_spawned_worker,
+    marker_names=(),
+    rounds=None,
+):
+    """Return never (or after ``rounds``, tests): raise as soon as any process of
+    the pair (a worker's server, router, or a worker's scheduler, which can die
+    while its server process lingers) exits, or a worker reports its CED pair
+    lost (its pair-lost marker, written the moment a scheduler finds out,
+    seconds before anything exits), naming it. A 503 from /health is not
+    enough: it also means a health check that did not finish in time under
+    load. The caller tears everything down, the router first."""
+    children = {}
+    servers = {proc.pid: name for name, proc in processes if name in marker_names}
+    next_scan = 0.0
+    while rounds is None or rounds > 0:
+        if rounds is not None:
+            rounds -= 1
+        now = time.monotonic()
+        for pid, name in servers.items():
+            if os.path.exists(pair_lost_marker(pid)):
+                message = f"{name} reports its CED pair lost; tearing the pair down"
+                print(message, flush=True)
+                raise PairDown(message)
+        for name, proc in processes:
+            if proc.poll() is not None:
+                message = f"{name} exited with {proc.returncode}; tearing the pair down"
+                print(message, flush=True)
+                raise PairDown(message)
+        for (name, pid), start in children.items():
+            if _process_start(pid) != start:
+                message = (
+                    f"{name}: its process {pid} exited (its server is still up); "
+                    "tearing the pair down"
+                )
+                print(message, flush=True)
+                raise PairDown(message)
+        if now >= next_scan:
+            # Schedulers spawn after the server: rescan now and then.
+            for name, proc in processes:
+                for pid, start in process_descendants(proc.pid, keep).items():
+                    children.setdefault((name, pid), start)
+            next_scan = now + rescan_s
+        time.sleep(interval)
+
+
+def gpu_compute_pids(gpus):
+    """PIDs holding a CUDA context on the assigned GPUs."""
+    try:
+        inventory = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"],
+            text=True,
+        )
+        apps = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits"],
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    allowed = {
+        uuid.strip()
+        for line in inventory.splitlines()
+        for index, uuid in [line.split(",")]
+        if int(index) in gpus
+    }
+    return {
+        int(pid)
+        for line in apps.splitlines()
+        for pid, uuid in [line.split(",")]
+        if uuid.strip() in allowed
+    }
+
+
+# Children whose exit code teardown has logged.
+_EXITS_LOGGED = set()
+
+
+def holds_gpu(pid):
+    """Whether ``pid`` has a GPU device open (/dev/nvidia<N>): it may hold a CUDA
+    context. nvidia-smi's compute-app list does not show every such process on
+    these VMs, so teardown checks the descriptors too."""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/dev/nvidia") and target[len("/dev/nvidia") :].isdigit():
+            return True
+    return False
+
+
+def session_members(session_ids):
+    """Live processes in any of these sessions. Each worker server starts its
+    own session, and its schedulers stay in it after the server exits."""
+    members = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            if os.getsid(pid) in session_ids and _process_start(pid) is not None:
+                members.add(pid)
+        except OSError:
+            continue
+    return members
+
+
+def teardown(
+    processes,
+    *,
+    owned_pids,
+    gpu_pids,
+    router_wait_s=5.0,
+    other_wait_s=10.0,
+    gpu_wait_s=120.0,
+    poll_s=0.5,
+    kill=os.kill,
+    gpu_holder=holds_gpu,
+):
+    """Stop the pair: the router first (it stops taking requests the moment
+    anything is wrong, instead of answering /health 200 for a dead pair), then
+    SIGTERM to every owned process. A process still holding a GPU context is
+    waited for, up to gpu_wait_s, and never SIGKILLed: SIGKILL of a GPU process
+    has left these VMs' driver in NV_ERR_NO_MEMORY. Only processes without one
+    are SIGKILLed, after other_wait_s.
+
+    Every process left in a worker server's session that holds a GPU is waited
+    for too, whether or not nvidia-smi lists it: the launcher is the
+    container's main process, and returning ends the container, whose PID
+    namespace teardown SIGKILLs whatever still runs."""
+
+    def signal_pid(pid, sig):
+        try:
+            kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def reap():
+        """Reap our children, logging each one's exit code once per process,
+        across teardown calls (3: its CED pair was lost)."""
+        for name, proc in processes:
+            if proc.poll() is not None and proc.pid not in _EXITS_LOGGED:
+                _EXITS_LOGGED.add(proc.pid)
+                print(f"{name} (pid {proc.pid}) exited with {proc.returncode}", flush=True)
+
+    for name, proc in processes:
+        if name == "router" and proc.poll() is None:
+            print("Stopping the router first", flush=True)
+            signal_pid(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=router_wait_s)
+            except subprocess.TimeoutExpired:
+                signal_pid(proc.pid, signal.SIGKILL)  # no GPU context
+                proc.wait()
+    reap()
+    sessions = {proc.pid for name, proc in processes if name != "router"}
+    try:
+        owned = set(owned_pids())
+    except Exception as exc:  # the wait below must still run
+        print(f"Teardown: could not list the GPU processes ({exc})", flush=True)
+        owned = {proc.pid for _, proc in processes if proc.poll() is None}
+    for pid in owned:
+        signal_pid(pid, signal.SIGTERM)
+    start = time.monotonic()
+    # A server waits for its schedulers and exits after them: it gets
+    # other_wait_s from the last moment anything held a GPU, not from SIGTERM.
+    last_on_gpu = start
+    reported = None
+    while True:
+        reap()
+        alive = {pid for pid in owned if _process_start(pid) is not None}
+        # Not signalled (their servers stop them); waited for while on a GPU.
+        on_gpu = {pid for pid in session_members(sessions) - owned if gpu_holder(pid)}
+        if not alive and not on_gpu:
+            reap()
+            print(
+                f"Teardown: every worker process is gone after "
+                f"{time.monotonic() - start:.1f} s",
+                flush=True,
+            )
+            return
+        holding = (alive & gpu_pids()) | {pid for pid in alive if gpu_holder(pid)}
+        holding |= on_gpu
+        now = time.monotonic()
+        if holding:
+            last_on_gpu = now
+        if holding != reported:
+            print(
+                f"Teardown at {now - start:.1f} s: waiting for {sorted(alive | on_gpu)}"
+                f", on a GPU: {sorted(holding)}",
+                flush=True,
+            )
+            reported = holding
+        if (not holding and now - last_on_gpu >= other_wait_s) or (
+            now - start >= gpu_wait_s
+        ):
+            break
+        time.sleep(poll_s)
+    for pid in alive - holding:
+        signal_pid(pid, signal.SIGKILL)
+    time.sleep(poll_s)
+    reap()
+    if holding:
+        print(
+            f"Processes {sorted(holding)} still hold a GPU {gpu_wait_s:.0f} s after "
+            "SIGTERM; not killing them",
+            flush=True,
+        )
+    for name, proc in processes:
+        if proc.poll() is None:
+            print(f"{name} (pid {proc.pid}) still running at teardown's end", flush=True)
 
 
 def owned_cleanup_pids(processes, gpus, resident_engram_pid):
@@ -1824,8 +2327,17 @@ def raise_open_file_limit():
 def serve(args, plan):
     processes, logs = [], []
     print(f"Open-file limit: {raise_open_file_limit()}", flush=True)
+    (args.output_dir / READY_FILE).unlink(missing_ok=True)
+    for path in clear_stale_pair_lost_markers():
+        print(f"Removed stale pair-lost marker {path}", flush=True)
+
+    tearing_down = False
 
     def stop(_signum, _frame):
+        # Once teardown runs, another SIGTERM (docker stop) must not cut it short.
+        if tearing_down:
+            print("SIGTERM during teardown; finishing it", flush=True)
+            return
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
@@ -1869,8 +2381,7 @@ def serve(args, plan):
                         (
                             args.output_dir / f"{item['name']}-server-info.json"
                         ).write_bytes(response.read())
-                    has_tp_group = "--pp-size" not in item["command"]
-                    if args.custom_all_reduce == "on" and has_tp_group:
+                    if args.custom_all_reduce == "on" and has_tp_group(item):
                         log_path = args.output_dir / f"{item['name']}.log"
                         require_custom_all_reduce(log_path)
         # Exercise the full router -> prefill -> decode path, beyond /health.
@@ -1894,30 +2405,36 @@ def serve(args, plan):
             or not result["choices"][0].get("text", "").strip()
         ):
             raise RuntimeError("PD smoke returned no generated text")
+        if pair_warmup_enabled(args):
+            pair_warmup(
+                plan["router"]["url"],
+                decode_requests=args.decode_requests,
+                context_length=args.context_length,
+                timeout=args.smoke_timeout,
+            )
+        if args.serving_mark_dir is not None:
+            write_serving_marks(plan["workers"], args.serving_mark_dir)
+        write_ready(args.output_dir, router_url=plan["router"]["url"])
         print(
             f"PD smoke passed: {plan['router']['url']}/v1 (model dsv41). Performance remains unqualified.",
             flush=True,
         )
-        while True:
-            for name, proc in processes:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"{name} exited with {proc.returncode}")
-            time.sleep(2)
+        watch_pair(
+            processes, marker_names=[worker["name"] for worker in plan["workers"]]
+        )
     finally:
+        (args.output_dir / READY_FILE).unlink(missing_ok=True)
+        tearing_down = True
+        mark_workers_orderly(processes, {worker["name"] for worker in plan["workers"]})
         # Signal only verified exact PIDs, including orphaned GPU schedulers.
         gpus, _ = validate(args)
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            for pid in owned_cleanup_pids(processes, gpus, args.resident_engram_pid):
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
-            if sig == signal.SIGTERM:
-                for _, proc in processes:
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        pass
+        teardown(
+            processes,
+            owned_pids=lambda: owned_cleanup_pids(
+                processes, gpus, args.resident_engram_pid
+            ),
+            gpu_pids=lambda: gpu_compute_pids(gpus),
+        )
         for log in logs:
             log.close()
 
@@ -1953,6 +2470,8 @@ def main(argv=None):
         return 0
     except KeyboardInterrupt:
         return 130
+    except PairDown:
+        return 1  # logged when it was found
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

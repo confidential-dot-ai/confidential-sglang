@@ -402,7 +402,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         self.assertEqual(cache.protected_size(), 0)
         self.assertEqual(cache.evictable_size(), 0)
 
-    def test_move_preallocated_rechecks_budget_after_lock(self):
+    def _swa_tail_prealloc_queue(self):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.pp_size = 1
 
@@ -457,7 +457,9 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._pre_alloc = MagicMock(
             side_effect=AssertionError("_pre_alloc should not run")
         )
-        queue.transfer_queue = MagicMock(queue=[], enable_staging=False)
+        queue.transfer_queue = MagicMock(
+            queue=decode_queue(ListKind.PD_RECEIVING), enable_staging=False
+        )
         queue.tree_cache = MagicMock()
         queue.req_to_token_pool = MagicMock()
         queue.req_to_token_pool.available_size.return_value = 1
@@ -477,6 +479,9 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         )
         bind_separate_buffer_capacity(queue.token_to_kv_pool_allocator)
         queue.token_to_kv_pool_allocator.page_size = 4
+        queue.token_to_kv_pool_allocator.get_kvcache.return_value = SimpleNamespace(
+            sliding_window=None
+        )
 
         running_batch = MagicMock()
         running_batch.reqs = []
@@ -496,8 +501,13 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         scheduler.waiting_queue = []
         scheduler.last_batch = None
         scheduler.output_streamer = MagicMock()
+        scheduler.sliding_window_size = None
+        scheduler.max_total_num_tokens = 1 << 20
         queue.scheduler = scheduler
+        return queue, req, lock
 
+    def test_move_preallocated_rechecks_budget_after_lock(self):
+        queue, req, lock = self._swa_tail_prealloc_queue()
         # Admission rejection must release the matched-node lock, including
         # when the SWA lock was already released for fresh tail allocation.
         queue._allocatable_token_budgets = MagicMock(return_value=3)
@@ -519,6 +529,26 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         # Each window's tail is sized from the post-lock fill length.
         queue._window_tails.assert_called_with(8)
         queue._allocatable_token_budgets.assert_called_once()
+
+    def test_move_preallocated_prealloc_cap_releases_matched_lock(self):
+        queue, req, lock = self._swa_tail_prealloc_queue()
+        # In-flight preallocations already at the pool cap: the loop stops
+        # before admission and must release the matched-node lock it took
+        # (it raised AttributeError here, killing both decode ranks).
+        queue.scheduler.max_total_num_tokens = 10
+        cap = patch("sglang.srt.disaggregation.decode.DECODE_PREALLOC_CAP_FRAC", 0.01)
+        cap.start()
+        self.addCleanup(cap.stop)
+        queue._allocatable_token_budgets = MagicMock(return_value=3)
+
+        preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+
+        self.assertEqual(preallocated, [])
+        self.assertEqual(failed, [])
+        queue._pre_alloc.assert_not_called()
+        queue.tree_cache.release_swa.assert_called_once_with(lock)
+        queue.tree_cache.unlock.assert_called_once_with(lock)
+        self.assertIsNone(req.lock)
 
     def test_hicache_restore_commit_hands_over_lock(self):
         """The commit releases the prealloc lock and hands the restored lock to
