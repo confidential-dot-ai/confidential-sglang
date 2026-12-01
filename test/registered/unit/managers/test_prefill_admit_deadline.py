@@ -6,6 +6,7 @@ is driven directly on a stand-in scheduler: no model, no GPU.
 
 import time
 import unittest
+from array import array
 from http import HTTPStatus
 from types import SimpleNamespace
 
@@ -15,7 +16,9 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler, prefill_admit_deadline
+from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -28,7 +31,7 @@ def _req(rid, uncached, arrived, state="new", prompt=None, fill=None, deadline=3
         admit_t=arrived,
         admit_state=state,
         origin_input_ids=[0] * (prompt or uncached),
-        fill_ids=[0] * (fill or 0),
+        extend_end=fill,
     )
 
 
@@ -146,6 +149,27 @@ class TestPrefillAdmitDeadline(CustomTestCase):
             self.assertAlmostEqual(prefill_admit_deadline(550_000), 30.0)
             self.assertAlmostEqual(prefill_admit_deadline(325_000), 2 * 9.0)
         self.assertAlmostEqual(prefill_admit_deadline(10), 30.0)  # no curve: flat cap
+
+    def test_real_requests_carry_every_field_the_check_reads(self):
+        # The check reads Req fields directly; a stand-in with a field Req lacks
+        # (as fill_ids once was) hides an AttributeError on the scheduler loop.
+        def real(rid, n):
+            params = SamplingParams(max_new_tokens=8)
+            params.normalize(None)
+            return Req(rid, "", array("q", range(n)), params)
+
+        now = time.perf_counter()
+        unjudged = real("u", 50_000)
+        self.assertIsNone(unjudged.admit_state)
+        chunked = real("ch", 400_000)
+        chunked.admit_state, chunked.admit_uncached = "admitted", 400_000
+        chunked.extend_end = 12_288
+        new = real("n", 300_000)
+        new.admit_state, new.admit_uncached = "new", 300_000
+        new.admit_t, new.admit_deadline = now, 30.0
+        aborts = _poll(_sched(bootstrap=[unjudged, new], chunked=chunked))
+        # 388K left in the chunk + 300K at 10K tok/s is far past 30 s.
+        self.assertEqual([x.rid for x in aborts], ["n"])
 
     def test_time_already_waited_counts(self):
         now = time.perf_counter()
