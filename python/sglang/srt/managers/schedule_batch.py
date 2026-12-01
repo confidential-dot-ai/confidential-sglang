@@ -908,10 +908,11 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
-        # PD prefill start deadline: uncached prompt tokens, scheduler arrival time,
+        # PD prefill admission: uncached prompt tokens, scheduler arrival time, deadline,
         # "new" / "admitted" / "refused" (None: not judged), and a refusal's message.
         self.admit_uncached: int = 0
         self.admit_t: float = 0.0
+        self.admit_deadline: float = 0.0
         self.admit_state: Optional[str] = None
         self.admit_refusal: Optional[str] = None
 

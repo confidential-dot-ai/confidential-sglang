@@ -15,15 +15,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler import Scheduler, prefill_admit_deadline
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _req(rid, uncached, arrived, state="new", prompt=None, fill=None):
+def _req(rid, uncached, arrived, state="new", prompt=None, fill=None, deadline=30.0):
     return SimpleNamespace(
         rid=rid,
         admit_uncached=uncached,
+        admit_deadline=deadline,
         admit_t=arrived,
         admit_state=state,
         origin_input_ids=[0] * (prompt or uncached),
@@ -31,9 +32,15 @@ def _req(rid, uncached, arrived, state="new", prompt=None, fill=None):
     )
 
 
+class _Sched(SimpleNamespace):
+    _prefill_admit_rate = Scheduler._prefill_admit_rate
+    _prefill_admit_aborts = Scheduler._prefill_admit_aborts
+
+
 def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
-    return SimpleNamespace(
+    return _Sched(
         schedule_policy=policy,
+        chunked_prefill_size=12288,
         disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap)),
         waiting_queue=list(waiting),
         chunked_req=chunked,
@@ -43,7 +50,7 @@ def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
 
 
 def _poll(sched):
-    return Scheduler._prefill_admit_aborts(sched)
+    return sched._prefill_admit_aborts()
 
 
 class TestPrefillAdmitDeadline(CustomTestCase):
@@ -53,6 +60,7 @@ class TestPrefillAdmitDeadline(CustomTestCase):
             envs.SGLANG_PREFILL_ADMIT_MARGIN_S.override(2.0),
             envs.SGLANG_PREFILL_ADMIT_INIT_TOK_S.override(10000.0),
             envs.SGLANG_PREFILL_ADMIT_MIN_TOK_S.override(1000.0),
+            envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(""),
         ]
         for e in self._envs:
             e.__enter__()
@@ -119,6 +127,25 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         self.assertEqual(_poll(_sched(bootstrap=queue(), policy="hrrn")), [])
         aborts = _poll(_sched(bootstrap=queue(), policy="fcfs"))
         self.assertEqual([x.rid for x in aborts], ["s"])
+
+    def test_hrrn_short_request_passes_a_chunking_prompt_after_one_chunk(self):
+        now = time.perf_counter()
+        chunk = _req("ch", 900_000, now - 5, state="admitted", prompt=900_000, fill=12_288)
+        short = _req("s", 2_000, now, deadline=4.0)
+        self.assertEqual(_poll(_sched(waiting=[short], chunked=chunk, policy="hrrn")), [])
+        short2 = _req("s2", 2_000, now, deadline=4.0)
+        aborts = _poll(_sched(waiting=[short2], chunked=chunk, policy="fcfs"))
+        self.assertEqual([x.rid for x in aborts], ["s2"])
+
+    def test_deadline_follows_the_curve_within_its_bounds(self):
+        curve = "1000:0.5,100000:2,1000000:30"
+        with envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(curve):
+            # 2x slack, at least 2 s, at most 30 s; linear between points.
+            self.assertAlmostEqual(prefill_admit_deadline(500), 2.0)
+            self.assertAlmostEqual(prefill_admit_deadline(100_000), 4.0)
+            self.assertAlmostEqual(prefill_admit_deadline(550_000), 30.0)
+            self.assertAlmostEqual(prefill_admit_deadline(325_000), 2 * 9.0)
+        self.assertAlmostEqual(prefill_admit_deadline(10), 30.0)  # no curve: flat cap
 
     def test_time_already_waited_counts(self):
         now = time.perf_counter()
