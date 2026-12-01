@@ -31,6 +31,9 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    # Req's PD prefill admission fields (unjudged).
+    admit_state = None
+    admit_refusal = None
 
 
 def release_only_retirer(
