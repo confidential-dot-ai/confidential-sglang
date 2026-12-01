@@ -4146,9 +4146,8 @@ class Scheduler(
         chunked = self.chunked_req
         chunk_left = 0
         if chunked is not None and chunked.admit_state == "admitted":
-            chunk_left = max(
-                0, len(chunked.origin_input_ids) - len(chunked.fill_ids)
-            )
+            done = chunked.extend_end or 0  # prompt tokens through this chunk
+            chunk_left = max(0, len(chunked.origin_input_ids) - done)
         # HRRN ages by processed tokens over size**exponent: a request is
         # overtaken by smaller ones almost at once, and passes a larger
         # chunking prompt after its current chunk.
