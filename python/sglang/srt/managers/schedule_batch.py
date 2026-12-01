@@ -908,6 +908,12 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # PD prefill start deadline: uncached prompt tokens, scheduler arrival time,
+        # "new" / "admitted" / "refused" (None: not judged), and a refusal's message.
+        self.admit_uncached: int = 0
+        self.admit_t: float = 0.0
+        self.admit_state: Optional[str] = None
+        self.admit_refusal: Optional[str] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""

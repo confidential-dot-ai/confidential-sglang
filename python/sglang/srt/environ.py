@@ -792,6 +792,17 @@ class Envs:
     # single racy read cannot kill a healthy worker.
     SGLANG_TP_DRIFT_EXIT_AFTER = EnvInt(3)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds
+    # confidential-sglang: PD prefill refuses (429) a new request whose prefill
+    # would not finish within this many seconds of its arrival, judged from the
+    # uncached prompt tokens queued ahead of it and the measured prefill rate.
+    # <= 0 disables. A request with nothing queued ahead is always admitted.
+    SGLANG_PREFILL_ADMIT_DEADLINE_S = EnvFloat(-1)
+    # Seconds kept for what follows prefill: KV transfer and decode's first step.
+    SGLANG_PREFILL_ADMIT_MARGIN_S = EnvFloat(2.0)
+    # Prefill rate (uncached tokens/s) assumed until one is measured, and the
+    # floor of the measured rate.
+    SGLANG_PREFILL_ADMIT_INIT_TOK_S = EnvFloat(30000)
+    SGLANG_PREFILL_ADMIT_MIN_TOK_S = EnvFloat(5000)
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)

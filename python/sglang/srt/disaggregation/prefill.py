@@ -568,6 +568,12 @@ class PrefillBootstrapQueue:
         for req in self.queue:
             if recv_req.matches(req.rid):
                 logger.debug(f"Abort bootstrap queue request. {req.rid=}")
+                # confidential-sglang: keep a load-shedding refusal's 429 and
+                # message for `handle_bootstrap_failure`, which otherwise
+                # reports every bootstrap abort as a 500.
+                reason = recv_req.finished_reason or {}
+                if reason.get("status_code") == HTTPStatus.TOO_MANY_REQUESTS:
+                    req.admit_refusal = reason.get("message") or "Server busy."
                 # Only marks the abort; the exit that releases the request detaches it.
                 req.disagg_kv_sender.abort()
                 if get_parallel().pp_size > 1:
@@ -1597,6 +1603,14 @@ class SchedulerDisaggregationPrefillMixin:
         return True
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
+        if (refusal := req.admit_refusal) is not None:
+            # confidential-sglang: refused by the prefill start deadline.
+            req.time_stats.trace_ctx.abort(abort_info={"reason": refusal})
+            prepare_abort(req, refusal, status_code=HTTPStatus.TOO_MANY_REQUESTS)
+            self.release_prefill_sender(req, abort_sender=False)
+            self.request_retirer.release(req, checkpoint=False)
+            self.output_streamer.stream_output([req], req.return_logprob)
+            return
         error_message = (
             f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"

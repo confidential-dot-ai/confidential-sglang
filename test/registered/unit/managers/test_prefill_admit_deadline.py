@@ -1,0 +1,141 @@
+"""The PD prefill start deadline (SGLANG_PREFILL_ADMIT_DEADLINE_S).
+
+`_prefill_admit_aborts` is bookkeeping over token counts and timestamps, so it
+is driven directly on a stand-in scheduler: no model, no GPU.
+"""
+
+import time
+import unittest
+from http import HTTPStatus
+from types import SimpleNamespace
+
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.managers.scheduler import Scheduler
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _req(rid, uncached, arrived, state="new", prompt=None, fill=None):
+    return SimpleNamespace(
+        rid=rid,
+        admit_uncached=uncached,
+        admit_t=arrived,
+        admit_state=state,
+        origin_input_ids=[0] * (prompt or uncached),
+        fill_ids=[0] * (fill or 0),
+    )
+
+
+def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
+    return SimpleNamespace(
+        schedule_policy=policy,
+        disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap)),
+        waiting_queue=list(waiting),
+        chunked_req=chunked,
+        processed_tokens_counter=counter,
+        _admit_rate_state=None,
+    )
+
+
+def _poll(sched):
+    return Scheduler._prefill_admit_aborts(sched)
+
+
+class TestPrefillAdmitDeadline(CustomTestCase):
+    def setUp(self):
+        self._envs = [
+            envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.override(30.0),
+            envs.SGLANG_PREFILL_ADMIT_MARGIN_S.override(2.0),
+            envs.SGLANG_PREFILL_ADMIT_INIT_TOK_S.override(10000.0),
+            envs.SGLANG_PREFILL_ADMIT_MIN_TOK_S.override(1000.0),
+        ]
+        for e in self._envs:
+            e.__enter__()
+
+    def tearDown(self):
+        for e in reversed(self._envs):
+            e.__exit__(None, None, None)
+
+    def test_disabled_by_default(self):
+        with envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.override(-1):
+            now = time.perf_counter()
+            s = _sched(bootstrap=[_req("a", 10**6, now), _req("b", 10**6, now)])
+            self.assertEqual(_poll(s), [])
+
+    def test_lone_request_admitted_whatever_its_size(self):
+        now = time.perf_counter()
+        r = _req("big", 10**7, now)
+        self.assertEqual(_poll(_sched(bootstrap=[r])), [])
+        self.assertEqual(r.admit_state, "admitted")
+
+    def test_refuses_what_cannot_start_in_time_with_429(self):
+        # 10K tok/s: 200K tokens = 20 s each. The first fits, the second would
+        # end at 40 s + margin and is refused, the third (small) still fits.
+        now = time.perf_counter()
+        a, b, c = _req("a", 200_000, now), _req("b", 200_000, now + 0.001), _req(
+            "c", 10_000, now + 0.002
+        )
+        aborts = _poll(_sched(bootstrap=[a, b, c]))
+        self.assertEqual([x.rid for x in aborts], ["b"])
+        reason = aborts[0].finished_reason
+        self.assertEqual(reason["status_code"], HTTPStatus.TOO_MANY_REQUESTS)
+        self.assertEqual(
+            (a.admit_state, b.admit_state, c.admit_state),
+            ("admitted", "refused", "admitted"),
+        )
+        # A refused request is not refused twice, and adds nothing ahead.
+        d = _req("d", 50_000, now + 0.003)
+        self.assertEqual(_poll(_sched(bootstrap=[a, b, c], waiting=[d])), [])
+
+    def test_counts_admitted_work_in_both_queues_and_the_chunk(self):
+        now = time.perf_counter()
+        chunk = _req("ch", 100_000, now - 5, state="admitted", prompt=150_000, fill=50_000)
+        queued = _req("q", 100_000, now - 4, state="admitted")
+        new = _req("n", 60_000, now)
+        # ahead = 100K left in the chunk + 100K queued = 20 s; + 6 s + 2 s = 28 s.
+        self.assertEqual(_poll(_sched(waiting=[queued, new], chunked=chunk)), [])
+        late = _req("l", 30_000, now)
+        # Now 26 s ahead + 3 s + 2 s = 31 s.
+        aborts = _poll(_sched(waiting=[queued, new, late], chunked=chunk))
+        self.assertEqual([x.rid for x in aborts], ["l"])
+
+    def test_hrrn_short_request_waits_only_for_smaller_work(self):
+        # HRRN serves smaller prefills first: a 5K request behind 400K of
+        # admitted 200K prompts starts at once there, while FCFS refuses it.
+        now = time.perf_counter()
+
+        def queue():
+            return [
+                _req("a", 200_000, now - 3, state="admitted"),
+                _req("b", 200_000, now - 2, state="admitted"),
+                _req("s", 5_000, now),
+            ]
+
+        self.assertEqual(_poll(_sched(bootstrap=queue(), policy="hrrn")), [])
+        aborts = _poll(_sched(bootstrap=queue(), policy="fcfs"))
+        self.assertEqual([x.rid for x in aborts], ["s"])
+
+    def test_time_already_waited_counts(self):
+        now = time.perf_counter()
+        ahead = _req("a", 10_000, now - 28, state="admitted")
+        old = _req("o", 10_000, now - 27)  # 27 s since arrival + 2 s + 2 s
+        aborts = _poll(_sched(bootstrap=[ahead, old]))
+        self.assertEqual([x.rid for x in aborts], ["o"])
+
+    def test_rate_is_measured_while_busy(self):
+        now = time.perf_counter()
+        s = _sched(waiting=[_req("w", 1, now, state="admitted")], counter=0)
+        _poll(s)  # busy from here
+        s._admit_rate_state["t"] -= 4.0  # 4 s later, 200K tokens done
+        s.processed_tokens_counter = 200_000
+        _poll(s)
+        self.assertAlmostEqual(s._admit_rate_state["rate"], 50_000, delta=500)
+
+
+if __name__ == "__main__":
+    unittest.main()
