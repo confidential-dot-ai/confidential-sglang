@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import urllib.error
 import os
 import signal
 import subprocess
@@ -1389,6 +1390,44 @@ class TestLaunch(unittest.TestCase):
             text = out.getvalue()
             self.assertIn(f"decode (pid {decode.pid}) exited with 3", text)
             self.assertIn("every worker process is gone", text)
+
+    def test_boot_requests_wait_out_a_429(self):
+        """A 429 from the pair at boot (prefill admission refusing a warmup
+        request while others are queued) once failed the whole boot. Boot
+        requests now retry it after Retry-After; other errors still fail."""
+        import http.server
+        import threading
+
+        calls = [0]
+
+        class Router(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                calls[0] += 1
+                if calls[0] <= 2:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                    return
+                if calls[0] == 4:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"choices": [{"text": "x"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Router)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        launch._complete(url, "p", 8, timeout=30)  # two 429s, then 200
+        self.assertEqual(calls[0], 3)
+        with self.assertRaises(urllib.error.HTTPError):
+            launch._complete(url, "p", 8, timeout=30)  # a 500 is not retried
 
     def test_pair_warmup_runs_every_batch_size_then_marks_the_workers(self):
         """Per-server warmups never run decode at its live batch sizes, nor a

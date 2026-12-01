@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -1861,6 +1862,30 @@ def _warmup_prompt(words, seed):
     return " ".join(f"w{(seed * 7919 + i) % 30011}" for i in range(words))
 
 
+# A 429 from the pair (the prefill admission check or the router's own limit)
+# means busy, retry later: boot requests wait it out instead of failing the boot.
+BUSY_RETRY_CAP_S = 30
+
+
+def _post_json(request, timeout):
+    """POST `request` and return its JSON body, retrying a 429 after its
+    Retry-After (at most BUSY_RETRY_CAP_S) until `timeout` seconds in all."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            left = max(1.0, deadline - time.monotonic())
+            with urllib.request.urlopen(request, timeout=left) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or time.monotonic() >= deadline:
+                raise
+            try:
+                wait = float(e.headers.get("Retry-After") or 5)
+            except ValueError:
+                wait = 5.0
+            time.sleep(max(0.0, min(wait, BUSY_RETRY_CAP_S, deadline - time.monotonic())))
+
+
 def _complete(url, prompt, max_tokens, timeout):
     request = urllib.request.Request(
         url + "/v1/completions",
@@ -1875,8 +1900,7 @@ def _complete(url, prompt, max_tokens, timeout):
         ).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        json.load(response)
+    _post_json(request, timeout)
 
 
 def pair_warmup(url, *, decode_requests, context_length, timeout, max_tokens=32):
@@ -2397,8 +2421,7 @@ def serve(args, plan):
             ).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=args.smoke_timeout) as response:
-            result = json.load(response)
+        result = _post_json(request, args.smoke_timeout)
         (args.output_dir / "smoke.json").write_text(json.dumps(result, indent=2) + "\n")
         if (
             not result.get("choices")
