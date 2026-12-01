@@ -446,7 +446,7 @@ pub(crate) fn process_chat_messages(
         if let Some(reasoning_effort) = &request.reasoning_effort {
             combined_template_kwargs.insert(
                 "reasoning_effort".to_string(),
-                Value::String(reasoning_effort.clone()),
+                reasoning_effort.to_json_value(),
             );
         }
 

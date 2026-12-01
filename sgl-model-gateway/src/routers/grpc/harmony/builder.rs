@@ -273,14 +273,16 @@ impl HarmonyBuilder {
     fn build_system_message_from_chat(&self, request: &ChatCompletionRequest) -> HarmonyMessage {
         let reasoning_effort = request
             .reasoning_effort
-            .as_deref()
-            .map(|effort| match effort {
-                "high" => ReasoningEffort::High,
-                "medium" => ReasoningEffort::Medium,
-                "low" => ReasoningEffort::Low,
+            .as_ref()
+            .and_then(|effort| effort.as_str())
+            .and_then(|effort| match effort {
+                "none" => None,
+                "high" | "xhigh" | "max" => Some(ReasoningEffort::High),
+                "medium" => Some(ReasoningEffort::Medium),
+                "low" => Some(ReasoningEffort::Low),
                 // Harmony does not support minimal reasoning effort
-                "minimal" => ReasoningEffort::Low,
-                _ => ReasoningEffort::Medium,
+                "minimal" => Some(ReasoningEffort::Low),
+                _ => Some(ReasoningEffort::Medium),
             });
 
         let has_tools = request.tools.is_some();
@@ -301,11 +303,15 @@ impl HarmonyBuilder {
             .reasoning
             .as_ref()
             .and_then(|r| r.effort.as_ref())
-            .map(|effort| match effort {
-                ResponsesReasoningEffort::High => ReasoningEffort::High,
-                ResponsesReasoningEffort::Medium => ReasoningEffort::Medium,
-                ResponsesReasoningEffort::Low => ReasoningEffort::Low,
-                ResponsesReasoningEffort::Minimal => ReasoningEffort::Low,
+            .and_then(|effort| match effort {
+                ResponsesReasoningEffort::None => None,
+                ResponsesReasoningEffort::High
+                | ResponsesReasoningEffort::Xhigh
+                | ResponsesReasoningEffort::Max => Some(ReasoningEffort::High),
+                ResponsesReasoningEffort::Medium => Some(ReasoningEffort::Medium),
+                ResponsesReasoningEffort::Low | ResponsesReasoningEffort::Minimal => {
+                    Some(ReasoningEffort::Low)
+                }
             });
 
         self.build_system_message(reasoning_effort, with_custom_tools)

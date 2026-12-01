@@ -146,6 +146,44 @@ impl MessageContent {
 // Chat Completion Request
 // ============================================================================
 
+/// Reasoning effort value for Chat Completions: either a named tier string
+/// (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`)
+/// or a numeric budget (`0.0..=0.99` float or `1..=100` integer).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ChatReasoningEffort {
+    String(String),
+    Number(serde_json::Number),
+}
+
+impl ChatReasoningEffort {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            Self::Number(_) => None,
+        }
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        match self {
+            Self::String(s) => Value::String(s.clone()),
+            Self::Number(n) => Value::Number(n.clone()),
+        }
+    }
+}
+
+impl From<String> for ChatReasoningEffort {
+    fn from(s: String) -> Self {
+        Self::String(s)
+    }
+}
+
+impl From<&str> for ChatReasoningEffort {
+    fn from(s: &str) -> Self {
+        Self::String(s.to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, Validate)]
 #[validate(schema(function = "validate_chat_cross_parameters"))]
 pub struct ChatCompletionRequest {
@@ -217,9 +255,17 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
 
-    /// Effort level for reasoning models (low, medium, high)
+    /// Effort level for reasoning models (named tier string or numeric budget)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ChatReasoningEffort>,
+
+    /// Nested reasoning config (e.g. `{"effort": "high"}` or `{"enabled": true}`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Value>,
+
+    /// Thinking config (e.g. `{"type": "enabled" | "disabled" | "adaptive", "effort": ...}`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Value>,
 
     /// An object specifying the format that the model must output
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -803,4 +849,57 @@ pub struct ChatStreamChoice {
     pub finish_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_stop: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn chat_request_preserves_reasoning_and_thinking_fields() {
+        let input = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "reasoning": {"effort": "high", "enabled": true},
+            "thinking": {"type": "enabled", "effort": "high"}
+        });
+        let req: ChatCompletionRequest = serde_json::from_value(input).unwrap();
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["reasoning_effort"], json!("high"));
+        assert_eq!(out["reasoning"], json!({"effort": "high", "enabled": true}));
+        assert_eq!(
+            out["thinking"],
+            json!({"type": "enabled", "effort": "high"})
+        );
+    }
+
+    #[test]
+    fn chat_request_accepts_numeric_reasoning_effort_and_rejects_bool() {
+        for raw in [
+            json!(30),
+            json!(0.3),
+            json!("low"),
+            json!("none"),
+            json!("max"),
+        ] {
+            let input = json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": raw
+            });
+            let req: ChatCompletionRequest = serde_json::from_value(input).unwrap();
+            let out = serde_json::to_value(&req).unwrap();
+            assert_eq!(out["reasoning_effort"], raw);
+        }
+
+        let bad = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": true
+        });
+        assert!(serde_json::from_value::<ChatCompletionRequest>(bad).is_err());
+    }
 }
