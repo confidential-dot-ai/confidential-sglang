@@ -11,6 +11,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 
 from sglang.srt.environ import envs
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -49,6 +50,7 @@ def _req(rid, uncached, arrived, state="new", prompt=None, fill=None, deadline=3
 
 
 class _Sched(SimpleNamespace):
+    _prefill_admit_note = Scheduler._prefill_admit_note
     _prefill_admit_rate = Scheduler._prefill_admit_rate
     _prefill_admit_aborts = Scheduler._prefill_admit_aborts
 
@@ -246,6 +248,29 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         aborts = _poll(_sched(bootstrap=[unjudged, new], chunked=chunked))
         # 388K left in the chunk + 300K at 10K tok/s is far past 30 s.
         self.assertEqual([x.rid for x in aborts], ["n"])
+
+    def test_server_warmup_is_never_refused(self):
+        # The startup warmup's requests (fake bootstrap) were refused when a cold
+        # first step held them past the 2 s floor, and the 429 failed startup.
+        def real(rid, n, host=None):
+            params = SamplingParams(max_new_tokens=8)
+            params.normalize(None)
+            return Req(rid, "", array("q", range(n)), params, bootstrap_host=host)
+
+        sched = _sched()
+        ahead = real("ahead", 65)
+        warmup = real("warmup", 66, host=FAKE_BOOTSTRAP_HOST)
+        client = real("client", 66, host="10.0.0.2")
+        for r in (ahead, warmup, client):
+            sched._prefill_admit_note(r, False)
+        self.assertIsNone(warmup.admit_state)
+        self.assertEqual(client.admit_state, "new")
+        now = time.perf_counter()
+        ahead.admit_state, ahead.admit_t = "admitted", now - 3.0
+        for r in (warmup, client):
+            r.admit_t, r.admit_deadline = now - 2.7, 2.0
+        sched.disagg_prefill_bootstrap_queue.queue = [ahead, warmup, client]
+        self.assertEqual([x.rid for x in _poll(sched)], ["client"])
 
     def test_cost_curve_lets_mid_size_prompts_pass_a_chunking_1m_prompt(self):
         # B300 single-prompt first-token times; the measured rate (halved, as the
