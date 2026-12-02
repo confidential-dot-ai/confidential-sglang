@@ -189,6 +189,43 @@ class TestCommonSenderLifecycle(unittest.TestCase):
                 self.assertNotIn(42, manager.failure_records)
                 manager._maybe_ack_drained_abort.assert_called_once_with(42)
 
+    def test_abort_before_the_handoff_ends_tells_decode(self):
+        # A request dropped on prefill (queue timeout, refusal) before its KV went
+        # out must fail the room on decode, or decode waits out its timeout.
+        for status, told in (
+            (KVPoll.WaitingForInput, True),
+            (KVPoll.Transferring, True),
+            (KVPoll.Success, False),
+        ):
+            with self.subTest(status=status):
+                sender, manager, _ = make_sender(
+                    MooncakeKVManager, sender_type=MooncakeKVSender
+                )
+                manager.deferred_bootstrap = None
+                manager.failure_records = {}
+                manager.failure_lock = threading.Lock()
+                manager.session_lock = threading.Lock()
+                manager.decode_kv_args_table = {}
+                manager.failed_sessions = set()
+                manager.transfer_infos[42] = {
+                    "s": SimpleNamespace(
+                        endpoint="10.0.0.2", dst_port=1234, is_dummy=False
+                    )
+                }
+                manager.request_status[42] = status
+                manager.send_kv_status_message = Mock()
+                sender.abort()
+                self.assertEqual(manager.request_status[42], KVPoll.Failed)
+                if told:
+                    manager.send_kv_status_message.assert_called_once_with(
+                        targets=[("10.0.0.2", 1234)],
+                        bootstrap_room=42,
+                        status=KVPoll.Failed,
+                        failure_reason="Aborted by AbortReq.",
+                    )
+                else:
+                    manager.send_kv_status_message.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

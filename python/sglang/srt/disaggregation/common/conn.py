@@ -2673,10 +2673,22 @@ class CommonKVSender(BaseKVSender):
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
             return
-        self.kv_mgr.record_failure(
-            self.bootstrap_room,
-            "Aborted by AbortReq.",
-        )
+        reason = "Aborted by AbortReq."
+        status = self.kv_mgr.request_status.get(self.bootstrap_room)
+        if status is not None and status not in (KVPoll.Success, KVPoll.Failed):
+            # Decode holds the room until a status arrives; untold, it waits out
+            # SGLANG_DISAGGREGATION_WAITING_TIMEOUT with the client connected.
+            try:
+                self.kv_mgr.conclude_failure(
+                    bootstrap_room=self.bootstrap_room,
+                    failure_reason=reason,
+                    targets=self.kv_mgr.bootstrap_failure_targets(self.bootstrap_room),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to tell decode that room %s aborted", self.bootstrap_room
+                )
+        self.kv_mgr.record_failure(self.bootstrap_room, reason)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         self.conclude_state = KVPoll.Failed
         # Some abort paths release the request without ever clearing the

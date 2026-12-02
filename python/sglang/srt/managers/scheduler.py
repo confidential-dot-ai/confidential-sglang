@@ -542,6 +542,58 @@ def _admit_curve_at(curve: Tuple[Tuple[int, float], ...], tokens: int) -> float:
     return y0 + (y1 - y0) * (tokens - x0) / (x1 - x0)
 
 
+def hrrn_overtakes(
+    *, own: int, queued: int, queued_waited: int, before_start: int
+) -> bool:
+    """confidential-sglang: whether HRRN starts a new prompt of `own` uncached
+    tokens before a queued one of `queued` tokens that has waited
+    `queued_waited` prefill tokens, when `before_start` tokens run before the
+    queued one can start. HRRN orders by waited / size**SGLANG_HRRN_SIZE_EXPONENT,
+    so after t more tokens the new one leads once
+    t * ((queued / own)**exponent - 1) > queued_waited."""
+    if own >= queued:
+        return False
+    gain = (queued / own) ** envs.SGLANG_HRRN_SIZE_EXPONENT.get() - 1.0
+    return gain * before_start > queued_waited
+
+
+def prefill_admit_ahead(
+    *,
+    own: int,
+    admitted: List[Tuple[int, float]],
+    chunk_left: int,
+    step: int,
+    size_ordered: bool,
+) -> Tuple[List[int], int, bool]:
+    """confidential-sglang: the prefill work a new prompt of `own` uncached
+    tokens waits for: (queued prompt sizes, tokens of the running chunked prompt,
+    whether it shares steps with a larger prompt). `admitted` holds each queued
+    prompt's (uncached tokens, prefill tokens waited). Without HRRN
+    (`size_ordered`) everything ahead runs first. Under HRRN it overtakes a
+    queued prompt per `hrrn_overtakes`; the chunk reservation runs it alongside
+    a prompt at least twice its size after that prompt's first chunk; a
+    near-equal one it waits out whole, as the reservation ends once the larger
+    prompt's remainder falls below its size."""
+    if not size_ordered:
+        return [n for n, _ in admitted], chunk_left, False
+    alongside = 2 * own <= chunk_left
+    chunk_ahead = min(chunk_left, step) if alongside else chunk_left
+    queued: List[int] = []
+    for n, waited in admitted:
+        if n <= own:
+            queued.append(n)
+        elif hrrn_overtakes(
+            own=own, queued=n, queued_waited=waited, before_start=chunk_left
+        ):
+            continue
+        elif 2 * own <= n:
+            queued.append(min(n, step))
+            alongside = True
+        else:
+            queued.append(n)
+    return queued, chunk_ahead, alongside
+
+
 def prefill_admit_work_s(
     *,
     curve: Tuple[Tuple[int, float], ...],
@@ -4278,33 +4330,36 @@ class Scheduler(
         chunked = self.chunked_req
         chunk_left = done = 0
         if chunked is not None and chunked.admit_state == "admitted":
-            done = chunked.extend_end or 0  # prompt tokens through this chunk
+            # prefix_len: tokens already prefilled; extend_end: end of a round in flight, else None.
+            done = max(chunked.prefix_len, chunked.extend_end or 0)
             chunk_left = max(0, len(chunked.origin_input_ids) - done)
         cost_curve = _parse_admit_curve(envs.SGLANG_PREFILL_ADMIT_COST_CURVE.get())
-        # HRRN ages by processed tokens over size**exponent: a request is
-        # overtaken by smaller ones almost at once, and passes a larger
-        # chunking prompt after its current chunk.
         size_ordered = self.schedule_policy == "hrrn"
         step = self.chunked_prefill_size or chunk_left
         margin = envs.SGLANG_PREFILL_ADMIT_MARGIN_S.get()
-        admitted: List[int] = []
+        # (uncached tokens, prefill tokens waited since arrival, estimated).
+        admitted: List[Tuple[int, float]] = []
         aborts: List[AbortReq] = []
         for r in pending:
             if r.admit_state == "admitted":
-                admitted.append(r.admit_uncached)
+                admitted.append((r.admit_uncached, (now - r.admit_t) * rate))
                 continue
             own = r.admit_uncached
-            queued = [n for n in admitted if not size_ordered or n <= own] + [own]
-            passes_chunk = size_ordered and own < chunk_left
-            chunk_ahead = min(chunk_left, step) if passes_chunk else chunk_left
-            ahead = sum(queued) - own + chunk_ahead
+            queued, chunk_ahead, shares_steps = prefill_admit_ahead(
+                own=own,
+                admitted=admitted,
+                chunk_left=chunk_left,
+                step=step,
+                size_ordered=size_ordered,
+            )
+            ahead = sum(queued) + chunk_ahead
             if cost_curve:
                 work_s = prefill_admit_work_s(
                     curve=cost_curve,
-                    queued=queued,
+                    queued=queued + [own],
                     chunk_done=done,
                     chunk_ahead=chunk_ahead,
-                    shares_steps=passes_chunk,
+                    shares_steps=shares_steps,
                 )
             else:
                 work_s = (ahead + own) / rate
@@ -4320,7 +4375,7 @@ class Scheduler(
                     )
             else:
                 r.admit_state = "admitted"
-                admitted.append(own)
+                admitted.append((own, (now - r.admit_t) * rate))
         return aborts
 
     def _poll_timeout_aborts(self) -> List[AbortReq]:
