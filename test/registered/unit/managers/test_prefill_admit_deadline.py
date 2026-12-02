@@ -17,10 +17,21 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.scheduler import Scheduler, prefill_admit_deadline
+from sglang.srt.managers.scheduler import (
+    Scheduler,
+    _parse_admit_curve,
+    prefill_admit_deadline,
+    prefill_admit_work_s,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+# OpenRouter uncached first-token averages, DeepSeek-V4.1-Flash-1017 (the 1M plans' deadline curve).
+_OPENROUTER = (
+    "1000:0.51,10000:0.62,30000:0.78,50000:1.30,100000:1.82,"
+    "200000:3.74,300000:6.41,500000:10.16,750000:13.83,1000000:30.38"
+)
 
 
 def _req(rid, uncached, arrived, state="new", prompt=None, fill=None, deadline=30.0):
@@ -88,8 +99,10 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         # 10K tok/s: 200K tokens = 20 s each. The first fits, the second would
         # end at 40 s + margin and is refused, the third (small) still fits.
         now = time.perf_counter()
-        a, b, c = _req("a", 200_000, now), _req("b", 200_000, now + 0.001), _req(
-            "c", 10_000, now + 0.002
+        a, b, c = (
+            _req("a", 200_000, now),
+            _req("b", 200_000, now + 0.001),
+            _req("c", 10_000, now + 0.002),
         )
         aborts = _poll(_sched(bootstrap=[a, b, c]))
         self.assertEqual([x.rid for x in aborts], ["b"])
@@ -115,7 +128,9 @@ class TestPrefillAdmitDeadline(CustomTestCase):
 
     def test_counts_admitted_work_in_both_queues_and_the_chunk(self):
         now = time.perf_counter()
-        chunk = _req("ch", 100_000, now - 5, state="admitted", prompt=150_000, fill=50_000)
+        chunk = _req(
+            "ch", 100_000, now - 5, state="admitted", prompt=150_000, fill=50_000
+        )
         queued = _req("q", 100_000, now - 4, state="admitted")
         new = _req("n", 60_000, now)
         # ahead = 100K left in the chunk + 100K queued = 20 s; + 6 s + 2 s = 28 s.
@@ -143,9 +158,13 @@ class TestPrefillAdmitDeadline(CustomTestCase):
 
     def test_hrrn_short_request_passes_a_chunking_prompt_after_one_chunk(self):
         now = time.perf_counter()
-        chunk = _req("ch", 900_000, now - 5, state="admitted", prompt=900_000, fill=12_288)
+        chunk = _req(
+            "ch", 900_000, now - 5, state="admitted", prompt=900_000, fill=12_288
+        )
         short = _req("s", 2_000, now, deadline=4.0)
-        self.assertEqual(_poll(_sched(waiting=[short], chunked=chunk, policy="hrrn")), [])
+        self.assertEqual(
+            _poll(_sched(waiting=[short], chunked=chunk, policy="hrrn")), []
+        )
         short2 = _req("s2", 2_000, now, deadline=4.0)
         aborts = _poll(_sched(waiting=[short2], chunked=chunk, policy="fcfs"))
         self.assertEqual([x.rid for x in aborts], ["s2"])
@@ -180,6 +199,68 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         aborts = _poll(_sched(bootstrap=[unjudged, new], chunked=chunked))
         # 388K left in the chunk + 300K at 10K tok/s is far past 30 s.
         self.assertEqual([x.rid for x in aborts], ["n"])
+
+    def test_cost_curve_lets_mid_size_prompts_pass_a_chunking_1m_prompt(self):
+        # B300 single-prompt first-token times; the measured rate (halved, as the
+        # 1M plans do) refuses a 36K prompt arriving while a 1M prompt chunks.
+        b300 = (
+            "1000:0.20,10000:0.34,30000:0.71,50000:1.06,100000:2.26,"
+            "200000:4.30,300000:6.05,500000:11.4,750000:21.5,1000000:27.8"
+        )
+        now = time.perf_counter()
+
+        def poll(rid):
+            chunk = _req(
+                "ch", 10**6, now - 15, state="admitted", prompt=10**6, fill=500_000
+            )
+            new = _req(rid, 36_000, now, deadline=prefill_admit_deadline(36_000))
+            s = _sched(waiting=[new], chunked=chunk, policy="hrrn")
+            s._admit_rate_state = {
+                "t": now,
+                "tok": 0,
+                "busy": True,
+                "acc_s": 0.0,
+                "acc_tok": 0,
+                "rate": 33_000.0,
+                "log_t": now,
+            }
+            return [x.rid for x in _poll(s)]
+
+        with (
+            envs.SGLANG_PREFILL_ADMIT_MARGIN_S.override(0.3),
+            envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(_OPENROUTER),
+            envs.SGLANG_PREFILL_ADMIT_RATE_SCALE.override(0.5),
+        ):
+            self.assertEqual(poll("by-rate"), ["by-rate"])
+            with envs.SGLANG_PREFILL_ADMIT_COST_CURVE.override(b300):
+                self.assertEqual(poll("by-cost"), [])
+
+    def test_cost_curve_prices_queued_long_prompts_by_size(self):
+        # Each prompt costs its curve time less the first point (per-pass overhead),
+        # and the overhead is paid once: three 240K prompts are ~14.6 s, not 15.
+        curve = "1000:0.20,10000:0.34,200000:4.30,300000:6.05"
+
+        def work(queued):
+            return prefill_admit_work_s(
+                curve=_parse_admit_curve(curve),
+                queued=queued,
+                chunk_done=0,
+                chunk_ahead=0,
+                shares_steps=False,
+            )
+
+        self.assertAlmostEqual(work([240_000] * 3), 0.2 + 3 * (5.0 - 0.2), places=2)
+        self.assertAlmostEqual(work([10_000, 10_000]), 0.2 + 2 * 0.14, places=3)
+        # Sharing steps with a chunking prompt slows queued work by 1 / (1 - 0.25);
+        # the chunk ahead adds its own slice of the curve.
+        shared = prefill_admit_work_s(
+            curve=_parse_admit_curve(curve),
+            queued=[10_000],
+            chunk_done=200_000,
+            chunk_ahead=10_000,
+            shares_steps=True,
+        )
+        self.assertAlmostEqual(shared, 0.34 / 0.75 + 0.175, places=3)
 
     def test_time_already_waited_counts(self):
         now = time.perf_counter()

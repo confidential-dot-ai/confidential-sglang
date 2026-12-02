@@ -811,6 +811,9 @@ class Envs:
     # Multiplies the measured rate before the estimate. The rate is measured mostly
     # on early chunks, which run faster than a long prompt's later ones.
     SGLANG_PREFILL_ADMIT_RATE_SCALE = EnvFloat(1.0)
+    # This hardware's first-token time of one uncached prompt alone ("tokens:seconds,...").
+    # When set, the estimate prices work by prompt size from it, and the rate is unused.
+    SGLANG_PREFILL_ADMIT_COST_CURVE = EnvStr("")
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
