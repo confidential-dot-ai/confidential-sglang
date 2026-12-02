@@ -1190,7 +1190,14 @@ class TestLaunch(unittest.TestCase):
         import http.server
         import threading
 
-        from sglang.srt.disaggregation import ced_pair_stop
+        # By path: the CI test venv has no SGLang install (the module is stdlib only).
+        spec = importlib.util.spec_from_file_location(
+            "ced_pair_stop",
+            Path(__file__).resolve().parents[3]
+            / "python/sglang/srt/disaggregation/ced_pair_stop.py",
+        )
+        ced_pair_stop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ced_pair_stop)
 
         class Unhealthy(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
