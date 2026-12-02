@@ -1655,7 +1655,7 @@ class TestLaunch(unittest.TestCase):
                 if env.name == "dsv41-1m.env":
                     # One pair on a 4x B200: a full 1M prompt fits the prefill
                     # pool with room left, decode holds six 1M contexts, and
-                    # both roles wait 20 min for a KV handoff.
+                    # both roles give up on a KV handoff after 3 min.
                     self.assertEqual(args.context_length, 1048576)
                     self.assertEqual(plan["physical_gpus"], [0, 1, 2, 3])
                     self.assertEqual(plan["hicache_auto"]["ratio"], 8.0)
@@ -1668,7 +1668,7 @@ class TestLaunch(unittest.TestCase):
                         )
                     for worker in plan["workers"]:
                         self.assertEqual(
-                            worker["env"]["SGLANG_DISAGGREGATION_WAITING_TIMEOUT"], "1200"
+                            worker["env"]["SGLANG_DISAGGREGATION_WAITING_TIMEOUT"], "180"
                         )
 
     def test_hicache_auto_ratio_fits_host_ram(self):
