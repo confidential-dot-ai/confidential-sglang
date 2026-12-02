@@ -4216,7 +4216,8 @@ class Scheduler(
         st["busy"] = len(self.waiting_queue) > 0 or self.chunked_req is not None
         return max(
             envs.SGLANG_PREFILL_ADMIT_MIN_TOK_S.get(),
-            st["rate"] or envs.SGLANG_PREFILL_ADMIT_INIT_TOK_S.get(),
+            (st["rate"] or envs.SGLANG_PREFILL_ADMIT_INIT_TOK_S.get())
+            * envs.SGLANG_PREFILL_ADMIT_RATE_SCALE.get(),
         )
 
     def _prefill_admit_aborts(self) -> List[AbortReq]:
