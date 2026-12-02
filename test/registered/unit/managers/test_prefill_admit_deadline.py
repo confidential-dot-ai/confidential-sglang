@@ -20,6 +20,7 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import (
     Scheduler,
     _parse_admit_curve,
+    hrrn_overtakes,
     prefill_admit_deadline,
     prefill_admit_work_s,
 )
@@ -43,6 +44,7 @@ def _req(rid, uncached, arrived, state="new", prompt=None, fill=None, deadline=3
         admit_state=state,
         origin_input_ids=[0] * (prompt or uncached),
         extend_end=fill,
+        prefix_len=0,
     )
 
 
@@ -168,6 +170,51 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         short2 = _req("s2", 2_000, now, deadline=4.0)
         aborts = _poll(_sched(waiting=[short2], chunked=chunk, policy="fcfs"))
         self.assertEqual([x.rid for x in aborts], ["s2"])
+
+    def test_hrrn_near_equal_prompt_waits_out_the_running_and_queued_ones(self):
+        # A 1M prompt passes neither a running nor a queued one of nearly its size:
+        # HRRN ages the earlier one ahead, and the chunk reservation ends at once.
+        # Counting either as one chunk stacked three 1M prompts on one prefill.
+        now = time.perf_counter()
+        running = _req("a", 10**6, now - 6, state="admitted", prompt=1_028_328)
+        running.prefix_len = 100_000
+        queued = _req("b", 1_028_324, now - 2, state="admitted")
+        new = _req("d", 1_028_322, now)
+        with envs.SGLANG_PREFILL_ADMIT_MARGIN_S.override(0.3):
+            s = _sched(waiting=[queued, new], chunked=running, policy="hrrn")
+            s._admit_rate_state = {
+                "t": now,
+                "tok": 0,
+                "busy": True,
+                "acc_s": 0.0,
+                "acc_tok": 0,
+                "rate": 38_000.0,
+                "log_t": now,
+            }
+            self.assertEqual([x.rid for x in _poll(s)], ["d"])
+        # A short prompt still overtakes the queued 1M one that has waited.
+        self.assertTrue(
+            hrrn_overtakes(
+                own=10_000, queued=1_028_324, queued_waited=76_000, before_start=12_288
+            )
+        )
+        self.assertFalse(
+            hrrn_overtakes(
+                own=1_028_322,
+                queued=1_028_324,
+                queued_waited=76_000,
+                before_start=928_328,
+            )
+        )
+
+    def test_running_prompt_counts_only_what_is_left(self):
+        # Between rounds extend_end is None; prefix_len holds the progress.
+        now = time.perf_counter()
+        running = _req("a", 10**6, now - 90, state="admitted", prompt=10**6)
+        running.prefix_len = 900_000
+        new = _req("n", 150_000, now)
+        # 100K left + 150K at 10K tok/s + 2 s margin = 27 s, inside 30 s.
+        self.assertEqual(_poll(_sched(waiting=[new], chunked=running)), [])
 
     def test_deadline_follows_the_curve_within_its_bounds(self):
         curve = "1000:0.5,100000:2,1000000:30"
