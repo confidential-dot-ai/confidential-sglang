@@ -528,14 +528,45 @@ def prefill_admit_deadline(prompt_tokens: int) -> float:
     curve = _parse_admit_curve(envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.get())
     if not curve:
         return cap
-    if len(curve) == 1 or prompt_tokens <= curve[0][0]:
-        seconds = curve[0][1]
-    else:
-        i = next((k for k in range(1, len(curve)) if prompt_tokens <= curve[k][0]), len(curve) - 1)
-        (x0, y0), (x1, y1) = curve[i - 1], curve[i]
-        seconds = y0 + (y1 - y0) * (prompt_tokens - x0) / (x1 - x0)
+    seconds = _admit_curve_at(curve, prompt_tokens)
     seconds *= envs.SGLANG_PREFILL_ADMIT_CURVE_SLACK.get()
     return min(cap, max(envs.SGLANG_PREFILL_ADMIT_MIN_DEADLINE_S.get(), seconds))
+
+
+def _admit_curve_at(curve: Tuple[Tuple[int, float], ...], tokens: int) -> float:
+    """Linear between points, flat below the first, extended past the last."""
+    if len(curve) == 1 or tokens <= curve[0][0]:
+        return curve[0][1]
+    i = next((k for k in range(1, len(curve)) if tokens <= curve[k][0]), len(curve) - 1)
+    (x0, y0), (x1, y1) = curve[i - 1], curve[i]
+    return y0 + (y1 - y0) * (tokens - x0) / (x1 - x0)
+
+
+def prefill_admit_work_s(
+    *,
+    curve: Tuple[Tuple[int, float], ...],
+    queued: List[int],
+    chunk_done: int,
+    chunk_ahead: int,
+    shares_steps: bool,
+) -> float:
+    """confidential-sglang: seconds until the last of `queued` (uncached prompt
+    sizes, run in turn) reaches its first token, priced from the single-prompt
+    cost curve, after `chunk_ahead` more tokens of a prompt chunking at
+    `chunk_done`. The curve's first point is per-pass overhead, paid once.
+    `shares_steps`: HRRN keeps SGLANG_HRRN_CHUNK_MIN_SHARE of each step for the
+    larger chunking prompt, so the queued work runs that much slower."""
+    overhead = curve[0][1]
+    seconds = overhead + sum(
+        max(0.0, _admit_curve_at(curve, n) - overhead) for n in queued
+    )
+    if shares_steps:
+        seconds /= 1.0 - min(0.9, envs.SGLANG_HRRN_CHUNK_MIN_SHARE.get())
+    if chunk_ahead > 0:
+        seconds += _admit_curve_at(curve, chunk_done + chunk_ahead) - _admit_curve_at(
+            curve, chunk_done
+        )
+    return seconds
 
 
 def _prefill_admit_refusal(rid: str, deadline_s: float) -> AbortReq:
@@ -4224,7 +4255,8 @@ class Scheduler(
         """confidential-sglang: refuse with 429 each new PD prefill request
         that would reach its first token after its deadline (see
         `prefill_admit_deadline`). Expected wait: the uncached tokens it would
-        queue behind plus its own, over the measured prefill rate. Rank 0 only;
+        queue behind plus its own, over the measured prefill rate, or priced by
+        size from SGLANG_PREFILL_ADMIT_COST_CURVE when set. Rank 0 only;
         the aborts reach every rank through the request broadcast. A request
         with nothing ahead of it is admitted whatever its size."""
         if (
@@ -4244,10 +4276,11 @@ class Scheduler(
             return []
         pending.sort(key=lambda r: r.admit_t)
         chunked = self.chunked_req
-        chunk_left = 0
+        chunk_left = done = 0
         if chunked is not None and chunked.admit_state == "admitted":
             done = chunked.extend_end or 0  # prompt tokens through this chunk
             chunk_left = max(0, len(chunked.origin_input_ids) - done)
+        cost_curve = _parse_admit_curve(envs.SGLANG_PREFILL_ADMIT_COST_CURVE.get())
         # HRRN ages by processed tokens over size**exponent: a request is
         # overtaken by smaller ones almost at once, and passes a larger
         # chunking prompt after its current chunk.
@@ -4261,9 +4294,21 @@ class Scheduler(
                 admitted.append(r.admit_uncached)
                 continue
             own = r.admit_uncached
-            ahead = sum(n for n in admitted if not size_ordered or n <= own)
-            ahead += min(chunk_left, step) if size_ordered and own < chunk_left else chunk_left
-            eta = (now - r.admit_t) + (ahead + own) / rate + margin
+            queued = [n for n in admitted if not size_ordered or n <= own] + [own]
+            passes_chunk = size_ordered and own < chunk_left
+            chunk_ahead = min(chunk_left, step) if passes_chunk else chunk_left
+            ahead = sum(queued) - own + chunk_ahead
+            if cost_curve:
+                work_s = prefill_admit_work_s(
+                    curve=cost_curve,
+                    queued=queued,
+                    chunk_done=done,
+                    chunk_ahead=chunk_ahead,
+                    shares_steps=passes_chunk,
+                )
+            else:
+                work_s = (ahead + own) / rate
+            eta = (now - r.admit_t) + work_s + margin
             if ahead > 0 and eta > r.admit_deadline:
                 r.admit_state = "refused"
                 aborts.append(_prefill_admit_refusal(r.rid, r.admit_deadline))
