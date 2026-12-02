@@ -109,7 +109,7 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
 )
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
@@ -4259,7 +4259,13 @@ class Scheduler(
         deadline, for `_prefill_admit_aborts`. Runs on every rank in the same
         order, so the cache walk does the same on each; only rank 0 decides."""
         req.admit_state = None
-        if is_retracted or envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() <= 0:
+        # The server's own warmup (fake bootstrap) is never refused: a 429 there
+        # fails startup, and a cold step can hold it past any deadline.
+        if (
+            is_retracted
+            or req.bootstrap_host == FAKE_BOOTSTRAP_HOST
+            or envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() <= 0
+        ):
             return
         tokens = req.origin_input_ids
         cached = 0
