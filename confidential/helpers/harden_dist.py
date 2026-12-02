@@ -15,27 +15,16 @@ import hashlib
 from pathlib import Path
 
 # The reviewed confidential-sglang source (upstream 314bce7 plus this fork's
-# stack); every file of a tree must match.
+# stack, with the DeepSeek-V4.1 1M line); every file of a tree must match.
 FORK_HASHES = {
     "bootstrap": "b6b4a0d7ce68aaae117d78a1d7b38b02f921f233d908d143ef0d8ac7c791c985",
-    "engine": "e48427d9a303ac9a21140334f7c218a9d07d6742a8bcfb231b3acc703a05779a",
+    "engine": "dc06509ec7ba494f632696ec2d2258b25ad0663e4d2a8b2ea299a504fde634bd",
     "network": "da99abe51a3a18a3ee5ccb7ef1b60cd134c7b0f0f18c94927175ec2f8f102db7",
     "disagg_service": "7a68022ee990f4f897e6c6b3a8501938d4f0b1f43e4becf772d9d0d32a5c5978",
-    "decode": "cb45d59bc8c6aaed3dbcc671575d8b7ead6632b0e907d96eb0c7bb1c5d798ca0",
-    "conn": "191462aee5901aa47a7e7b44073f8cd66723b5f85316e0f742b982fa16491d4f",
-}
-# dsv41-1m-ced-v1fixes with the decode request-state reset ordering: engine.py,
-# decode.py and common/conn.py changed; every edit below still applies to them.
-CED_V1_HASHES = {
-    **FORK_HASHES,
-    "engine": "dc06509ec7ba494f632696ec2d2258b25ad0663e4d2a8b2ea299a504fde634bd",
     "decode": "07e03b4dad371d04ef07160a2b57e55d6d06f33ce6578431f2d83936295555d9",
     "conn": "6ccecc12036c23c2a4b89eb8c118d7ca8696a33ee76a2e5d79adbdbd56e1d101",
 }
-SOURCE_HASHES = {
-    "confidential-sglang": FORK_HASHES,
-    "confidential-sglang-ced-v1": CED_V1_HASHES,
-}
+SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
 PATHS = {"bootstrap": "srt/distributed/bootstrap.py", "engine": "srt/entrypoints/engine.py",
          "network": "srt/utils/network.py", "disagg_service": "srt/managers/disagg_service.py",
          "decode": "srt/disaggregation/decode.py", "conn": "srt/disaggregation/common/conn.py"}

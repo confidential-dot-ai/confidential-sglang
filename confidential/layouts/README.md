@@ -30,6 +30,7 @@ The revision is `--revision`, else `$SOURCE_REVISION`, else
 | `dsv41-b200-1m` | `dsv41-b200-1m.env` | 8x B200 | 2x TP2 prefill + 2x TP2 decode, 1M context |
 | `dsv41-b300-1m` | `dsv41-b300-1m.env` | 8x B300 | 2x TP2 prefill + 2x TP2 decode, 1M context, B300 memory profile |
 | `dsv41-b300-1m-ced` | `dsv41-b300-1m-ced.env` | 8x B300 | 2x PP2xTP1 CED prefill + 2x TP2 decode, 1M context |
+| `dsv41-b300-4x-ced` | `dsv41-b300-4x-ced.env` | 4x B300 | 2x TP1 CED prefill + 1x TP2 decode, 1M context |
 
 Every `*.env` in that directory becomes a layout; a new profile needs no change
 here unless it uses `--prefill-hicache-ratio auto` (see `host_available_gib`).
