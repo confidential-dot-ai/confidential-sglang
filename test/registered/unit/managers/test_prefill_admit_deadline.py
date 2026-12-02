@@ -103,6 +103,16 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         d = _req("d", 50_000, now + 0.003)
         self.assertEqual(_poll(_sched(bootstrap=[a, b, c], waiting=[d])), [])
 
+    def test_rate_scale_slows_the_estimate(self):
+        # 10K tok/s halved: the second 100K prompt ends at 40 s + margin, past 30 s.
+        now = time.perf_counter()
+        a, b = _req("a", 100_000, now), _req("b", 100_000, now + 0.001)
+        self.assertEqual(_poll(_sched(bootstrap=[a, b])), [])
+        with envs.SGLANG_PREFILL_ADMIT_RATE_SCALE.override(0.5):
+            a2, b2 = _req("a2", 100_000, now), _req("b2", 100_000, now + 0.001)
+            aborts = _poll(_sched(bootstrap=[a2, b2]))
+        self.assertEqual([x.rid for x in aborts], ["b2"])
+
     def test_counts_admitted_work_in_both_queues_and_the_chunk(self):
         now = time.perf_counter()
         chunk = _req("ch", 100_000, now - 5, state="admitted", prompt=150_000, fill=50_000)

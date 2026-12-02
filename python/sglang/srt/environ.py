@@ -808,6 +808,9 @@ class Envs:
     # floor of the measured rate.
     SGLANG_PREFILL_ADMIT_INIT_TOK_S = EnvFloat(30000)
     SGLANG_PREFILL_ADMIT_MIN_TOK_S = EnvFloat(5000)
+    # Multiplies the measured rate before the estimate. The rate is measured mostly
+    # on early chunks, which run faster than a long prompt's later ones.
+    SGLANG_PREFILL_ADMIT_RATE_SCALE = EnvFloat(1.0)
     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
     # Non-streaming requests flush intermediate outputs every N decoded tokens.
     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
