@@ -18,10 +18,11 @@ use tower::ServiceExt;
 
 use crate::common::{
     mock_worker::{
-        clear_fail_status_code, clear_slow_stream_chunks, clear_stream_error_after_chunks,
-        get_stream_tracking_state, reset_stream_tracker, set_fail_status_code,
-        set_slow_stream_chunks, set_stream_error_after_chunks, wait_for_stream_finish,
-        StreamTrackingState, MOCK_STREAM_BUFFER,
+        clear_fail_delay_ms, clear_fail_status_code, clear_slow_stream_chunks,
+        clear_stream_error_after_chunks, get_stream_tracking_state, reset_stream_tracker,
+        set_fail_delay_ms, set_fail_status_code, set_slow_stream_chunks,
+        set_stream_error_after_chunks, wait_for_stream_finish, StreamTrackingState,
+        MOCK_STREAM_BUFFER,
     },
     AppTestContext, TestRouterConfig, TestWorkerConfig,
 };
@@ -2300,6 +2301,85 @@ mod upstream_cancel_tests {
         );
 
         clear_fail_status_code(decode_port);
+        ctx.shutdown().await;
+    }
+
+    /// A prefill that refuses a request (429) also fails its decode room, and
+    /// decode's 500 can arrive first; the client must still get prefill's 429.
+    #[tokio::test]
+    async fn test_pd_prefill_refusal_wins_over_decode_fallout() {
+        let prefill_port = 20317;
+        let decode_port = 20318;
+        set_fail_status_code(prefill_port, 429);
+        set_fail_delay_ms(prefill_port, 300);
+
+        let config = RouterConfig::builder()
+            .prefill_decode_mode(
+                vec![(format!("http://127.0.0.1:{}", prefill_port), None)],
+                vec![format!("http://127.0.0.1:{}", decode_port)],
+            )
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4316)
+            .max_payload_size(256 * 1024 * 1024)
+            .request_timeout_secs(600)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        let ctx = AppTestContext::new_with_config(
+            config,
+            vec![
+                {
+                    let mut w = TestWorkerConfig::prefill(prefill_port);
+                    w.fail_rate = 1.0;
+                    w
+                },
+                {
+                    let mut w = TestWorkerConfig::decode(decode_port);
+                    w.fail_rate = 1.0;
+                    w
+                },
+            ],
+        )
+        .await;
+        let app = ctx.create_app().await;
+        let decode = pin_worker(&ctx, &format!("http://127.0.0.1:{}", decode_port));
+        let (_, decode_failures_before) = breaker_counts(&decode);
+
+        for stream in [false, true] {
+            let payload = json!({ "text": "x", "stream": stream });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/generate")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+                .await
+                .unwrap_or_else(|_| panic!("stream={stream}: timed out"))
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "stream={stream}"
+            );
+            assert!(
+                resp.headers().contains_key("retry-after"),
+                "stream={stream}"
+            );
+            let _ = resp.into_body().collect().await;
+        }
+
+        let (_, decode_failures_after) = breaker_counts(&decode);
+        assert_eq!(
+            decode_failures_after, decode_failures_before,
+            "decode failed only because prefill refused"
+        );
+
+        clear_fail_delay_ms(prefill_port);
+        clear_fail_status_code(prefill_port);
         ctx.shutdown().await;
     }
 

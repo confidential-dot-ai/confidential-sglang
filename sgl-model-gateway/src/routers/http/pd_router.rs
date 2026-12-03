@@ -91,6 +91,12 @@ pub const PD_PAIR_LABEL: &str = "pd_pair";
 /// `Retry-After` on a 429 the prefill engine returns when it sheds load.
 const PREFILL_BUSY_RETRY_AFTER_SECONDS: u64 = 5;
 
+/// How long a decode 5xx waits for prefill's own response. A prefill that drops
+/// a request (an admission refusal, a queue timeout) fails its decode room too,
+/// and decode's 500 usually reaches the router before prefill's 429 does.
+/// Arbitrary; one prefill scheduler step is well under it.
+const PREFILL_VERDICT_GRACE: Duration = Duration::from_secs(2);
+
 fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
     worker
         .metadata()
@@ -950,6 +956,15 @@ impl PDRouter {
         if let Some(slot) = &slot {
             slot.release();
         }
+        if prefill_result.is_none()
+            && decode_early
+                .as_ref()
+                .is_some_and(Self::is_decode_server_error)
+        {
+            if let Ok(pr) = tokio::time::timeout(PREFILL_VERDICT_GRACE, &mut prefill_fut).await {
+                prefill_result = Some(pr);
+            }
+        }
         let Some(prefill_result) = prefill_result else {
             // Prefill would wait for a decode handshake that never comes until
             // its 300s bootstrap timeout; dropping its future closes the
@@ -1172,6 +1187,11 @@ impl PDRouter {
             Ok((_, _, result)) => Self::is_failed_send(result),
             Err(_) => true,
         }
+    }
+
+    /// A decode that answered with a 5xx, which may be fallout from its prefill.
+    fn is_decode_server_error(leg: &DecodeLeg) -> bool {
+        matches!(leg, Ok((_, _, Ok(res))) if res.status().is_server_error())
     }
 
     /// Shapes decode's non-2xx or transport failure into the client response
