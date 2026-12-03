@@ -9,14 +9,17 @@ import unittest
 from array import array
 from http import HTTPStatus
 from types import SimpleNamespace
+from unittest import mock
 
-from sglang.srt.environ import envs
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation import prefill as disagg_prefill
+from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import (
     Scheduler,
@@ -24,6 +27,11 @@ from sglang.srt.managers.scheduler import (
     hrrn_overtakes,
     prefill_admit_deadline,
     prefill_admit_work_s,
+)
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -53,6 +61,7 @@ class _Sched(SimpleNamespace):
     _prefill_admit_note = Scheduler._prefill_admit_note
     _prefill_admit_rate = Scheduler._prefill_admit_rate
     _prefill_admit_aborts = Scheduler._prefill_admit_aborts
+    _prefill_admit_next_pass = Scheduler._prefill_admit_next_pass
 
 
 def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
@@ -65,6 +74,7 @@ def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
         chunked_req=chunked,
         processed_tokens_counter=counter,
         _admit_rate_state=None,
+        admit_pass=0,
     )
 
 
@@ -325,6 +335,63 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         new2 = _req("n2", 10**6, now)
         aborts = _poll(_sched(waiting=[queued, new2], policy="hrrn"))
         self.assertEqual([x.rid for x in aborts], ["n2"])
+
+    def test_bootstrap_queue_holds_a_request_until_admission_judged_it(self):
+        # Admission judges at the start of a pass, before that pass's requests
+        # arrive; a request that left the bootstrap queue in its arrival pass
+        # started prefilling unjudged, so a second 1M prompt arriving with it
+        # was admitted as if alone and waited behind it.
+        def real(rid, n):
+            params = SamplingParams(max_new_tokens=8)
+            params.normalize(None)
+            return Req(rid, "", array("q", range(n)), params, bootstrap_host="10.0.0.2")
+
+        sched = _sched(policy="hrrn")
+        bootstrap = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        waiting = IndexedReqList(ListKind.WAITING)
+        sched.disagg_prefill_bootstrap_queue = SimpleNamespace(queue=bootstrap)
+        sched.waiting_queue = waiting
+        queue = SimpleNamespace(
+            queue=bootstrap,
+            pp_size=1,
+            scheduler=SimpleNamespace(
+                admit_pass=0,
+                attn_cp_cpu_group=None,
+                attn_tp_cpu_group=None,
+                processed_tokens_counter=0,
+            ),
+            can_prefill_before_bootstrap=lambda req: True,
+            ensure_metadata_buffer=lambda req: True,
+            scheduler_stage_metrics=None,
+        )
+
+        def ingest_pass(new):
+            # Scheduler.ingest_requests: count the pass, judge, then note arrivals.
+            sched._prefill_admit_next_pass()
+            queue.scheduler.admit_pass = sched.admit_pass
+            refused = {a.rid for a in sched._prefill_admit_aborts()}
+            bootstrap.leave([r for r in bootstrap if r.rid in refused])
+            for r in new:
+                sched._prefill_admit_note(r, False)
+                move([r], bootstrap)
+            with mock.patch.object(
+                disagg_prefill,
+                "poll_and_all_reduce_attn_cp_tp_group",
+                lambda senders, *a: [KVPoll.Bootstrapping] * len(senders),
+            ):
+                moved = disagg_prefill.PrefillBootstrapQueue.move_bootstrapped(
+                    queue, waiting
+                )
+            return [r.rid for r in moved], refused
+
+        first, second = real("a", 10**6), real("b", 10**6)
+        self.assertEqual(ingest_pass([first, second]), ([], set()))
+        self.assertEqual(ingest_pass([]), (["a"], {"b"}))
+        self.assertEqual([r.rid for r in waiting], ["a"])
+
+        warmup = real("warmup", 66)
+        warmup.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        self.assertEqual(ingest_pass([warmup]), (["warmup"], set()))
 
     def test_cost_curve_prices_queued_long_prompts_by_size(self):
         # Each prompt costs its curve time less the first point (per-pass overhead),

@@ -914,6 +914,8 @@ class Req(ReqDllmMixin):
         self.admit_t: float = 0.0
         self.admit_deadline: float = 0.0
         self.admit_state: Optional[str] = None
+        # Scheduler.admit_pass when noted; judged by the next pass.
+        self.admit_pass: int = 0
         self.admit_refusal: Optional[str] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:

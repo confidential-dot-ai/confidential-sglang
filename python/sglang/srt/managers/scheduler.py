@@ -698,6 +698,9 @@ class Scheduler(
         self.processed_tokens_counter: int = 0
         # Prefill-rate estimate for the PD prefill start deadline; built on first use.
         self._admit_rate_state: Optional[dict] = None
+        # Admission passes so far, counted on every rank; a request noted since the
+        # last one is not yet judged and stays in the bootstrap queue.
+        self.admit_pass: int = 0
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         self.init_soft_watchdog()
 
@@ -2540,13 +2543,14 @@ class Scheduler(
                 self._add_request_to_queue(req)
         local_reqs = []
         # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
-        if (
-            not self.pause_state.holds_inputs()
-            and get_parallel().pp_rank == 0
-            and get_parallel().attn_tp_rank == 0
-            and get_parallel().attn_cp_rank == 0
-        ):
-            local_reqs = self._poll_timeout_aborts() + self._prefill_admit_aborts()
+        if not self.pause_state.holds_inputs():
+            self._prefill_admit_next_pass()
+            if (
+                get_parallel().pp_rank == 0
+                and get_parallel().attn_tp_rank == 0
+                and get_parallel().attn_cp_rank == 0
+            ):
+                local_reqs = self._poll_timeout_aborts() + self._prefill_admit_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         recv_reqs = self.pause_state.take_inputs(
@@ -4293,7 +4297,13 @@ class Scheduler(
         req.admit_uncached = max(1, len(tokens) - cached)
         req.admit_deadline = prefill_admit_deadline(len(tokens))
         req.admit_t = time.perf_counter()
+        req.admit_pass = self.admit_pass
         req.admit_state = "new"
+
+    def _prefill_admit_next_pass(self) -> None:
+        """Count an admission pass, on every rank alike (see `Req.admit_pass`)."""
+        if envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() > 0:
+            self.admit_pass += 1
 
     def _prefill_admit_rate(self, now: float) -> float:
         """Prefill tokens per second, measured only over time this worker had
@@ -4329,9 +4339,10 @@ class Scheduler(
         `prefill_admit_deadline`). Expected wait: the uncached tokens it would
         queue behind plus its own, over the measured prefill rate, or priced by
         size from SGLANG_PREFILL_ADMIT_COST_CURVE when set. Rank 0 only;
-        the aborts reach every rank through the request broadcast. A request
-        arriving to an idle prefill (no other request queued or chunking) is
-        admitted whatever its size."""
+        the aborts reach every rank through the request broadcast, in the pass
+        that judged them, before the bootstrap queue releases any request (see
+        `admit_pass`). A request arriving to an idle prefill (no other request
+        queued or chunking) is admitted whatever its size."""
         if (
             envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() <= 0
             or self.disagg_prefill_bootstrap_queue is None
