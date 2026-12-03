@@ -545,6 +545,48 @@ impl Default for AppContextBuilder {
     }
 }
 
+/// The groups of the key shares, in order, in the ClientHello that `client`
+/// sends to an `https://` URL.
+#[cfg(test)]
+pub(crate) async fn client_hello_key_shares(client: &Client) -> Vec<u16> {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("https://localhost:{port}/");
+    let request = tokio::spawn(client.get(url).send());
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(header[0], 22, "a TLS handshake record");
+    let mut hello = vec![0u8; u16::from_be_bytes([header[3], header[4]]) as usize];
+    stream.read_exact(&mut hello).await.unwrap();
+    drop(stream);
+    let _ = request.await;
+
+    let u16_at = |i: usize| u16::from_be_bytes([hello[i], hello[i + 1]]) as usize;
+    // type, length, version and random, then the session ID.
+    let mut i = 4 + 2 + 32;
+    i += 1 + hello[i] as usize;
+    i += 2 + u16_at(i);
+    i += 1 + hello[i] as usize;
+    let end = i + 2 + u16_at(i);
+    i += 2;
+    let mut groups = Vec::new();
+    while i < end {
+        let (kind, len) = (u16_at(i), u16_at(i + 2));
+        if kind == 51 {
+            let mut j = i + 6;
+            while j < i + 4 + len {
+                groups.push(u16_at(j) as u16);
+                j += 4 + u16_at(j + 2);
+            }
+        }
+        i += 4 + len;
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,6 +710,22 @@ mod tests {
             assert_eq!(
                 server.negotiated_key_exchange_group().map(|g| g.name()),
                 Some(NamedGroup::X25519MLKEM768)
+            );
+        }
+
+        /// A worker client with no CA and no client certificate uses native-tls
+        /// (OpenSSL), which sends an X25519MLKEM768 key share first.
+        #[tokio::test]
+        async fn plain_worker_client_offers_x25519mlkem768_first() {
+            let client = AppContextBuilder::new()
+                .with_client(&RouterConfig::default(), 10)
+                .unwrap()
+                .client
+                .unwrap();
+            let groups = client_hello_key_shares(&client).await;
+            assert_eq!(
+                groups.first().copied(),
+                Some(u16::from(NamedGroup::X25519MLKEM768))
             );
         }
 

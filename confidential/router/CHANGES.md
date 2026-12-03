@@ -59,4 +59,12 @@ it (its `load/not-automated` check had no series for it).
 The rustls provider is aws-lc-rs with `prefer-post-quantum`, not ring (no
 ML-KEM). It is installed before the Kubernetes client of
 `--service-discovery`, the TLS listener and the worker TLS client are built.
-Unit tests `post_quantum_tls` in `app_context.rs`.
+reqwest clients without a CA or client certificate (the worker client, the
+health checks in `core/worker.rs`, the metadata discovery in
+`discover_metadata.rs`) use native-tls on the vendored OpenSSL 3.6 instead,
+which also sends an X25519MLKEM768 key share first. Unit tests
+`post_quantum_tls` in `app_context.rs` and
+`health_check_client_offers_x25519mlkem768_first` in `core/worker.rs`.
+To confirm a deployment, capture the router pod's traffic to the API server
+and check that the ServerHello's key share group is X25519MLKEM768 (0x11ec);
+the API server must be built with Go 1.24 or later.

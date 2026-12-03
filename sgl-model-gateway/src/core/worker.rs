@@ -1321,6 +1321,13 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
 mod tests {
     use std::{thread, time::Duration};
 
+    /// The health-check client (native-tls) sends an X25519MLKEM768 key share first.
+    #[tokio::test]
+    async fn health_check_client_offers_x25519mlkem768_first() {
+        let groups = crate::app_context::client_hello_key_shares(&WORKER_CLIENT).await;
+        assert_eq!(groups.first().copied(), Some(0x11ec));
+    }
+
     use super::*;
     use crate::core::{
         circuit_breaker::{CircuitBreakerConfig, CircuitState},
