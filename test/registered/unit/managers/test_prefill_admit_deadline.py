@@ -59,6 +59,7 @@ def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
     return _Sched(
         schedule_policy=policy,
         chunked_prefill_size=12288,
+        page_size=64,
         disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap)),
         waiting_queue=list(waiting),
         chunked_req=chunked,
@@ -272,28 +273,31 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         sched.disagg_prefill_bootstrap_queue.queue = [ahead, warmup, client]
         self.assertEqual([x.rid for x in _poll(sched)], ["client"])
 
-    def test_cost_curve_lets_mid_size_prompts_pass_a_chunking_1m_prompt(self):
-        # B300 single-prompt first-token times; the measured rate (halved, as the
-        # 1M plans do) refuses a 36K prompt arriving while a 1M prompt chunks.
+    def test_prompt_too_big_for_a_step_waits_out_a_chunking_1m_prompt(self):
+        # One prompt chunks at a time, so a waiting prompt runs beside a chunking
+        # one only if it fits whole in the step's room (8192 less the 25% chunk
+        # share). A larger one was admitted as if it ran alongside, then waited
+        # out the whole 1M prompt and hit the waiting timeout.
         b300 = (
             "1000:0.20,10000:0.34,30000:0.71,50000:1.06,100000:2.26,"
             "200000:4.30,300000:6.05,500000:11.4,750000:21.5,1000000:27.8"
         )
         now = time.perf_counter()
 
-        def poll(rid):
+        def poll(rid, uncached):
             chunk = _req(
-                "ch", 10**6, now - 15, state="admitted", prompt=10**6, fill=500_000
+                "ch", 10**6, now - 15, state="admitted", prompt=10**6, fill=100_000
             )
-            new = _req(rid, 36_000, now, deadline=prefill_admit_deadline(36_000))
+            new = _req(rid, uncached, now, deadline=prefill_admit_deadline(uncached))
             s = _sched(waiting=[new], chunked=chunk, policy="hrrn")
+            s.chunked_prefill_size = 8192
             s._admit_rate_state = {
                 "t": now,
                 "tok": 0,
                 "busy": True,
                 "acc_s": 0.0,
                 "acc_tok": 0,
-                "rate": 33_000.0,
+                "rate": 25_000.0,
                 "log_t": now,
             }
             return [x.rid for x in _poll(s)]
@@ -303,9 +307,24 @@ class TestPrefillAdmitDeadline(CustomTestCase):
             envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(_OPENROUTER),
             envs.SGLANG_PREFILL_ADMIT_RATE_SCALE.override(0.5),
         ):
-            self.assertEqual(poll("by-rate"), ["by-rate"])
+            self.assertEqual(poll("fits", 6_000), [])
+            self.assertEqual(poll("too-big", 8_000), ["too-big"])
             with envs.SGLANG_PREFILL_ADMIT_COST_CURVE.override(b300):
-                self.assertEqual(poll("by-cost"), [])
+                self.assertEqual(poll("fits-cost", 6_000), [])
+                self.assertEqual(poll("too-big-cost", 36_000), ["too-big-cost"])
+
+    def test_alone_means_nothing_else_queued_or_chunking(self):
+        # Work the admitted list does not hold (a prompt never judged, like the
+        # warmup's, or one queued unjudged) still makes a long prompt wait.
+        now = time.perf_counter()
+        unjudged = _req("u", 10**6, now - 5, state=None, prompt=10**6, fill=8192)
+        new = _req("n", 10**6, now)
+        aborts = _poll(_sched(waiting=[new], chunked=unjudged, policy="hrrn"))
+        self.assertEqual([x.rid for x in aborts], ["n"])
+        queued = _req("q", 10**6, now - 1, state=None)
+        new2 = _req("n2", 10**6, now)
+        aborts = _poll(_sched(waiting=[queued, new2], policy="hrrn"))
+        self.assertEqual([x.rid for x in aborts], ["n2"])
 
     def test_cost_curve_prices_queued_long_prompts_by_size(self):
         # Each prompt costs its curve time less the first point (per-pass overhead),
