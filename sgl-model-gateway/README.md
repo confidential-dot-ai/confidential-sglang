@@ -880,7 +880,7 @@ python3 -m sglang_router.launch_router \
 **Key Points:**
 - Client certificate and key must be provided together
 - Multiple CA certificates can be added with multiple `--ca-cert-path` flags
-- Uses rustls backend when TLS is configured
+- Uses rustls backend when TLS is configured, with the aws-lc-rs crypto provider and X25519MLKEM768 preferred; the `--service-discovery` Kubernetes client uses the same provider
 - Single HTTP client is created for all workers (assumes single security domain)
 - TCP keepalive (30 seconds) is enabled for long-lived connections
 

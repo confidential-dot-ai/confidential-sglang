@@ -53,3 +53,10 @@ container's cgroup (`memory.current`, `memory.peak`). The router's exporter
 moves to a loopback port; the chart's arguments and scrape target stay the
 same. confidential-inference's validation reads the router's peak memory from
 it (its `load/not-automated` check had no series for it).
+
+## rustls: aws-lc-rs, X25519MLKEM768 first
+
+The rustls provider is aws-lc-rs with `prefer-post-quantum`, not ring (no
+ML-KEM). It is installed before the Kubernetes client of
+`--service-discovery`, the TLS listener and the worker TLS client are built.
+Unit tests `post_quantum_tls` in `app_context.rs`.

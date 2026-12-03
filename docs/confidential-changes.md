@@ -655,3 +655,10 @@ name; the DSV4.1 launcher watches its marker path):
   (the rest hit SGLANG_DSV41_CED_GRAPH_MIN_FREE_GB and run eagerly), and 471
   requests arrived without CED boundary state so decode re-ran the encoder
   (perf only). Both cost throughput at C=32.
+
+## Router TLS prefers X25519MLKEM768 (2026-12-03)
+
+- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
+  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
+  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
+  `confidential/router/CHANGES.md`.
