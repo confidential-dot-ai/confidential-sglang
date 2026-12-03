@@ -312,6 +312,9 @@ async fn generate_handler(
     let worker_id = format!("worker-{}", config.port);
 
     if should_fail(&config).await {
+        if let Some(delay_ms) = get_fail_delay_ms_for_port(config.port) {
+            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+        }
         return (
             fail_status_code(config.port),
             [("x-worker-id", worker_id)],
@@ -1571,6 +1574,24 @@ pub fn set_fail_status_code(port: u16, status: u16) {
 pub fn clear_fail_status_code(port: u16) {
     let mut map = get_fail_status_code_config().lock().unwrap();
     map.remove(&port);
+}
+
+// When set for `port`, `/generate` failures wait this long before answering.
+static FAIL_DELAY_MS: OnceLock<Mutex<HashMap<u16, u64>>> = OnceLock::new();
+
+pub fn set_fail_delay_ms(port: u16, delay_ms: u64) {
+    let map = FAIL_DELAY_MS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap().insert(port, delay_ms);
+}
+
+pub fn clear_fail_delay_ms(port: u16) {
+    if let Some(map) = FAIL_DELAY_MS.get() {
+        map.lock().unwrap().remove(&port);
+    }
+}
+
+fn get_fail_delay_ms_for_port(port: u16) -> Option<u64> {
+    FAIL_DELAY_MS.get()?.lock().unwrap().get(&port).copied()
 }
 
 fn get_fail_status_code_for_port(port: u16) -> Option<u16> {
