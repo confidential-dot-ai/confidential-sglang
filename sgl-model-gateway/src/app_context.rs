@@ -337,8 +337,6 @@ impl AppContextBuilder {
         // backend to avoid unnecessary TLS initialization overhead.
         let has_tls_config = config.client_identity.is_some() || !config.ca_certificates.is_empty();
 
-        // Without TLS config the client still speaks HTTPS to an https:// URL.
-        install_crypto_provider();
         let mut client_builder = Client::builder()
             .pool_idle_timeout(Some(Duration::from_secs(config.pool_idle_timeout_secs)))
             .pool_max_idle_per_host(config.pool_max_idle_per_host)
@@ -349,6 +347,7 @@ impl AppContextBuilder {
 
         // Force rustls backend when TLS is configured
         if has_tls_config {
+            install_crypto_provider();
             client_builder = client_builder.use_rustls_tls();
             debug!("Using rustls TLS backend for TLS/mTLS connections");
         }
