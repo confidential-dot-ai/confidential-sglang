@@ -36,6 +36,15 @@ impl std::fmt::Display for AppContextBuildError {
 
 impl std::error::Error for AppContextBuildError {}
 
+/// Makes aws-lc-rs the process-wide rustls provider, so TLS prefers the hybrid
+/// post-quantum group X25519MLKEM768 (ring has no ML-KEM). Call it before any
+/// TLS client or server config is built: reqwest falls back to ring when no
+/// provider is installed. Later calls do nothing.
+pub(crate) fn install_crypto_provider() {
+    // Err only means a provider is already installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[derive(Clone)]
 pub struct AppContext {
     pub client: Client,
@@ -338,6 +347,7 @@ impl AppContextBuilder {
 
         // Force rustls backend when TLS is configured
         if has_tls_config {
+            install_crypto_provider();
             client_builder = client_builder.use_rustls_tls();
             debug!("Using rustls TLS backend for TLS/mTLS connections");
         }
@@ -558,5 +568,149 @@ mod tests {
 
         bucket.return_tokens_sync(1.0);
         assert!(bucket.try_acquire(1.0).await.is_ok());
+    }
+
+    mod post_quantum_tls {
+        use rustls::{
+            crypto::{aws_lc_rs, CryptoProvider},
+            pki_types::ServerName,
+            ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConfig,
+            ServerConnection,
+        };
+
+        use super::*;
+
+        fn self_signed_localhost() -> (Vec<u8>, Vec<u8>) {
+            use openssl::{
+                asn1::Asn1Time,
+                bn::BigNum,
+                ec::{EcGroup, EcKey},
+                hash::MessageDigest,
+                nid::Nid,
+                pkey::PKey,
+                x509::{extension::SubjectAlternativeName, X509NameBuilder, X509},
+            };
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", "localhost").unwrap();
+            let name = name.build();
+            let mut cert = X509::builder().unwrap();
+            cert.set_version(2).unwrap();
+            let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+            cert.set_serial_number(&serial).unwrap();
+            cert.set_subject_name(&name).unwrap();
+            cert.set_issuer_name(&name).unwrap();
+            cert.set_pubkey(&key).unwrap();
+            cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            let san = SubjectAlternativeName::new()
+                .dns("localhost")
+                .build(&cert.x509v3_context(None, None))
+                .unwrap();
+            cert.append_extension(san).unwrap();
+            cert.sign(&key, MessageDigest::sha256()).unwrap();
+            (
+                cert.build().to_pem().unwrap(),
+                key.private_key_to_pem_pkcs8().unwrap(),
+            )
+        }
+
+        /// aws-lc-rs with only the hybrid group: a peer that refuses classical
+        /// key exchange.
+        fn hybrid_only() -> Arc<CryptoProvider> {
+            Arc::new(CryptoProvider {
+                kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+                ..aws_lc_rs::default_provider()
+            })
+        }
+
+        #[test]
+        fn installed_provider_offers_x25519mlkem768_first() {
+            install_crypto_provider();
+            let provider = CryptoProvider::get_default().expect("a provider is installed");
+            assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        }
+
+        /// The gateway's TLS listener accepts a client that offers only X25519MLKEM768.
+        #[tokio::test]
+        async fn server_negotiates_x25519mlkem768() {
+            let (cert, key) = self_signed_localhost();
+            let server = crate::server::tls_config(&cert, &key)
+                .await
+                .unwrap()
+                .get_inner();
+
+            let mut roots = RootCertStore::empty();
+            for der in rustls_pemfile::certs(&mut &cert[..]) {
+                roots.add(der.unwrap()).unwrap();
+            }
+            let client = ClientConfig::builder_with_provider(hybrid_only())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = ServerName::try_from("localhost").unwrap();
+            let mut client = ClientConnection::new(Arc::new(client), name).unwrap();
+            let mut server = ServerConnection::new(server).unwrap();
+            while client.is_handshaking() || server.is_handshaking() {
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut &buf[..]).unwrap();
+                server.process_new_packets().unwrap();
+                let mut buf = Vec::new();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut &buf[..]).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            assert_eq!(
+                server.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+        }
+
+        /// The worker client reaches a worker that accepts only X25519MLKEM768.
+        #[tokio::test]
+        async fn worker_client_negotiates_x25519mlkem768() {
+            let (cert, key) = self_signed_localhost();
+            let chain = rustls_pemfile::certs(&mut &cert[..])
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let key = rustls_pemfile::private_key(&mut &key[..]).unwrap().unwrap();
+            let server = ServerConfig::builder_with_provider(hybrid_only())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server));
+            let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+            let server = axum_server::from_tcp_rustls(listener, config)
+                .unwrap()
+                .serve(app.into_make_service());
+            let server = tokio::spawn(server);
+
+            let config = RouterConfig {
+                ca_certificates: vec![cert],
+                ..RouterConfig::default()
+            };
+            let client = AppContextBuilder::new()
+                .with_client(&config, 10)
+                .unwrap()
+                .client
+                .unwrap();
+            let response = client
+                .get(format!("https://localhost:{port}/"))
+                .send()
+                .await
+                .expect("TLS handshake with a hybrid-only worker");
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            server.abort();
+        }
     }
 }

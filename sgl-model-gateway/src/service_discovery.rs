@@ -14,7 +14,6 @@ use kube::{
     },
     Client,
 };
-use rustls;
 use smg_mesh::service::{
     gossip::{NodeState, NodeStatus},
     ClusterState,
@@ -329,7 +328,7 @@ pub async fn start_service_discovery(
         }));
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::app_context::install_crypto_provider();
 
     let client = Client::try_default().await?;
 

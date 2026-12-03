@@ -66,6 +66,10 @@ router commits). In this fork:
 - PD request errors log fixed event names (`ci_event`), roles and status
   numbers, never worker error bodies, URLs or error text.
 - Discovered prefill/decode pairs (below).
+- rustls uses the aws-lc-rs provider, not ring, installed before any TLS
+  client or server is built, with X25519MLKEM768 as the first key exchange
+  group: the Kubernetes API client of `--service-discovery`, the TLS listener
+  and the worker TLS client.
 
 ## Prefill/decode pairs from discovery
 
