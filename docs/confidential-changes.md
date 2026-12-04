@@ -655,3 +655,24 @@ name; the DSV4.1 launcher watches its marker path):
   (the rest hit SGLANG_DSV41_CED_GRAPH_MIN_FREE_GB and run eagerly), and 471
   requests arrived without CED boundary state so decode re-ran the encoder
   (perf only). Both cost throughput at C=32.
+
+## sglang-pair: several prefill workers (2026-12-04)
+
+- `confidential/helpers/pair_supervisor.py`: a pair config may list one
+  decode worker and one or more prefill workers (2 to 8 workers), as in the
+  plan `dsv41-b300-4x-ced` (two TP1 CED prefills and one TP2 decode on a
+  4x B300). GPUs are assigned in config order, prefills first. Each worker
+  gets `SGLANG_PAIR_RANK_BASE`, the ranks of its role's earlier workers, so
+  progress records, diagnostics and events of two prefills never share a
+  rank. `worker_ready` carries `rank` (the worker's first rank) when its role
+  has several workers; a role's late `jit_compile` events are reported once
+  all of its workers are ready. A role with one worker behaves as before.
+- `python/sglang/srt/utils/pair_progress.py` `initialize`: adds
+  `SGLANG_PAIR_RANK_BASE` (default 0) to the scheduler's rank. It is read
+  like `SGLANG_PAIR_ROLE` and `SGLANG_PAIR_RUN_DIR` (set by the supervisor,
+  not a server option).
+- Tests: `test_pair_supervisor.py` (one decode and any number of prefills;
+  distinct names and rank bases; two prefills start, report readiness with
+  their ranks, write their own progress files, and a stall of the second
+  fails the pair), `test_pair_progress.py` (a second prefill's progress file
+  follows the first's ranks; fails without the change).

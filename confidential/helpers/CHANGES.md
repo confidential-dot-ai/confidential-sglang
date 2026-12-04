@@ -151,6 +151,14 @@ this checkout's `pair_progress` and `pair_nccl_diagnostics`).
 prefill and decode together. Without the key the behavior is unchanged. See
 `docs/confidential-changes.md`.
 
+## pair_supervisor.py: several prefill workers (2026-12-04)
+
+`pair_supervisor.py` (`/usr/local/bin/sglang-pair`) is now `9db7059b…08f71a47`: a
+pair is one decode worker and one or more prefill workers (at most 8 workers).
+Workers of one role number their ranks apart (`SGLANG_PAIR_RANK_BASE`), so
+two prefills write `prefill-0.json` and `prefill-1.json`. A role with one
+worker behaves as before. See `docs/confidential-changes.md`.
+
 ## Pair events: the model gate, readiness and late compiles
 
 A failed pair candidate must be diagnosable from its telemetry alone.

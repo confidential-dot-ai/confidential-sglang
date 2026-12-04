@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run one prefill/decode pair. Emit only fixed, reviewed error records.
+"""Run one prefill/decode pair: one decode and one or more prefill workers.
+Emit only fixed, reviewed error records.
 
 The workers keep separate HTTP/metrics ports. Their raw stdout and stderr
 are discarded, including native-library output. Reviewed events arrive on a
@@ -220,8 +221,11 @@ def validate_config(config: dict) -> None:
     if not config["modelGate"] or any(type(v) is not str for v in config["modelGate"]):
         raise ValueError("model verification command is required")
     workers = config["workers"]
-    if len(workers) != 2 or {w["role"] for w in workers} != ROLES:
-        raise ValueError("one worker of each role is required")
+    if not isinstance(workers, list) or not 2 <= len(workers) <= 8 or not all(isinstance(w, dict) for w in workers):
+        raise ValueError("one decode worker and at least one prefill worker are required")
+    roles = [w.get("role") for w in workers]
+    if roles.count("decode") != 1 or roles.count("prefill") != len(workers) - 1:
+        raise ValueError("one decode worker and at least one prefill worker are required")
     ports = {config["statusPort"]}
     for w in workers:
         if set(w) != {"role", "gpus", "ranks", "port", "command", "env"}:
@@ -253,6 +257,28 @@ def validate_config(config: dict) -> None:
     for key in ("progressTimeoutSeconds", "startupTimeoutSeconds", "shutdownTimeoutSeconds"):
         if type(config[key]) is not int or not 1 <= config[key] <= 86400:
             raise ValueError("invalid timeout")
+
+
+def worker_keys(workers: list[dict]) -> list[str]:
+    """Each worker's name: its role, or role plus index when the role has several workers (prefill0, prefill1)."""
+    counts = {role: sum(w["role"] == role for w in workers) for role in ROLES}
+    seen = dict.fromkeys(ROLES, 0)
+    keys = []
+    for w in workers:
+        keys.append(w["role"] if counts[w["role"]] == 1 else f"{w['role']}{seen[w['role']]}")
+        seen[w["role"]] += 1
+    return keys
+
+
+def rank_bases(workers: list[dict]) -> list[int]:
+    """Each worker's first rank within its role. Workers of one role number their ranks apart,
+    so their progress files ({role}-{rank}.json) and diagnostics never collide."""
+    used = dict.fromkeys(ROLES, 0)
+    bases = []
+    for w in workers:
+        bases.append(used[w["role"]])
+        used[w["role"]] += w["ranks"]
+    return bases
 
 
 def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None]:
@@ -329,6 +355,9 @@ class Supervisor:
         if len(devices) != sum(w["gpus"] for w in config["workers"]) or len(set(devices)) != len(devices):
             raise ValueError("the pair requires its exact assigned GPUs")
         self.config, self.directory, self.devices = config, directory, devices
+        self.workers = config["workers"]
+        self.keys = worker_keys(self.workers)
+        self.bases = rank_bases(self.workers)
         self.children: dict[str, subprocess.Popen] = {}
         self.rank_pids: dict[tuple[str, int], int] = {}
         self.http_state: dict[str, tuple[float, bool, int, bool]] = {}
@@ -339,7 +368,9 @@ class Supervisor:
         self.server = None
         self.events = None
         self.diagnostics = None
-        # The roles that answered after their warmup (worker_ready).
+        # The workers (by key) that answered after their warmup (worker_ready), and the
+        # roles all of whose workers did: a role's later compiles are reported.
+        self.ready_workers: set[str] = set()
         self.ready_roles: set[str] = set()
 
     def serve(self) -> None:
@@ -393,7 +424,7 @@ class Supervisor:
         # Container restarts retain emptyDir data. A new generation must never
         # accept progress or socket files from the previous supervisor.
         self.directory = new_generation(self.directory)
-        ranks = [(worker["role"], rank) for worker in self.config["workers"]
+        ranks = [(worker["role"], base + rank) for worker, base in zip(self.workers, self.bases)
                  for rank in range(worker["ranks"])]
         self.diagnostics = StackSnapshots(self.directory, ranks, emit)
         CODE_LOCATIONS.update(self.diagnostics.catalog.values())
@@ -429,9 +460,10 @@ class Supervisor:
                 self.stop.set()
                 return
         offset = 0
-        for worker in sorted(self.config["workers"], key=lambda w: w["role"] != "prefill"):
+        for index in sorted(range(len(self.workers)), key=lambda i: self.workers[i]["role"] != "prefill"):
             if self.stop.is_set():
                 break
+            worker, name = self.workers[index], self.keys[index]
             role = worker["role"]
             env = {k: v for k, v in os.environ.items() if k in INHERITED_ENV}
             env.update(worker["env"])
@@ -443,15 +475,16 @@ class Supervisor:
                     env.pop(key)
             env.update(CUDA_VISIBLE_DEVICES=",".join(self.devices[offset:offset + worker["gpus"]]),
                        SGLANG_HOST_IP="127.0.0.1", SGLANG_PAIR_ROLE=role,
+                       SGLANG_PAIR_RANK_BASE=str(self.bases[index]),
                        SGLANG_PAIR_RUN_DIR=str(self.directory),
                        TORCH_NCCL_TRACE_BUFFER_SIZE="256", TORCH_NCCL_DUMP_ON_TIMEOUT="0",
                        TORCH_NCCL_TRACE_CPP_STACK="0", TORCH_NCCL_ENABLE_TIMING="0")
             offset += worker["gpus"]
-            self.children[role] = subprocess.Popen(worker["command"], env=env, stdin=subprocess.DEVNULL,
-                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                  start_new_session=True)
+            self.children[name] = subprocess.Popen(worker["command"], env=env, stdin=subprocess.DEVNULL,
+                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                 start_new_session=True)
             if self.config.get("parallelStart", False):
-                # Load and warm both workers at once (prefill is still spawned
+                # Load and warm all workers at once (prefills are still spawned
                 # first). monitor() reports the pair starting until every rank
                 # is ready, and fails it on any worker failure or the startup
                 # timeout. dsv41-262k on a 4x B200: see confidential-changes.md.
@@ -466,15 +499,15 @@ class Supervisor:
                     break
                 # A previously started worker must not sit failed throughout
                 # the next worker's long compilation and warmup.
-                if any(self.worker_state(previous) == "failed" for previous in self.config["workers"]
-                       if previous["role"] != role and previous["role"] in self.children):
+                if any(self.worker_state(previous) == "failed" for previous in range(len(self.workers))
+                       if previous != index and self.keys[previous] in self.children):
                     emit("rank_failed")
                     self.failed = True
                     self.stop.set()
                     break
-                state = self.worker_state(worker)
+                state = self.worker_state(index)
                 if state == "ready":
-                    self.note_ready(worker)
+                    self.note_ready(index)
                     break
                 if state == "failed" or time.monotonic() - self.started > self.config["startupTimeoutSeconds"]:
                     emit("rank_failed" if state == "failed" else "startup_timeout", role)
@@ -484,17 +517,24 @@ class Supervisor:
             if self.stop.is_set():
                 break
 
-    def note_ready(self, worker: dict) -> None:
-        """Report a worker's first readiness once (worker_ready); its later compiles are reported."""
+    def note_ready(self, index: int) -> None:
+        """Report a worker's first readiness once (worker_ready); its role's later compiles are reported."""
+        worker, key = self.workers[index], self.keys[index]
         role = worker["role"]
-        if role not in self.ready_roles:
+        if key in self.ready_workers:
+            return
+        self.ready_workers.add(key)
+        # A role with several workers names the worker by its first rank.
+        named = {"rank": self.bases[index]} if key != role else {}
+        emit("worker_ready", role, gpus=worker["gpus"],
+             load_seconds=max(0, int(time.monotonic() - self.started)), **named)
+        if all(k in self.ready_workers for k, w in zip(self.keys, self.workers) if w["role"] == role):
             self.ready_roles.add(role)
-            emit("worker_ready", role, gpus=worker["gpus"],
-                 load_seconds=max(0, int(time.monotonic() - self.started)))
 
-    def worker_state(self, worker: dict) -> str:
+    def worker_state(self, index: int) -> str:
+        worker, key = self.workers[index], self.keys[index]
         role = worker["role"]
-        child = self.children.get(role)
+        child = self.children.get(key)
         if child is None:
             return "starting"
         code = child.poll()
@@ -503,15 +543,14 @@ class Supervisor:
             return "failed"
         states = []
         now = time.monotonic()
-        checked, available, failures, ever_ready = self.http_state.get(role, (0.0, False, 0, False))
+        checked, available, failures, ever_ready = self.http_state.get(key, (0.0, False, 0, False))
         progress_budget = (self.config["progressTimeoutSeconds"] if ever_ready
                            else self.config["startupTimeoutSeconds"])
-        for rank in range(worker["ranks"]):
-            key = (role, rank)
+        for rank in range(self.bases[index], self.bases[index] + worker["ranks"]):
             state, pid = rank_status(self.directory / f"{role}-{rank}.json", now,
-                                     progress_budget, self.rank_pids.get(key))
+                                     progress_budget, self.rank_pids.get((role, rank)))
             if pid is not None:
-                self.rank_pids[key] = pid
+                self.rank_pids[(role, rank)] = pid
             if state == "failed":
                 details = rank_failure_details(self.directory / f"{role}-{rank}.json", now, progress_budget)
                 emit("rank_progress_failed", role, rank=rank, **details)
@@ -537,18 +576,18 @@ class Supervisor:
                 connection.close()
             failures = 0 if available else failures + 1
             ever_ready |= available
-            self.http_state[role] = (now, available, failures, ever_ready)
+            self.http_state[key] = (now, available, failures, ever_ready)
         if available:
             return "ready"
         return "failed" if ever_ready and failures >= 3 else "starting"
 
     def monitor(self) -> int:
         while not self.stop.wait(0.5):
-            states = [self.worker_state(w) for w in self.config["workers"]]
+            states = [self.worker_state(index) for index in range(len(self.workers))]
             # With parallelStart, readiness is first seen here, not in start().
-            for worker, worker_state in zip(self.config["workers"], states):
+            for index, worker_state in enumerate(states):
                 if worker_state == "ready":
-                    self.note_ready(worker)
+                    self.note_ready(index)
             if self.children["model"].poll() is not None:
                 emit("child_exit", code=self.children["model"].returncode)
                 states.append("failed")

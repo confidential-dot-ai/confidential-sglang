@@ -59,7 +59,7 @@ def main():
         if command != "stall":
             record = {"pid": os.getpid(), "state": "idle", "updated": time.monotonic(),
                       "completed": 0, "pending_since": 0}
-            path = directory / f"{role}-0.json"
+            path = directory / f"{role}-{os.environ['SGLANG_PAIR_RANK_BASE']}.json"
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(record))
             tmp.replace(path)

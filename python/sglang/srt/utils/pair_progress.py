@@ -266,6 +266,9 @@ def initialize(rank):
     directory = os.environ.get("SGLANG_PAIR_RUN_DIR")
     role = os.environ.get("SGLANG_PAIR_ROLE")
     if directory and role in {"prefill", "decode"}:
+        # Set by the pair supervisor: the ranks of this role's earlier workers
+        # in the pair, so two prefill workers never share a rank.
+        rank += int(os.environ.get("SGLANG_PAIR_RANK_BASE", "0"))
         _reporter = Progress(directory, role, rank)
         # Raw stack bytes go only to the local supervisor's memory. Its parser
         # exports approved code locations. No traceback file is created.

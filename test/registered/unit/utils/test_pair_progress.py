@@ -207,6 +207,21 @@ class ProgressTests(unittest.TestCase):
 
 
 
+class RankBaseTests(unittest.TestCase):
+    def test_a_second_prefill_worker_reports_ranks_after_the_first(self):
+        """Two prefill workers of one pair must not write the same progress file."""
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {"SGLANG_PAIR_ROLE": "prefill", "SGLANG_PAIR_RUN_DIR": directory,
+                           "SGLANG_PAIR_RANK_BASE": "1"}
+            with patch.dict(os.environ, environment), patch.object(progress, "_reporter", None), \
+                    patch.object(progress, "_stack_stream", None):
+                progress.initialize(0)
+                self.assertEqual(1, progress._reporter.rank)
+            self.assertEqual(["prefill-1.json"], sorted(path.name for path in Path(directory).glob("*.json")))
+
+
 class CompileEventTests(unittest.TestCase):
     """A Triton compile reaches the pair supervisor as a kernel name and a time, nothing else."""
 
