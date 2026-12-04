@@ -23,3 +23,48 @@ pub mod sampling_params;
 pub mod tokenize;
 pub mod validated;
 pub mod worker_spec;
+
+#[cfg(test)]
+mod cache_salt_tests {
+    use serde::{de::DeserializeOwned, Serialize};
+    use serde_json::{json, Value};
+
+    use crate::{
+        chat::ChatCompletionRequest, messages::CreateMessageRequest, responses::ResponsesRequest,
+    };
+
+    fn assert_cache_salt_round_trip<T: DeserializeOwned + Serialize>(mut body: Value) {
+        let request: T = serde_json::from_value(body.clone()).unwrap();
+        assert!(serde_json::to_value(request)
+            .unwrap()
+            .get("cache_salt")
+            .is_none());
+
+        for salt in ["", "  Tenant/雪\n  "] {
+            body["cache_salt"] = json!(salt);
+            let request: T = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap()["cache_salt"], salt);
+        }
+    }
+
+    #[test]
+    fn chat_cache_salt() {
+        assert_cache_salt_round_trip::<ChatCompletionRequest>(json!({
+            "model": "model", "messages": [{"role": "user", "content": "Hello"}]
+        }));
+    }
+
+    #[test]
+    fn responses_cache_salt() {
+        assert_cache_salt_round_trip::<ResponsesRequest>(json!({
+            "model": "model", "input": "Hello"
+        }));
+    }
+
+    #[test]
+    fn messages_cache_salt() {
+        assert_cache_salt_round_trip::<CreateMessageRequest>(json!({
+            "model": "model", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 8
+        }));
+    }
+}

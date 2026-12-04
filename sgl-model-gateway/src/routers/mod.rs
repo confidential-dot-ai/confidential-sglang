@@ -16,6 +16,7 @@ use crate::protocols::{
     completion::CompletionRequest,
     embedding::EmbeddingRequest,
     generate::GenerateRequest,
+    messages::CreateMessageRequest,
     rerank::RerankRequest,
     responses::{ResponsesGetParams, ResponsesRequest},
 };
@@ -110,6 +111,19 @@ pub trait RouterTrait: Send + Sync + Debug {
             "Completion endpoint not implemented",
         )
             .into_response()
+    }
+
+    /// Route an Anthropic Messages request.
+    async fn route_messages(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _body: &CreateMessageRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        error::not_implemented(
+            "messages_not_supported",
+            "Messages require an HTTP SGLang worker",
+        )
     }
 
     /// Route a responses request

@@ -422,17 +422,120 @@ mod pd_responses_routing_tests {
         router.worker_registry.register(Arc::new(decode));
     }
 
-    /// Spawn a local worker that records every JSON body POSTed to
-    /// `/v1/responses` and returns either a JSON or an SSE response.
+    const CACHE_SALT: &str = "  Tenant/雪\n  ";
+
+    fn salted_requests() -> [(&'static str, serde_json::Value); 3] {
+        let messages = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 8,
+            "cache_salt": CACHE_SALT,
+        });
+        [
+            ("/v1/chat/completions", messages.clone()),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "mock-model", "input": "Hello", "cache_salt": CACHE_SALT,
+                }),
+            ),
+            ("/v1/messages", messages),
+        ]
+    }
+
+    #[tokio::test]
+    async fn test_http_gateway_forwards_cache_salt() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let (url, task) =
+            spawn_capture_worker(bodies.clone(), WorkerReply::Json(StatusCode::OK, "{}")).await;
+        let ctx = AppTestContext::new(vec![]).await;
+        let worker = BasicWorkerBuilder::new(url).build();
+        worker.set_healthy(true);
+        ctx.app_context.worker_registry.register(Arc::new(worker));
+        let app = ctx.create_app().await;
+
+        for (route, payload) in salted_requests() {
+            let request = Request::post(route)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            response.into_body().collect().await.unwrap();
+        }
+
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 3);
+        for (body, (route, _)) in bodies.iter().zip(salted_requests()) {
+            assert_eq!(body["captured_route"], route);
+            assert_eq!(body["cache_salt"], CACHE_SALT);
+        }
+        task.abort();
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_pd_forwards_cache_salt_to_both_workers() {
+        let prefill_bodies = Arc::new(Mutex::new(Vec::new()));
+        let decode_bodies = Arc::new(Mutex::new(Vec::new()));
+        let (prefill_url, prefill_task) = spawn_capture_worker(
+            prefill_bodies.clone(),
+            WorkerReply::Json(StatusCode::OK, "{}"),
+        )
+        .await;
+        let (decode_url, decode_task) = spawn_capture_worker(
+            decode_bodies.clone(),
+            WorkerReply::Json(StatusCode::OK, "{}"),
+        )
+        .await;
+        let router = make_pd_router();
+        register_workers(&router, prefill_url, decode_url);
+
+        let [(_, chat), (_, responses), (_, messages)] = salted_requests();
+        let chat = serde_json::from_value(chat).unwrap();
+        let responses = responses_request(responses);
+        let messages = serde_json::from_value(messages).unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            for response in [
+                router.route_chat(None, &chat, None).await,
+                router.route_responses(None, &responses, None).await,
+                router.route_messages(None, &messages, None).await,
+            ] {
+                assert_eq!(response.status(), StatusCode::OK);
+                response.into_body().collect().await.unwrap();
+            }
+        })
+        .await
+        .expect("PD requests must complete");
+
+        for bodies in [prefill_bodies, decode_bodies] {
+            let bodies = bodies.lock().await;
+            assert_eq!(bodies.len(), 3);
+            for (body, route) in
+                bodies
+                    .iter()
+                    .zip(["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+            {
+                assert_eq!(body["captured_route"], route);
+                assert_eq!(body["cache_salt"], CACHE_SALT);
+                assert!(body["bootstrap_room"].is_u64());
+            }
+        }
+        prefill_task.abort();
+        decode_task.abort();
+    }
+
+    /// Spawn a local worker that records generation requests and returns JSON or SSE.
     async fn spawn_capture_worker(
         captured: Arc<Mutex<Vec<serde_json::Value>>>,
         reply: WorkerReply,
     ) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().route(
-            "/v1/responses",
-            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+        let capture = post(
+            move |uri: axum::extract::OriginalUri,
+                  axum::Json(mut body): axum::Json<serde_json::Value>| {
                 let captured = captured.clone();
                 async move {
                     // SRT forwards Responses.stream to ChatCompletionRequest's non-nullable bool.
@@ -446,6 +549,7 @@ mod pd_responses_routing_tests {
                             ))
                             .unwrap();
                     }
+                    body["captured_route"] = json!(uri.path());
                     captured.lock().await.push(body);
                     let (status, content_type, body) = match reply {
                         WorkerReply::Json(status, body) => (status, "application/json", body),
@@ -458,8 +562,12 @@ mod pd_responses_routing_tests {
                         .body(Body::from(body))
                         .unwrap()
                 }
-            }),
+            },
         );
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", capture.clone())
+            .route("/v1/responses", capture.clone())
+            .route("/v1/messages", capture);
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

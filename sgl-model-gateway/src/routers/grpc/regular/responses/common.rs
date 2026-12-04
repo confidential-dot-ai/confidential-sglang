@@ -460,6 +460,7 @@ pub(super) fn build_next_request(
         text: current_request.text.clone(),
         request_id: None,
         priority: current_request.priority,
+        cache_salt: current_request.cache_salt.clone(),
         frequency_penalty: current_request.frequency_penalty,
         presence_penalty: current_request.presence_penalty,
         stop: current_request.stop.clone(),
