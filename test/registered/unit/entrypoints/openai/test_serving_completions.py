@@ -145,6 +145,34 @@ class ServingCompletionTestCase(unittest.TestCase):
                 self.assertIn("echo", self.sc._validate_request(echo_lp))
                 self.assertIsNone(self.sc._validate_request(output_lp))
 
+    def test_handle_streaming_request_sends_completion_and_done(self):
+        async def generate_request(*args, **kwargs):
+            yield {
+                "text": " world",
+                "meta_info": {
+                    "id": "cmpl-test",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+
+        self.sc.tokenizer_manager.generate_request = generate_request
+        request = CompletionRequest(model="x", prompt="Hello", stream=True)
+        adapted_request, _ = self.sc._convert_to_internal_request(request)
+
+        async def run_stream():
+            response = await self.sc._handle_streaming_request(
+                adapted_request, request, self.fastapi_request
+            )
+            self.assertEqual(response.status_code, HTTPStatus.OK)
+            return [chunk async for chunk in response.body_iterator]
+
+        chunks = get_or_create_event_loop().run_until_complete(run_stream())
+        choice = json.loads(chunks[0][len("data: ") :])["choices"][0]
+        self.assertEqual(choice["text"], " world")
+        self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+
     # ---------- echo-handling ----------
     def test_echo_with_list_of_strings_streaming(self):
         req = CompletionRequest(
