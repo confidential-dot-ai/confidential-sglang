@@ -88,10 +88,14 @@ fn default_reasoning_effort() -> Option<ReasoningEffort> {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
+    None,
     Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
+    Ultra,
+    Max,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -129,10 +133,13 @@ pub enum ResponseInputOutputItem {
     #[serde(rename = "reasoning")]
     Reasoning {
         id: String,
-        summary: Vec<String>,
+        #[serde(default)]
+        summary: Vec<Value>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         #[serde(default)]
         content: Vec<ResponseReasoningContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<String>,
     },
@@ -1294,5 +1301,39 @@ impl ResponseReasoningContent {
     /// Create a new reasoning text content
     pub fn new_reasoning_text(text: String) -> Self {
         Self::ReasoningText { text }
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn responses_accepts_all_reasoning_effort_tiers_and_reasoning_summary_objects() {
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"] {
+            let req: ResponsesRequest = serde_json::from_value(json!({
+                "model": "deepseek",
+                "input": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "summary": [{"type": "summary_text", "text": "brief"}],
+                        "content": [{"type": "reasoning_text", "text": "full trace"}],
+                        "encrypted_content": "enc_123"
+                    },
+                    {
+                        "role": "user",
+                        "content": "continue"
+                    }
+                ],
+                "reasoning": { "effort": effort }
+            }))
+            .unwrap();
+            let serialized = serde_json::to_value(&req).unwrap();
+            assert_eq!(serialized["reasoning"]["effort"], effort);
+            assert_eq!(serialized["input"][0]["summary"][0]["type"], "summary_text");
+            assert_eq!(serialized["input"][0]["encrypted_content"], "enc_123");
+        }
     }
 }

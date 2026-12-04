@@ -217,9 +217,13 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
 
-    /// Effort level for reasoning models (low, medium, high)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Effort level for reasoning models (none, minimal, low, medium, high, xhigh, ultra, max, or numeric budget)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_optional_reasoning_effort")]
     pub reasoning_effort: Option<String>,
+
+    /// Thinking configuration (e.g. `{"type": "enabled", "effort": "high"}`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Value>,
 
     /// An object specifying the format that the model must output
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,6 +370,23 @@ pub struct ChatCompletionRequest {
     /// the router forwards it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forced_text: Option<String>,
+}
+
+fn deserialize_optional_reasoning_effort<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(serde::de::Error::custom(
+            "reasoning_effort must be a string or number",
+        )),
+    }
 }
 
 // ============================================================================
@@ -803,4 +824,30 @@ pub struct ChatStreamChoice {
     pub finish_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_stop: Option<Value>,
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_request_preserves_thinking_and_numeric_reasoning_effort() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "deepseek",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": 30,
+            "thinking": {"type": "enabled", "effort": "high"}
+        }))
+        .unwrap();
+        assert_eq!(req.reasoning_effort.as_deref(), Some("30"));
+        assert_eq!(
+            req.thinking,
+            Some(json!({"type": "enabled", "effort": "high"}))
+        );
+
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert_eq!(serialized["reasoning_effort"], "30");
+        assert_eq!(serialized["thinking"]["type"], "enabled");
+    }
 }
