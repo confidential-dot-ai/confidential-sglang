@@ -112,6 +112,30 @@ def config():
             "startupTimeoutSeconds": 5, "shutdownTimeoutSeconds": 1}
 
 
+def multi_prefill_config():
+    cfg = config()
+    cfg["workers"].insert(0, {**cfg["workers"][0], "port": unused_port()})
+    return cfg
+
+
+class MultiPrefillConfigTests(unittest.TestCase):
+    def test_one_decode_and_any_number_of_prefills(self):
+        pair.validate_config(multi_prefill_config())
+        decode = config()["workers"][1]
+        for roles in (("prefill", "prefill"), ("decode", "decode"), ("prefill", "decode", "decode"),
+                      ("prefill",) * 8 + ("decode",), ("decode",)):
+            cfg = config()
+            cfg["workers"] = [{**decode, "role": role, "port": unused_port()} for role in roles]
+            with self.assertRaises(ValueError, msg=roles):
+                pair.validate_config(cfg)
+
+    def test_workers_of_one_role_get_distinct_names_and_ranks(self):
+        workers = [{"role": "prefill", "ranks": 2}, {"role": "prefill", "ranks": 1}, {"role": "decode", "ranks": 2}]
+        self.assertEqual(["prefill0", "prefill1", "decode"], pair.worker_keys(workers))
+        self.assertEqual([0, 2, 0], pair.rank_bases(workers))
+        self.assertEqual(["prefill", "decode"], pair.worker_keys(workers[1:]))
+
+
 class RankHealthTests(unittest.TestCase):
     def test_failure_details_export_only_reason_and_ages(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -323,6 +347,43 @@ class ProcessAcceptanceTests(unittest.TestCase):
                     self.assertTrue(all(child.poll() is None for child in supervisor.children.values()))
                 finally:
                     supervisor.shutdown()
+
+    def test_two_prefill_workers_start_report_and_fail_on_their_own(self):
+        """Each prefill worker of a pair has its own progress, readiness and failure."""
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = multi_prefill_config()
+            controls = {}
+            for worker, key in zip(cfg["workers"], pair.worker_keys(cfg["workers"])):
+                controls[key] = Path(directory) / key
+                worker["command"] = [sys.executable, str(Path(__file__).with_name("pair_fake_worker.py")),
+                                     "--port", str(worker["port"])]
+                worker["env"] = {"PAIR_TEST_CONTROL": str(controls[key])}
+            supervisor = pair.Supervisor(cfg, Path(directory) / "run", ["GPU-fake-a", "GPU-fake-b", "GPU-fake-c"])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    supervisor.start()
+                    self.assertEqual({"model", "prefill0", "prefill1", "decode"}, set(supervisor.children))
+                    result = []
+                    monitor = threading.Thread(target=lambda: result.append(supervisor.monitor()), daemon=True)
+                    monitor.start()
+                    deadline = time.monotonic() + 6
+                    while supervisor.snapshot[0] != "ready" and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertEqual("ready", supervisor.snapshot[0])
+                    self.assertEqual({"prefill-0.json", "prefill-1.json", "decode-0.json"},
+                                     {path.name for path in supervisor.directory.glob("*.json")})
+                    controls["prefill1"].write_text("stall")
+                    monitor.join(timeout=5)
+                    self.assertFalse(monitor.is_alive())
+                    self.assertEqual([1], result)
+                finally:
+                    supervisor.shutdown()
+            records = [json.loads(line) for line in output.getvalue().splitlines()]
+            ready = [(r["role"], r.get("rank")) for r in records if r["event"] == "worker_ready"]
+            self.assertEqual([("prefill", 0), ("prefill", 1), ("decode", None)], ready)
+            self.assertIn(("prefill", 1), [(r["role"], r.get("rank")) for r in records
+                                           if r["event"] == "rank_progress_failed"])
 
     def test_http_alive_gpu_progress_stalled_fails_and_stops_pair(self):
         self.exercise_failure("stall")
