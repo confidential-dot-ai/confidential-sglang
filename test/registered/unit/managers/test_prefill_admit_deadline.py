@@ -363,6 +363,8 @@ class TestPrefillAdmitDeadline(CustomTestCase):
             can_prefill_before_bootstrap=lambda req: True,
             ensure_metadata_buffer=lambda req: True,
             scheduler_stage_metrics=None,
+            # Upstream #54576: no prefill_complete room waiters here.
+            admit_room_waiters=lambda: None,
         )
 
         def ingest_pass(new):
@@ -370,7 +372,9 @@ class TestPrefillAdmitDeadline(CustomTestCase):
             sched._prefill_admit_next_pass()
             queue.scheduler.admit_pass = sched.admit_pass
             refused = {a.rid for a in sched._prefill_admit_aborts()}
-            bootstrap.leave([r for r in bootstrap if r.rid in refused])
+            # Scheduler: the AbortReqs retire them (request lists are edited
+            # only through move and the retirer since upstream #49677).
+            bootstrap._leave([r for r in bootstrap if r.rid in refused])
             for r in new:
                 sched._prefill_admit_note(r, False)
                 move([r], bootstrap)

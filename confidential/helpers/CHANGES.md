@@ -187,3 +187,35 @@ worker's readiness nor a compile after it. Now:
   per Triton compile that is not a cache hit, from the existing Triton
   listener (`triton_load_watch.py`): the kernel's function name and the
   compile time only.
+
+## Upstream merge to 4a8d6c4701 (2026-12-04)
+
+The three build-time policies were re-reviewed against fork main merged with
+upstream `4a8d6c4701`, and every pin moved to the merged files.
+
+- `harden_media.py`: upstream #51738 replaced `_assert_media_url_allowed`
+  with `check_remote_media_url`/`validate_remote_media_url`, fetched through
+  `open_remote_media`, and added a local-file allowlist
+  (`_open_local_media_file`, `check_local_media_file`, `read_local_media_file`,
+  `local_media_decoder_source`, `is_local_media_path`). All are now stubs that
+  raise the inline-only error (`is_local_media_path` returns False). The
+  loader edits (`load_audio`, MiMo-V2, MiMo-Audio, MOSS-VL, Inkling,
+  `audio_from_video`, `VideoDecoderWrapper`) are re-anchored on the new code
+  with the same result: inline media only, FFmpeg input through
+  `inline_media_container`. New upstream model Inkling2 read caller-named paths
+  and `urlopen`ed URLs in `inkling2/image_processing.py` `_load_image_bytes`;
+  it and `inkling2/processor.py` `_resolve_image` are now inline-only.
+  The inline decoders charge upstream's per-request media byte budget
+  (`charge_base64`, and `charge_media_buffer` for raw bytes where upstream
+  charged them).
+- `harden_http.py`: the decorator allowlist is unchanged (upstream's new
+  routes, among them `/unified-cache/external-linker`, are removed by it).
+  Upstream registers Cohere `/v2/embed` with `app.router.add_api_route`, which
+  the decorator walk did not see; it is removed, and any other
+  `add_api_route` or unknown `include_router` now fails the build. The
+  launcher guard no longer reads `server_args.smg_grpc_mode` (upstream removed
+  the field; the guard would have raised AttributeError at every boot).
+- `harden_dist.py`: edits unchanged and still apply; every refused field
+  still exists. Upstream's only new network-facing argument,
+  `weight_cache_transport`, belongs to `weight_cache_mode="daemon"`, which is
+  already refused.
