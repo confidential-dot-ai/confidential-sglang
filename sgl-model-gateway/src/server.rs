@@ -45,6 +45,7 @@ use crate::{
         completion::CompletionRequest,
         embedding::EmbeddingRequest,
         generate::GenerateRequest,
+        messages::CreateMessageRequest,
         parser::{ParseFunctionCallRequest, SeparateReasoningRequest},
         rerank::V1RerankReqInput,
         responses::{ResponsesGetParams, ResponsesRequest},
@@ -498,6 +499,28 @@ async fn v1_rerank(
         .await
 }
 
+async fn v1_messages(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    Json(body): Json<CreateMessageRequest>,
+) -> Response {
+    let config = &state.context.router_config;
+    let (image_count, image_pixels) =
+        crate::media_policy::messages_image_usage(&body.messages, config.unmeasured_image_pixels());
+    if let Err(refused) = admit_images_per_request(config, image_count) {
+        return refused.into_response();
+    }
+    let image_slots = match admit_images(config, image_count, image_pixels, "messages") {
+        Ok(slots) => slots,
+        Err(refused) => return refused.into_response(),
+    };
+    let response = state
+        .router
+        .route_messages(Some(&headers), &body, Some(&body.model))
+        .await;
+    hold_image_slots(response, image_slots)
+}
+
 async fn v1_responses(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
@@ -930,6 +953,7 @@ pub fn build_app(
         .route("/v1/chat/completions", post(v1_chat_completions))
         .route("/v1/completions", post(v1_completions))
         .route("/v1/rerank", post(v1_rerank))
+        .route("/v1/messages", post(v1_messages))
         .route("/v1/responses", post(v1_responses))
         .route("/v1/embeddings", post(v1_embeddings))
         .route("/v1/classify", post(v1_classify))

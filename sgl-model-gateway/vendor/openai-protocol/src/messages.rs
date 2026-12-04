@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::common::GenerationRequest;
+
 // ============================================================================
 // Request Types
 // ============================================================================
@@ -25,6 +27,10 @@ pub struct CreateMessageRequest {
 
     /// The maximum number of tokens to generate before stopping.
     pub max_tokens: u32,
+
+    /// Optional namespace salt for the upstream prefix cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
 
     /// An object describing metadata about the request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,6 +95,40 @@ impl CreateMessageRequest {
     /// Get the model name
     pub fn get_model(&self) -> &str {
         &self.model
+    }
+}
+
+impl GenerationRequest for CreateMessageRequest {
+    fn is_stream(&self) -> bool {
+        self.is_stream()
+    }
+
+    fn get_model(&self) -> Option<&str> {
+        Some(self.get_model())
+    }
+
+    fn extract_text_for_routing(&self) -> String {
+        let mut parts = Vec::new();
+        match &self.system {
+            Some(SystemContent::String(text)) => parts.push(text.as_str()),
+            Some(SystemContent::Blocks(blocks)) => {
+                parts.extend(blocks.iter().map(|block| block.text.as_str()));
+            }
+            None => {}
+        }
+        for message in &self.messages {
+            match &message.content {
+                InputContent::String(text) => parts.push(text.as_str()),
+                InputContent::Blocks(blocks) => {
+                    parts.extend(blocks.iter().filter_map(|block| match block {
+                        InputContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    }));
+                }
+            }
+        }
+        parts.retain(|text| !text.is_empty());
+        parts.join(" ")
     }
 }
 

@@ -483,6 +483,10 @@ fn default_top_p() -> Option<f32> {
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[validate(schema(function = "validate_responses_cross_parameters"))]
 pub struct ResponsesRequest {
+    /// Optional namespace salt for the upstream prefix cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
+
     /// Run the request in the background
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
@@ -543,7 +547,7 @@ pub struct ResponsesRequest {
     pub store: Option<bool>,
 
     /// Whether to stream the response
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
 
     /// Temperature for sampling
@@ -635,6 +639,7 @@ pub enum ResponseInput {
 impl Default for ResponsesRequest {
     fn default() -> Self {
         Self {
+            cache_salt: None,
             background: None,
             include: None,
             input: ResponseInput::Text(String::new()),

@@ -47,6 +47,7 @@ use crate::{
         completion::CompletionRequest,
         embedding::EmbeddingRequest,
         generate::GenerateRequest,
+        messages::CreateMessageRequest,
         rerank::RerankRequest,
         responses::ResponsesRequest,
     },
@@ -2091,6 +2092,31 @@ impl RouterTrait for PDRouter {
             batch_size,
             is_stream,
             return_logprob,
+            request_text,
+            model_id,
+            headers: headers.cloned(),
+        };
+
+        self.execute_dual_dispatch(headers, body, context).await
+    }
+
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &CreateMessageRequest,
+        model_id: Option<&str>,
+    ) -> Response {
+        let request_text = if self.policies_need_request_text() {
+            let text = body.extract_text_for_routing();
+            (!text.is_empty()).then_some(text)
+        } else {
+            None
+        };
+        let context = PDRequestContext {
+            route: "/v1/messages",
+            batch_size: None,
+            is_stream: body.is_stream(),
+            return_logprob: false,
             request_text,
             model_id,
             headers: headers.cloned(),

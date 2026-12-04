@@ -213,6 +213,10 @@ pub struct ChatCompletionRequest {
     #[validate(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
+    /// Optional namespace salt for the upstream prefix cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
+
     /// Cache key for prompts (beta feature)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
