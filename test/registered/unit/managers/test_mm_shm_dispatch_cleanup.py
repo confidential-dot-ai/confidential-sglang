@@ -14,7 +14,7 @@ import pytest
 import torch
 import zmq
 import zmq.asyncio
-
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers import io_struct, mm_utils
 from sglang.srt.managers.io_struct import (
     GenerateReqInput,
@@ -75,6 +75,8 @@ def _request(feature, rid="request"):
 
 def _manager():
     manager = TokenizerManager.__new__(TokenizerManager)
+    # The fork's per-sample bootstrap rooms read the PD role for n > 1.
+    manager.disaggregation_mode = DisaggregationMode.NULL
     manager.tokenizer_ipc_name = None
     manager.mm_processor = None
     manager.cuda_vmm_feature_transport = SimpleNamespace(
