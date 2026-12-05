@@ -404,6 +404,11 @@ class Envs:
     # out a silent connection. Errors after that go in-stream. 0 disables.
     SGLANG_STREAM_KEEPALIVE_AFTER_S = EnvFloat(5.0)
     SGLANG_STREAM_KEEPALIVE_INTERVAL_S = EnvFloat(10.0)
+    # The _AFTER_S clock starts once the request is tokenized and validated.
+    # Before that (tokenization, a remote media fetch, the pause gate during a
+    # weight update) a stream waits at most this long with no headers, then
+    # answers 200 and keep-alives as before. 0 waits without limit.
+    SGLANG_STREAM_VALIDATE_WAIT_S = EnvFloat(120.0)
     # Override parsed request fields from headers.
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
     # Name prefix of the usage accounting response headers on the kimi_k3 chat
