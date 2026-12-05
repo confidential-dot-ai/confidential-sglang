@@ -1005,6 +1005,19 @@ class TestLaunch(unittest.TestCase):
             for worker in launch.build_plan(self.args(*flag))["workers"]:
                 self.assertEqual("--enable-metrics" in worker["command"], expected)
 
+    def test_every_worker_reports_cached_tokens(self):
+        # Decode answers the client under PD, so it must report too.
+        for flags in (
+            (),
+            ("--cpu-engram-staging", "--split-cuda-graphs", "--ced-split",
+             "--prefill-pp", "2"),
+            ("--num-prefill", "3", "--gpus", "7,6,5,4,3,2,1,0"),
+        ):
+            workers = launch.build_plan(self.args(*flags))["workers"]
+            self.assertIn("decode", [w["name"] for w in workers])
+            for worker in workers:
+                self.assertIn("--enable-cache-report", worker["command"], worker["name"])
+
     def test_both_roles_parse_v41_tool_calls_and_reasoning(self):
         for worker in launch.build_plan(self.args())["workers"]:
             command = worker["command"]
