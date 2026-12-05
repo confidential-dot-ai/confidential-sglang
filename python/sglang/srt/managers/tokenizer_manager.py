@@ -536,6 +536,16 @@ def wait_for_schedulers_to_exit() -> None:
         )
 
 
+def _mark_validated(obj) -> None:
+    """confidential-sglang: tell a streaming handler that the request passed
+    tokenization and validation, so it can send HTTP 200 and keep-alives; a
+    request that fails them still gets its HTTP 400 (serving_base
+    prefetch_first_chunk)."""
+    event = getattr(obj, "validated_event", None)
+    if event is not None:
+        event.set()
+
+
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
@@ -1049,6 +1059,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
+                    _mark_validated(obj)
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
@@ -2344,6 +2355,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if getattr(obj, "parallel_sample_num", 1) == 1:
             if self._should_use_batch_tokenization(batch_size, obj):
                 tokenized_objs = await self._batch_tokenize_and_process(batch_size, obj)
+                _mark_validated(obj)
                 await self._send_batch_request(tokenized_objs)
 
                 # Set up generators for each request in the batch
@@ -2372,6 +2384,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         await self._send_one_request(tokenized_obj)
                         generators.append(self._wait_one_response(tmp_obj, request))
                         rids.append(tmp_obj.rid)
+                _mark_validated(obj)
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
             if batch_size > 128:
@@ -2396,6 +2409,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_objs = await asyncio.gather(
                 *(self._tokenize_one_request(obj) for obj in objs)
             )
+            _mark_validated(obj)
 
             # Cache the common prefix for parallel sampling
             for i in range(0 if is_pd else batch_size):
