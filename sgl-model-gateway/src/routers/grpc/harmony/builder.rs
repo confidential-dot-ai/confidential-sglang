@@ -301,11 +301,16 @@ impl HarmonyBuilder {
             .reasoning
             .as_ref()
             .and_then(|r| r.effort.as_ref())
-            .map(|effort| match effort {
-                ResponsesReasoningEffort::High => ReasoningEffort::High,
-                ResponsesReasoningEffort::Medium => ReasoningEffort::Medium,
-                ResponsesReasoningEffort::Low => ReasoningEffort::Low,
-                ResponsesReasoningEffort::Minimal => ReasoningEffort::Low,
+            .and_then(|effort| match effort {
+                ResponsesReasoningEffort::None => None,
+                ResponsesReasoningEffort::High
+                | ResponsesReasoningEffort::Xhigh
+                | ResponsesReasoningEffort::Ultra
+                | ResponsesReasoningEffort::Max => Some(ReasoningEffort::High),
+                ResponsesReasoningEffort::Medium => Some(ReasoningEffort::Medium),
+                ResponsesReasoningEffort::Low | ResponsesReasoningEffort::Minimal => {
+                    Some(ReasoningEffort::Low)
+                }
             });
 
         self.build_system_message(reasoning_effort, with_custom_tools)

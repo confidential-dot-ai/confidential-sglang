@@ -79,7 +79,7 @@ class ServingCompletionTestCase(unittest.TestCase):
         tm.tokenizer.decode.return_value = "decoded text"
         tm.tokenizer.bos_token_id = 1
 
-        tm.model_config = Mock(is_multimodal=False)
+        tm.model_config = Mock(is_multimodal=False, vocab_size=32000)
         tm.server_args = Mock(enable_cache_report=False)
 
         tm.generate_request = AsyncMock()
@@ -88,6 +88,20 @@ class ServingCompletionTestCase(unittest.TestCase):
         self.template_manager = _MockTemplateManager()
         self.sc = OpenAIServingCompletion(tm, self.template_manager)
         self.fastapi_request = Mock(spec=Request)
+
+    def test_validate_request_bounds_logprobs_to_vocab(self):
+        """logprobs outside [0, vocab_size] must be a 400, not a topk that
+        kills the scheduler."""
+        for logprobs, ok in ((-1, False), (32001, False), (0, True), (32000, True)):
+            with self.subTest(logprobs=logprobs):
+                req = CompletionRequest(model="x", prompt="Hi", logprobs=logprobs)
+                error = self.sc._validate_request(req)
+                if ok:
+                    self.assertIsNone(error)
+                else:
+                    self.assertEqual(
+                        error, f"logprobs must be in [0, 32000], got {logprobs}."
+                    )
 
     # ---------- prompt-handling ----------
     def test_single_token_ids_prompt(self):
@@ -144,6 +158,34 @@ class ServingCompletionTestCase(unittest.TestCase):
             with get_context().override_server_args(disaggregation_mode=mode):
                 self.assertIn("echo", self.sc._validate_request(echo_lp))
                 self.assertIsNone(self.sc._validate_request(output_lp))
+
+    def test_handle_streaming_request_sends_completion_and_done(self):
+        async def generate_request(*args, **kwargs):
+            yield {
+                "text": " world",
+                "meta_info": {
+                    "id": "cmpl-test",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "finish_reason": {"type": "stop"},
+                },
+            }
+
+        self.sc.tokenizer_manager.generate_request = generate_request
+        request = CompletionRequest(model="x", prompt="Hello", stream=True)
+        adapted_request, _ = self.sc._convert_to_internal_request(request)
+
+        async def run_stream():
+            response = await self.sc._handle_streaming_request(
+                adapted_request, request, self.fastapi_request
+            )
+            self.assertEqual(response.status_code, HTTPStatus.OK)
+            return [chunk async for chunk in response.body_iterator]
+
+        chunks = get_or_create_event_loop().run_until_complete(run_stream())
+        choice = json.loads(chunks[0][len("data: ") :])["choices"][0]
+        self.assertEqual(choice["text"], " world")
+        self.assertEqual(chunks[-1], "data: [DONE]\n\n")
 
     # ---------- echo-handling ----------
     def test_echo_with_list_of_strings_streaming(self):

@@ -634,6 +634,13 @@ class PrefillBootstrapQueue:
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
                 failed_reqs.append(req)
+            elif (
+                req.admit_state is not None
+                and req.admit_pass == self.scheduler.admit_pass
+            ):
+                # Admission (rank 0) judges it next pass; a refusal must land
+                # before it can be scheduled.
+                continue
             elif poll == KVPoll.Bootstrapping:
                 if not req.is_retracted and self.can_prefill_before_bootstrap(req):
                     if not self.ensure_metadata_buffer(req):

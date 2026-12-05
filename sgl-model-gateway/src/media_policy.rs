@@ -5,7 +5,7 @@
 //! otherwise a video request is forwarded to a worker that will attempt to
 //! decode it, and the traffic we said we do not take is served anyway.
 //!
-//! Chat completions only: `openai-protocol` 1.0.0 deserializes every
+//! For chat completions and Messages. `openai-protocol` 1.0.0 deserializes every
 //! non-text `/v1/responses` part into a unit `Unknown`, so the router can
 //! neither see nor forward images or video on that endpoint.
 
@@ -13,6 +13,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use openai_protocol::{
     chat::{ChatMessage, MessageContent},
     common::ContentPart,
+    messages::{
+        ImageSource, InputContent, InputContentBlock, InputMessage, ToolResultContent,
+        ToolResultContentBlock,
+    },
 };
 
 /// Content parts of a chat message; empty when the content is a bare string.
@@ -217,6 +221,10 @@ pub fn image_url_pixels(url: &str, unmeasured: u64) -> u64 {
     let Some(payload) = data_url_payload(url) else {
         return unmeasured;
     };
+    base64_image_pixels(payload, unmeasured)
+}
+
+fn base64_image_pixels(payload: &str, unmeasured: u64) -> u64 {
     if let Some(head) = decode_prefix(payload, HEADER_PROBE_BYTES) {
         if let Some((w, h)) = sniff_dimensions(&head) {
             return w.saturating_mul(h);
@@ -245,6 +253,40 @@ pub fn sum_image_pixels(messages: &[ChatMessage], unmeasured: u64) -> u64 {
             _ => None,
         })
         .fold(0u64, u64::saturating_add)
+}
+
+/// Count Messages API image inputs and their total area, including images in tool results.
+pub fn messages_image_usage(messages: &[InputMessage], unmeasured: u64) -> (usize, u64) {
+    let mut count = 0;
+    let mut pixels = 0u64;
+    let mut add_image = |source: &ImageSource| {
+        count += 1;
+        let area = match source {
+            ImageSource::Base64 { data, .. } => base64_image_pixels(data, unmeasured),
+            ImageSource::Url { url } => image_url_pixels(url, unmeasured),
+        };
+        pixels = pixels.saturating_add(area);
+    };
+    for message in messages {
+        if let InputContent::Blocks(blocks) = &message.content {
+            for block in blocks {
+                match block {
+                    InputContentBlock::Image(image) => add_image(&image.source),
+                    InputContentBlock::ToolResult(result) => {
+                        if let Some(ToolResultContent::Blocks(blocks)) = &result.content {
+                            for block in blocks {
+                                if let ToolResultContentBlock::Image(image) = block {
+                                    add_image(&image.source);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (count, pixels)
 }
 
 #[cfg(test)]
@@ -381,5 +423,18 @@ mod tests {
             image_part("https://example.invalid/b.png"),
         ])];
         assert_eq!(sum_image_pixels(&messages, 7), 1920 * 1080 + 7);
+
+        let messages: Vec<InputMessage> = serde_json::from_value(serde_json::json!([{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": STANDARD.encode(&png)
+                }},
+                {"type": "tool_result", "tool_use_id": "tool_1", "content": [
+                    {"type": "image", "source": {"type": "url", "url": "https://example.invalid/b.png"}}
+                ]}
+            ]
+        }])).unwrap();
+        assert_eq!(messages_image_usage(&messages, 7), (2, 1920 * 1080 + 7));
     }
 }

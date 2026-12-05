@@ -21,7 +21,8 @@ use crate::common::{
         clear_fail_delay_ms, clear_fail_status_code, clear_slow_stream_chunks,
         clear_stream_error_after_chunks, get_stream_tracking_state, reset_stream_tracker,
         set_fail_delay_ms, set_fail_status_code, set_slow_stream_chunks,
-        set_stream_error_after_chunks, wait_for_stream_finish, StreamTrackingState,
+        set_stream_error_after_chunks, take_request_arrivals, wait_for_stream_finish,
+        StreamTrackingState,
         MOCK_STREAM_BUFFER,
     },
     AppTestContext, TestRouterConfig, TestWorkerConfig,
@@ -2304,6 +2305,156 @@ mod upstream_cancel_tests {
         ctx.shutdown().await;
     }
 
+    /// Two prefills: a request one prefill refuses with 429 is retried once on
+    /// the other, and only a 429 from every prefill reaches the client. Each
+    /// prefill sees a request at most once.
+    #[tokio::test]
+    async fn test_pd_prefill_429_retries_on_the_other_prefill() {
+        let busy_port = 20390;
+        let idle_port = 20391;
+        let decode_port = 20392;
+        set_fail_status_code(busy_port, 429);
+
+        let config = RouterConfig::builder()
+            .prefill_decode_mode(
+                vec![
+                    (format!("http://127.0.0.1:{}", busy_port), None),
+                    (format!("http://127.0.0.1:{}", idle_port), None),
+                ],
+                vec![format!("http://127.0.0.1:{}", decode_port)],
+            )
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4390)
+            .max_payload_size(256 * 1024 * 1024)
+            .request_timeout_secs(600)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        let ctx = AppTestContext::new_with_config(
+            config,
+            vec![
+                {
+                    let mut w = TestWorkerConfig::prefill(busy_port);
+                    w.fail_rate = 1.0;
+                    w
+                },
+                TestWorkerConfig::prefill(idle_port),
+                {
+                    // Decode answers after prefill, as a real decode waits for the KV.
+                    let mut w = TestWorkerConfig::decode(decode_port);
+                    w.response_delay_ms = 200;
+                    w
+                },
+            ],
+        )
+        .await;
+        let app = ctx.create_app().await;
+        let send = |stream: bool| {
+            let payload = json!({ "text": "x", "stream": stream });
+            Request::builder()
+                .method("POST")
+                .uri("/generate")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                .unwrap()
+        };
+        let busy = pin_worker(&ctx, &format!("http://127.0.0.1:{}", busy_port));
+        let (_, busy_failures_before) = breaker_counts(&busy);
+        take_request_arrivals(busy_port);
+        take_request_arrivals(idle_port);
+
+        for stream in [false, true, false, true] {
+            let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(send(stream)))
+                .await
+                .unwrap_or_else(|_| panic!("stream={stream}: timed out"))
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "stream={stream}");
+            let _ = resp.into_body().collect().await;
+        }
+        assert_eq!(take_request_arrivals(idle_port).len(), 4, "every request ends on the idle prefill");
+        assert!(
+            take_request_arrivals(busy_port).len() <= 4,
+            "the busy prefill sees a request at most once"
+        );
+        let (_, busy_failures_after) = breaker_counts(&busy);
+        assert_eq!(busy_failures_after, busy_failures_before, "a 429 is not a worker fault");
+
+        clear_fail_status_code(busy_port);
+        ctx.shutdown().await;
+    }
+
+    /// Every prefill refuses: the client gets the 429 with its Retry-After,
+    /// after one try on each prefill and no more.
+    #[tokio::test]
+    async fn test_pd_prefill_429_from_every_prefill_reaches_the_client() {
+        let ports = [20393, 20394];
+        let decode_port = 20395;
+        for port in ports {
+            set_fail_status_code(port, 429);
+        }
+        let config = RouterConfig::builder()
+            .prefill_decode_mode(
+                ports
+                    .iter()
+                    .map(|port| (format!("http://127.0.0.1:{}", port), None))
+                    .collect(),
+                vec![format!("http://127.0.0.1:{}", decode_port)],
+            )
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(4391)
+            .max_payload_size(256 * 1024 * 1024)
+            .request_timeout_secs(600)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        let mut workers: Vec<_> = ports
+            .iter()
+            .map(|&port| {
+                let mut w = TestWorkerConfig::prefill(port);
+                w.fail_rate = 1.0;
+                w
+            })
+            .collect();
+        workers.push({
+            let mut w = TestWorkerConfig::decode(decode_port);
+            w.response_delay_ms = 200;
+            w
+        });
+        let ctx = AppTestContext::new_with_config(config, workers).await;
+        let app = ctx.create_app().await;
+        for port in ports {
+            take_request_arrivals(port);
+        }
+
+        for stream in [false, true] {
+            let payload = json!({ "text": "x", "stream": stream });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/generate")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+                .await
+                .unwrap_or_else(|_| panic!("stream={stream}: timed out"))
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
+            assert!(resp.headers().contains_key("retry-after"), "stream={stream}");
+            let _ = resp.into_body().collect().await;
+        }
+        for port in ports {
+            assert_eq!(take_request_arrivals(port).len(), 2, "prefill {port}: one try per request");
+            clear_fail_status_code(port);
+        }
+        ctx.shutdown().await;
+    }
+
     /// A prefill that refuses a request (429) also fails its decode room, and
     /// decode's 500 can arrive first; the client must still get prefill's 429.
     #[tokio::test]
@@ -2911,6 +3062,53 @@ mod upstream_cancel_tests {
                 0,
                 "stream={stream}: a 4xx is a client fault; the breaker must not record a failure"
             );
+            assert!(worker.is_available(), "stream={stream}: the worker must stay available");
+            clear_fail_status_code(worker_port);
+            ctx.shutdown().await;
+        }
+    }
+
+    /// Regular router with one worker: a 429 is the worker shedding load. It
+    /// reaches the client as 429 with the worker's Retry-After, is not
+    /// retried, and does not count against the breaker, so the next request
+    /// is not refused with 503 while the breaker would be open.
+    #[tokio::test]
+    async fn test_http_429_passes_through_without_retry_or_breaker() {
+        for (worker_port, router_port, stream) in [(20370, 4370, false), (20371, 4371, true)] {
+            set_fail_status_code(worker_port, 429);
+            let mut worker_config = TestWorkerConfig::healthy(worker_port);
+            worker_config.fail_rate = 1.0;
+            let ctx = AppTestContext::new_with_config(
+                TestRouterConfig::round_robin(router_port),
+                vec![worker_config],
+            )
+            .await;
+            let app = ctx.create_app().await;
+            let worker = pin_worker(&ctx, &format!("http://127.0.0.1:{}", worker_port));
+            let (_s_pre, f_pre) = breaker_counts(&worker);
+            take_request_arrivals(worker_port);
+
+            for _ in 0..5 {
+                let payload = json!({ "text": "x", "stream": stream });
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/generate")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
+                assert_eq!(
+                    resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                    Some("7"),
+                    "stream={stream}"
+                );
+                let _ = resp.into_body().collect().await;
+            }
+
+            assert_eq!(take_request_arrivals(worker_port).len(), 5, "stream={stream}: a 429 is not retried");
+            let (_s_post, f_post) = breaker_counts(&worker);
+            assert_eq!(f_post - f_pre, 0, "stream={stream}: a 429 is not a worker fault");
             assert!(worker.is_available(), "stream={stream}: the worker must stay available");
             clear_fail_status_code(worker_port);
             ctx.shutdown().await;

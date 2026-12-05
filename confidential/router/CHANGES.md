@@ -8,8 +8,13 @@ It lacked four:
 - `http-no-tokenizer`: ported. An HTTP worker gets no router tokenizer, so the
   router (no egress) never tries to fetch the worker's model from the Hub.
 - `client-errors` (public #328): ported with its tests. A worker's 4xx (not
-  408/429) does not count against the regular router's circuit breaker, so a
-  few bad requests cannot eject every worker.
+  408) does not count against the regular router's circuit breaker, so a
+  few bad requests cannot eject every worker. A 429 (the worker shedding
+  load) is also not retried: it reaches the client with the worker's
+  `Retry-After`. One exception: a PD pair with several prefills retries a
+  prefill's 429 on another available prefill that has not refused the request,
+  one try per prefill, within `--retry-max-retries` attempts in all (1 means
+  no retry).
 - `private-errors`: ported. PD request errors log fixed `ci_event` names,
   roles and status numbers; no error bodies, body previews, URLs or error
   text. The fork's extra decode-gate preparation path got the same treatment.

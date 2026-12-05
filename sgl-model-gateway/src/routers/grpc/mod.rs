@@ -23,3 +23,11 @@ pub(crate) struct ProcessedMessages {
     #[allow(dead_code)]
     pub stop_sequences: Option<StringOrArray>,
 }
+
+fn unsupported_cache_salt() -> axum::response::Response {
+    // The pinned SMG and vLLM GenerateRequest messages have no cache salt field.
+    super::error::not_implemented(
+        "grpc_cache_salt_not_supported",
+        "cache_salt requires an HTTP worker",
+    )
+}

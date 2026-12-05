@@ -530,6 +530,17 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   stream unchanged, keep-alives then output, late validation error in-stream,
   headers before the first chunk over ASGI, disconnect and send failure
   cancel the request).
+- 2026-12-05: the `SGLANG_STREAM_KEEPALIVE_AFTER_S` clock starts only after
+  tokenization and validation. The tokenizer manager sets the request's
+  `validated_event` (`_mark_validated`: single requests, batch tokenization,
+  sequential batches, parallel sampling) before it sends the request to the
+  scheduler, and `prefetch_first_chunk` waits for it first. A prompt over the
+  context length now gets HTTP 400 however long its tokenization takes,
+  instead of a 200 and an in-stream error. That first wait also covers a
+  remote media fetch and the pause gate of a weight update, so it is bounded
+  by `SGLANG_STREAM_VALIDATE_WAIT_S` (120 s; 0 = no limit), after which the
+  stream answers 200 and keep-alives as before. Tests:
+  `TestStreamValidatedBeforeOk`.
 
 ## Penalties reach the DSpark verify logits (2026-11-25)
 
@@ -655,6 +666,27 @@ name; the DSV4.1 launcher watches its marker path):
   (the rest hit SGLANG_DSV41_CED_GRAPH_MIN_FREE_GB and run eagerly), and 471
   requests arrived without CED boundary state so decode re-ran the encoder
   (perf only). Both cost throughput at C=32.
+
+## sglang-pair: several prefill workers (2026-12-04)
+
+- `confidential/helpers/pair_supervisor.py`: a pair config may list one
+  decode worker and one or more prefill workers (2 to 8 workers), as in the
+  plan `dsv41-b300-4x-ced` (two TP1 CED prefills and one TP2 decode on a
+  4x B300). GPUs are assigned in config order, prefills first. Each worker
+  gets `SGLANG_PAIR_RANK_BASE`, the ranks of its role's earlier workers, so
+  progress records, diagnostics and events of two prefills never share a
+  rank. `worker_ready` carries `rank` (the worker's first rank) when its role
+  has several workers; a role's late `jit_compile` events are reported once
+  all of its workers are ready. A role with one worker behaves as before.
+- `python/sglang/srt/utils/pair_progress.py` `initialize`: adds
+  `SGLANG_PAIR_RANK_BASE` (default 0) to the scheduler's rank. It is read
+  like `SGLANG_PAIR_ROLE` and `SGLANG_PAIR_RUN_DIR` (set by the supervisor,
+  not a server option).
+- Tests: `test_pair_supervisor.py` (one decode and any number of prefills;
+  distinct names and rank bases; two prefills start, report readiness with
+  their ranks, write their own progress files, and a stall of the second
+  fails the pair), `test_pair_progress.py` (a second prefill's progress file
+  follows the first's ranks; fails without the change).
 
 ## Router TLS prefers X25519MLKEM768 (2026-12-03)
 

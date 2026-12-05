@@ -142,7 +142,9 @@ def parser():
         type=int,
         default=2,
         help="Router attempts per request (router default 5); retries of an "
-        "overloaded pair add load rather than finding a free worker",
+        "overloaded pair add load rather than finding a free worker, except "
+        "that a prefill's 429 is retried on another prefill of the pair, one "
+        "try each, within this count (1 turns that off)",
     )
     p.add_argument(
         "--router-max-concurrent-requests",
@@ -160,6 +162,12 @@ def parser():
         "--router-queue-timeout-secs",
         type=int,
         help="Longest a queued request waits for admission (router default 60)",
+    )
+    p.add_argument(
+        "--router-request-timeout-secs",
+        type=int,
+        help="Longest one request may take, its stream included (router default "
+        "1800); keep it above the cluster router's and the gateway's limits",
     )
     p.add_argument(
         "--router-max-images-per-request",
@@ -798,6 +806,9 @@ def validate(args):
     ):
         if value is not None and value < 0:
             raise ValueError(f"{flag} must not be negative")
+    # The router refuses 0 only after the workers have loaded.
+    if args.router_request_timeout_secs is not None and args.router_request_timeout_secs < 1:
+        raise ValueError("--router-request-timeout-secs must be positive")
     if args.prefill_hoist_per_batch:
         raise ValueError(
             "--prefill-hoist-per-batch is not ported to cc-main: upstream rewrote "
@@ -1045,6 +1056,10 @@ def build_plan(args):
         "deepseekv41",
         "--reasoning-parser",
         "deepseek-v41",
+        # usage.prompt_tokens_details.cached_tokens. Under PD the client gets
+        # decode's usage, with the prefill's prefix-cache hit carried over in the
+        # KV transfer metadata; prefill sets it too so both answer the same.
+        "--enable-cache-report",
         "--host",
         "127.0.0.1",
         "--tp-size",
@@ -1397,6 +1412,7 @@ def router_admission_args(args):
         ("--max-concurrent-requests", args.router_max_concurrent_requests, -1),
         ("--queue-size", args.router_queue_size, None),
         ("--queue-timeout-secs", args.router_queue_timeout_secs, None),
+        ("--request-timeout-secs", args.router_request_timeout_secs, None),
         ("--max-images-per-request", args.router_max_images_per_request, 0),
         ("--max-inflight-images", args.router_max_inflight_images, 0),
         ("--max-inflight-megapixels", args.router_max_inflight_megapixels, 0),

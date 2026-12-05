@@ -235,6 +235,9 @@ impl RouterTrait for GrpcPDRouter {
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
+        if body.cache_salt.is_some() {
+            return super::unsupported_cache_salt();
+        }
         self.route_chat_impl(headers, body, model_id).await
     }
 

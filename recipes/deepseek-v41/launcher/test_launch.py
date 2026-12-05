@@ -737,6 +737,7 @@ class TestLaunch(unittest.TestCase):
             "--router-max-concurrent-requests", "96",
             "--router-queue-size", "32",
             "--router-queue-timeout-secs", "20",
+            "--router-request-timeout-secs", "3620",
             "--router-max-images-per-request", "8",
             "--router-max-inflight-images", "64",
             "--router-max-inflight-megapixels", "500",
@@ -747,11 +748,12 @@ class TestLaunch(unittest.TestCase):
                 capped.max_concurrent_requests,
                 capped.queue_size,
                 capped.queue_timeout_secs,
+                capped.request_timeout_secs,
                 capped.max_images_per_request,
                 capped.max_inflight_images,
                 capped.max_inflight_megapixels,
             ),
-            (True, 96, 32, 20, 8, 64, 500),
+            (True, 96, 32, 20, 3620, 8, 64, 500),
         )
         # V4.1 has no video encoder, so video is refused unless opted out; every
         # cap stays at the router default until set.
@@ -768,6 +770,9 @@ class TestLaunch(unittest.TestCase):
         self.assertEqual(
             parsed("--router-retry-max-retries", "5").retry_max_retries, 5
         )
+        # The router refuses a request timeout of 0, so the launcher does first.
+        with self.assertRaisesRegex(ValueError, "router-request-timeout-secs must be positive"):
+            launch.validate(self.args("--router-request-timeout-secs", "0"))
 
     def test_open_file_soft_limit_is_raised_to_the_hard_limit(self):
         with patch.object(
@@ -999,6 +1004,19 @@ class TestLaunch(unittest.TestCase):
         for flag, expected in ((), True), (("--no-worker-metrics",), False):
             for worker in launch.build_plan(self.args(*flag))["workers"]:
                 self.assertEqual("--enable-metrics" in worker["command"], expected)
+
+    def test_every_worker_reports_cached_tokens(self):
+        # Decode answers the client under PD, so it must report too.
+        for flags in (
+            (),
+            ("--cpu-engram-staging", "--split-cuda-graphs", "--ced-split",
+             "--prefill-pp", "2"),
+            ("--num-prefill", "3", "--gpus", "7,6,5,4,3,2,1,0"),
+        ):
+            workers = launch.build_plan(self.args(*flags))["workers"]
+            self.assertIn("decode", [w["name"] for w in workers])
+            for worker in workers:
+                self.assertIn("--enable-cache-report", worker["command"], worker["name"])
 
     def test_both_roles_parse_v41_tool_calls_and_reasoning(self):
         for worker in launch.build_plan(self.args())["workers"]:

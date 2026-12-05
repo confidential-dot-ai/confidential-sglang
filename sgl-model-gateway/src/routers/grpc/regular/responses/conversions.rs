@@ -177,6 +177,7 @@ pub(crate) fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletion
             req.model.clone()
         },
         temperature: req.temperature,
+        cache_salt: req.cache_salt.clone(),
         max_completion_tokens: req.max_output_tokens,
         stream: is_streaming,
         stream_options: if is_streaming {
