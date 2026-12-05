@@ -219,3 +219,10 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   still exists. Upstream's only new network-facing argument,
   `weight_cache_transport`, belongs to `weight_cache_mode="daemon"`, which is
   already refused.
+
+## Upstream merge to 5726ab3906 (2026-12-05)
+
+- `harden_dist.py`: upstream #55446 (overlap decode loop phase tracing)
+  changed `srt/disaggregation/decode.py`; the decode bootstrap edit still
+  applies once, and its pin moved to `578ae510…6b6ad67e`. No other pinned
+  file (http, media, dist) changed.
