@@ -181,6 +181,34 @@ docker run --rm -e STRESS_API_KEY -e PROM_TOKEN -v "$PWD/out:/work" \
 Mount a CA bundle and pass `--ca-cert` for a private CA, and use
 `--network host` when the endpoint is on the machine running the container.
 
+## Long run (days, to a token target)
+
+`long_run.py` is for a run measured in tokens, not minutes: replay the realmix
+dataset in a loop at `--replay-concurrency` sessions, with the soak mix at
+`--mix-concurrency` and needle checks every `--needles-every` minutes, until
+`--token-target` prompt + output tokens were served (or `--hours` passed). A
+429 is retried (Retry-After, else backoff) and counted, never a failure; every
+other error is. Each request is appended to `requests.jsonl` as it ends and a
+line of totals goes to `minutes.jsonl` every minute, so a crash loses nothing:
+rerun with the same `--out-dir` and the totals and replay position continue.
+A run that reached its end exits 0 whether it passed or not (`result.json` says
+which), so `--restart on-failure` resumes only a crashed run.
+With `LONG_RUN_WEBHOOK` set to a Slack incoming webhook, it posts on start, on
+the first failure (time, class, status, request id), every `--alert-every`
+minutes while failures continue, when nothing succeeded for `--stall-minutes`,
+and at the end.
+
+```sh
+docker run -d --name long-run --restart on-failure -e STRESS_API_KEY -e LONG_RUN_WEBHOOK \
+    -v "$PWD/out:/work" --entrypoint python cluster-stress:REVISION \
+    /opt/cluster-stress/long_run.py /opt/cluster-stress/data/oracle-realmix-256-r36-m3-modeled-long25-38k-v3.json \
+    --url https://GATEWAY --replay-concurrency 128 --token-target 100e9 --out-dir /work/run1
+```
+
+`--needle-sizes` must fit the deployment's context (default 32K, 256K and 1M
+tokens). The run's concurrency must stay under the API key's own limit, or the
+key's 429s are counted as load.
+
 ## Choices to make per deployment
 
 - **Load bands.** Without Oracle decoding (production workers do not run
