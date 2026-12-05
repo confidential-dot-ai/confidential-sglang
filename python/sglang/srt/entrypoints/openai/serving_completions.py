@@ -88,7 +88,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 "prefill-decode disaggregation."
             )
 
-        return None
+        return self._top_logprobs_error("logprobs", request.logprobs)
 
     def _convert_to_internal_request(
         self,
