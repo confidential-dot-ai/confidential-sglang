@@ -687,3 +687,10 @@ name; the DSV4.1 launcher watches its marker path):
   their ranks, write their own progress files, and a stall of the second
   fails the pair), `test_pair_progress.py` (a second prefill's progress file
   follows the first's ranks; fails without the change).
+
+## Router TLS prefers X25519MLKEM768 (2026-12-03)
+
+- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
+  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
+  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
+  `confidential/router/CHANGES.md`.
