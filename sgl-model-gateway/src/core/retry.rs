@@ -31,8 +31,9 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
 /// The regular HTTP router (`routers/http/router.rs`) uses this for its
 /// breaker and passes a worker's 429 with its `Retry-After`. The PD router
 /// already treats every 4xx as not a fault and answers a prefill's 429 with
-/// its own `Retry-After`, after one try on each prefill of the pair
-/// (`should_retry_pd`); the OpenAI provider router still counts every
+/// its own `Retry-After`, after trying each other available prefill of the
+/// pair once within its retry budget (`has_unrefused_prefill`); the OpenAI
+/// provider router still counts every
 /// non-success.
 pub fn is_worker_fault(status: StatusCode) -> bool {
     if status.is_success() {

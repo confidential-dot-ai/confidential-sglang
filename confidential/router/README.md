@@ -64,7 +64,9 @@ router commits). In this fork:
   still counts: the worker is slow). A refused bad request must not open
   every worker's circuit breaker. A 429 is the worker shedding load: it is
   not retried and reaches the client with the worker's `Retry-After`. A PD
-  router with several prefills first tries each other prefill once.
+  router with several prefills first tries another available prefill that
+  has not refused the request, one try per prefill, within
+  `--retry-max-retries` attempts in all.
 - PD request errors log fixed event names (`ci_event`), roles and status
   numbers, never worker error bodies, URLs or error text.
 - Discovered prefill/decode pairs (below).

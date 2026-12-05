@@ -179,27 +179,22 @@ struct BreakerOutcomesRecorded;
 #[derive(Clone)]
 struct PrefillRefused(String);
 
-/// Whether a response is worth another attempt: a retryable status, or a
-/// prefill's 429 while the pair has a prefill that has not refused it yet.
-fn should_retry_pd(res: &Response, refused: &Mutex<Vec<String>>, prefills: usize) -> bool {
-    if is_retryable_status(res.status()) {
-        return true;
-    }
-    res.extensions().get::<PrefillRefused>().is_some()
-        && refused.lock().map_or(false, |r| r.len() < prefills)
+/// Available prefills that have not refused this request.
+fn unrefused(workers: &[Arc<dyn Worker>], refused: &[String]) -> Vec<Arc<dyn Worker>> {
+    workers
+        .iter()
+        .filter(|w| w.is_available() && !refused.iter().any(|url| url == w.url()))
+        .cloned()
+        .collect()
 }
 
 /// Candidates without the prefills that already refused this request; all of
-/// them when every candidate has refused.
+/// them when no available candidate is left.
 fn without_refused(workers: Vec<Arc<dyn Worker>>, refused: &[String]) -> Vec<Arc<dyn Worker>> {
     if refused.is_empty() {
         return workers;
     }
-    let rest: Vec<_> = workers
-        .iter()
-        .filter(|w| !refused.iter().any(|url| url == w.url()))
-        .cloned()
-        .collect();
+    let rest = unrefused(&workers, refused);
     if rest.is_empty() {
         workers
     } else {
@@ -529,9 +524,7 @@ impl PDRouter {
         let shared_request = Arc::new(original_request.clone());
         // Prefills that refused this request with 429; a retry picks another.
         let refused: Arc<Mutex<Vec<String>>> = Arc::default();
-        let prefills = self
-            .role_workers(if self.enable_igw { context.model_id } else { None }, false)
-            .len();
+        let effective_model_id = if self.enable_igw { context.model_id } else { None };
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             {
@@ -653,7 +646,13 @@ impl PDRouter {
                     }
                 }
             },
-            |res, _attempt| should_retry_pd(res, &refused, prefills),
+            |res, _attempt| {
+                is_retryable_status(res.status())
+                    || (res.extensions().get::<PrefillRefused>().is_some()
+                        && refused.lock().map_or(false, |r| {
+                            self.has_unrefused_prefill(effective_model_id, &r)
+                        }))
+            },
             |delay, attempt| {
                 // Layer 3 worker metrics (PD mode uses both prefill and decode workers)
                 Metrics::record_worker_retry(metrics_labels::WORKER_PREFILL, endpoint);
@@ -1420,6 +1419,16 @@ impl PDRouter {
         );
 
         Ok(worker)
+    }
+
+    /// Whether an eligible, available prefill has not refused this request yet:
+    /// only then is a prefill's 429 worth another attempt.
+    fn has_unrefused_prefill(&self, effective_model_id: Option<&str>, refused: &[String]) -> bool {
+        let prefills = pair_prefill_candidates(
+            self.role_workers(effective_model_id, false),
+            &self.role_workers(effective_model_id, true),
+        );
+        !unrefused(&prefills, refused).is_empty()
     }
 
     fn role_workers(&self, effective_model_id: Option<&str>, decode: bool) -> Vec<Arc<dyn Worker>> {
@@ -2409,6 +2418,56 @@ mod tests {
 
         assert_eq!(prefill.url(), "http://healthy");
         assert!(prefill.is_healthy());
+    }
+
+    #[test]
+    fn test_without_refused_skips_refused_prefills_while_others_are_available() {
+        let prefill = |url: &str, healthy| -> Arc<dyn Worker> {
+            Arc::from(create_test_worker(
+                url.to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                healthy,
+            ))
+        };
+        let urls = |workers: Vec<Arc<dyn Worker>>| -> Vec<String> {
+            workers.iter().map(|w| w.url().to_string()).collect()
+        };
+        let a = prefill("http://a", true);
+        let b = prefill("http://b", true);
+        let down = prefill("http://down", false);
+
+        let all = vec![a.clone(), b.clone(), down.clone()];
+        assert_eq!(urls(without_refused(all.clone(), &[])).len(), 3);
+        assert_eq!(urls(without_refused(all, &["http://a".into()])), ["http://b"]);
+        // Nothing available is left: keep every candidate, so selection reports
+        // the pool as it is.
+        let tried = vec![a.clone(), down.clone()];
+        assert_eq!(urls(without_refused(tried, &["http://a".into()])).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_a_prefill_429_is_retried_only_while_an_available_prefill_has_not_refused() {
+        let router = create_test_pd_router();
+        for (url, healthy) in [("http://a", true), ("http://b", true), ("http://down", false)] {
+            router.worker_registry.register(Arc::from(create_test_worker(
+                url.to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                healthy,
+            )));
+        }
+        router.worker_registry.register(Arc::from(create_test_worker(
+            "http://decode".to_string(),
+            WorkerType::Decode,
+            true,
+        )));
+
+        assert!(router.has_unrefused_prefill(None, &["http://a".into()]));
+        // The only prefill not tried yet is unavailable: return the 429.
+        assert!(!router.has_unrefused_prefill(None, &["http://a".into(), "http://b".into()]));
     }
 
     #[tokio::test]
