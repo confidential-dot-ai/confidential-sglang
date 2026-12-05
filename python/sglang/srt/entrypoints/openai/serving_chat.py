@@ -83,6 +83,7 @@ from sglang.srt.entrypoints.openai.serving_base import (
     KeepaliveStreamingResponse,
     OpenAIServingBase,
     prefetch_first_chunk,
+    validation_event,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
@@ -2477,6 +2478,7 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming chat completion request"""
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
+        validated = validation_event(adapted_request)
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
         )
@@ -2491,6 +2493,8 @@ class OpenAIServingChat(OpenAIServingBase):
         first = await prefetch_first_chunk(
             generator,
             envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get() if keepalive else 0,
+            validated if keepalive else None,
+            envs.SGLANG_STREAM_VALIDATE_WAIT_S.get(),
         )
         if not first.done():
             return KeepaliveStreamingResponse(

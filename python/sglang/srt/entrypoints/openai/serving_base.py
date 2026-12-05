@@ -36,23 +36,54 @@ SSE_KEEPALIVE = ": keep-alive\n\n"
 
 
 async def prefetch_first_chunk(
-    generator: AsyncGenerator[Any, None], wait_s: float
+    generator: AsyncGenerator[Any, None],
+    wait_s: float,
+    validated: Optional[asyncio.Event] = None,
+    validated_wait_s: float = 0,
 ) -> asyncio.Task:
     """confidential-sglang: start a stream and wait for its first chunk, at most
     ``wait_s`` seconds (forever when ``wait_s`` <= 0). The returned task is done
     when the chunk (or the validation error) came in time; otherwise the caller
     streams keep-alives with KeepaliveStreamingResponse while it finishes.
 
+    With ``validated`` (set by the tokenizer manager after tokenization and
+    validation), the ``wait_s`` clock starts only then: a prompt over the
+    context length still gets HTTP 400, however long its tokenization takes.
+    That first wait also covers a remote media fetch and the pause gate of a
+    weight update, so it stops after ``validated_wait_s`` (no limit when <= 0)
+    and the stream goes on as without ``validated``. A caller that passes a
+    positive ``wait_s`` without ``validated`` gets the old behavior: HTTP 200
+    after ``wait_s`` even while the request is still in tokenization.
+
     The first chunk only comes with the first output token, so a long prompt
     held the connection silent for the whole prefill: 37 s for 870K tokens on
     4x B200 DeepSeek-V4.1, with not even the HTTP headers sent."""
     first = asyncio.ensure_future(generator.__anext__())
     try:
-        await asyncio.wait({first}, timeout=wait_s if wait_s > 0 else None)
+        if validated is not None:
+            gate = asyncio.ensure_future(validated.wait())
+            try:
+                await asyncio.wait(
+                    {first, gate},
+                    timeout=validated_wait_s if validated_wait_s > 0 else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                gate.cancel()
+        if not first.done():
+            await asyncio.wait({first}, timeout=wait_s if wait_s > 0 else None)
     except BaseException:
         first.cancel()
         raise
     return first
+
+
+def validation_event(request: Any) -> asyncio.Event:
+    """confidential-sglang: the event the tokenizer manager sets once
+    ``request`` passed tokenization and validation (prefetch_first_chunk)."""
+    event = asyncio.Event()
+    request.validated_event = event
+    return event
 
 
 class KeepaliveStreamingResponse(StreamingResponse):

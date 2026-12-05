@@ -23,6 +23,7 @@ from sglang.srt.entrypoints.openai.serving_base import (
     KeepaliveStreamingResponse,
     OpenAIServingBase,
     prefetch_first_chunk,
+    validation_event,
 )
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
@@ -224,6 +225,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming completion request"""
+        validated = validation_event(adapted_request)
         generator = self._generate_completion_stream(
             adapted_request, request, raw_request
         )
@@ -232,7 +234,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
         # confidential-sglang: at most SGLANG_STREAM_KEEPALIVE_AFTER_S, then 200
         # and keep-alive comments until output starts (see serving_chat).
         first = await prefetch_first_chunk(
-            generator, envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get()
+            generator,
+            envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get(),
+            validated,
+            envs.SGLANG_STREAM_VALIDATE_WAIT_S.get(),
         )
         if not first.done():
             return KeepaliveStreamingResponse(
