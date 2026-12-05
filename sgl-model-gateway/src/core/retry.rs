@@ -24,9 +24,15 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
 /// the context, invalid parameters): the worker is healthy. Counting it as a
 /// failure let a few bad requests from one client open the circuit of every
 /// worker, and the router then answered 503 to all clients. A 429 is the
-/// worker shedding load on purpose: it passes to the client with its
-/// Retry-After, is not retried, and does not count. 408 still counts: the
-/// worker is slow.
+/// worker shedding load on purpose: it does not count, and
+/// `is_retryable_status` does not retry it. 408 still counts: the worker is
+/// slow.
+///
+/// The regular HTTP router (`routers/http/router.rs`) uses this for its
+/// breaker and passes a worker's 429 with its `Retry-After`. The PD router
+/// already treats every 4xx as not a fault and answers a prefill's 429 with
+/// its own `Retry-After`; the OpenAI provider router still counts every
+/// non-success.
 pub fn is_worker_fault(status: StatusCode) -> bool {
     if status.is_success() {
         return false;
