@@ -522,6 +522,20 @@ def _live(procs):
     return out
 
 
+def wait_for_schedulers_to_exit() -> None:
+    deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
+    while time.monotonic() < deadline and collect_scheduler_processes():
+        time.sleep(0.1)
+    stragglers = [proc.pid for proc in collect_scheduler_processes()]
+    if stragglers:
+        # SIGKILL here lands mid-release,
+        # which is how GPU memory survives a shutdown. Name the pids.
+        logger.warning(
+            f"Schedulers still alive {_SCHEDULER_EXIT_TIMEOUT_SECS}s after "
+            f"ShutdownReq, killing them before they released: {stragglers}"
+        )
+
+
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
@@ -1478,10 +1492,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if isinstance(obj, EmbeddingReqInput):
             self._validate_for_matryoshka_dim(obj)
 
+        self._validate_token_indices_to_pool(obj, input_ids)
+
         # Validate generation-specific fields
         if isinstance(obj, GenerateReqInput):
             self._validate_token_ids_logprob(obj)
             self._validate_top_logprobs_num(obj)
+            self._validate_logprob_start_len(obj)
             requested_hidden_mode = get_request_return_hidden_states_mode(
                 obj.return_hidden_states
             )
@@ -1632,6 +1649,48 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 f"top_logprobs must be an integer in [0, {vocab_size}], "
                 f"got {top_logprobs_num!r}."
+            )
+
+    def _validate_token_indices_to_pool(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: Optional[List[int]],
+    ) -> None:
+        # The forward indexes the prompt's hidden states with these positions;
+        # an empty list or an out-of-range position crashes it.
+        indices = obj.token_indices_to_pool
+        if indices is None:
+            return
+        # Only a prompt-only request reads these positions; any other request
+        # would ignore them.
+        if obj.sampling_params.get("max_new_tokens") != 0:
+            raise ValueError("token_indices_to_pool requires max_new_tokens=0.")
+        if input_ids is not None:
+            seq_len = len(input_ids)
+        elif obj.input_embeds is not None:
+            seq_len = len(obj.input_embeds)
+        else:
+            return
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or any(type(i) is not int or not 0 <= i < seq_len for i in indices)
+        ):
+            raise ValueError(
+                "token_indices_to_pool must be a non-empty list of prompt "
+                f"positions in [0, {seq_len}), got {indices!r}."
+            )
+
+    def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:
+        # -1 means output tokens only; a lower value slices the prompt from its
+        # end and fails an assert in the scheduler.
+        logprob_start_len = obj.logprob_start_len
+        if not obj.return_logprob or logprob_start_len is None:
+            return
+        if type(logprob_start_len) is not int or logprob_start_len < -1:
+            raise ValueError(
+                "logprob_start_len must be an integer >= -1, "
+                f"got {logprob_start_len!r}."
             )
 
     def _create_tokenized_object(
@@ -3747,6 +3806,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
 
         # Drain requests
+        forced = False
         while True:
             remain_num_req = len(self.rid_to_state)
             remaining_rids = list(self.rid_to_state.keys())
@@ -3758,6 +3818,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
                 self.dump_requests_before_crash()
                 self.force_exit_handler()
+                forced = True
                 break
 
             elif envs.SGLANG_FORCE_SHUTDOWN.get():
@@ -3766,6 +3827,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "Signal SIGTERM received while force shutdown flag set. Force exiting."
                 )
                 self.force_exit_handler()
+                forced = True
                 break
 
             logger.info(
@@ -3779,22 +3841,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
             self._subprocess_watchdog.stop()
-        # Ask schedulers to release resources in userspace and exit (see
-        # ShutdownReq), then wait for them before hard-killing the rest.
-        self._dispatch_to_scheduler(ShutdownReq())
-        deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
-        while time.monotonic() < deadline and collect_scheduler_processes():
-            time.sleep(0.1)
-        stragglers = [proc.pid for proc in collect_scheduler_processes()]
-        if stragglers:
-            # SIGKILL here lands mid-release,
-            # which is how GPU memory survives a shutdown. Name the pids.
-            logger.warning(
-                f"Schedulers still alive {_SCHEDULER_EXIT_TIMEOUT_SECS}s after "
-                f"ShutdownReq, killing them before they released: {stragglers}"
+        if self._subprocess_watchdog is not None or self.tokenizer_ipc_name is None:
+            # Ask schedulers to release resources in userspace and exit (see
+            # ShutdownReq), then wait for them before hard-killing the rest.
+            self._dispatch_to_scheduler(ShutdownReq())
+            wait_for_schedulers_to_exit()
+        else:
+            logger.info(
+                "Drained. The process that launched the schedulers shuts them down."
             )
         kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
-        if self._server_stop_hook is not None:
+        if self._server_stop_hook is not None and not forced:
             # sys.exit() here raises SystemExit into the loop and kills it,
             # so the ASGI server never runs its lifespan shutdown.
             # The loop outlives this coroutine now, so drop our own tasks first;

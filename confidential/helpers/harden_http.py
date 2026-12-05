@@ -11,7 +11,7 @@ from pathlib import Path
 
 # The reviewed confidential-sglang files (upstream 314bce7 plus this fork's
 # stack): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
-SOURCE_HASHES = {'pd': {'http': 'fcd651b940f370436d2a830e1921564055a5facd3c5da0c56be185c3992777fb', 'launch': '0d47833b2c2e6ad043dcee71280e3d2a06a938eaaa6e6e84be4cf1fb37514e01'}}
+SOURCE_HASHES = {'pd': {'http': '13f3915b7b962254cfffc2cff95835a950a130eb557ed11f4e4c46c24c797b84', 'launch': '0d47833b2c2e6ad043dcee71280e3d2a06a938eaaa6e6e84be4cf1fb37514e01'}}
 
 SERVING_HANDLERS = frozenset(['health_generate', 'ready', 'get_model_info', 'model_info', 'get_server_info', 'server_info', 'get_load', 'generate_request', 'encode_request', 'classify_request', 'parse_function_call_request', 'separate_reasoning_request', 'openai_v1_completions', 'openai_v1_chat_completions', 'openai_v1_embeddings', 'openai_v1_classify', 'openai_v1_tokenize', 'openai_v1_detokenize', 'openai_v1_audio_transcriptions', 'openai_v1_realtime_transcription', 'available_models', 'retrieve_model', 'v1_score_request', 'v1_responses_request', 'v1_retrieve_responses', 'v1_cancel_responses', 'v1_rerank_request', 'ollama_chat', 'ollama_generate', 'ollama_tags', 'ollama_show', 'anthropic_v1_messages', 'anthropic_v1_count_tokens', 'sagemaker_health', 'sagemaker_chat_completions', 'vertex_generate', 'sglang_root', 'ollama_root'])
 
