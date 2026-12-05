@@ -798,13 +798,15 @@ def validate(args):
     for flag, value in (
         ("--router-queue-size", args.router_queue_size),
         ("--router-queue-timeout-secs", args.router_queue_timeout_secs),
-        ("--router-request-timeout-secs", args.router_request_timeout_secs),
         ("--router-max-images-per-request", args.router_max_images_per_request),
         ("--router-max-inflight-images", args.router_max_inflight_images),
         ("--router-max-inflight-megapixels", args.router_max_inflight_megapixels),
     ):
         if value is not None and value < 0:
             raise ValueError(f"{flag} must not be negative")
+    # The router refuses 0 only after the workers have loaded.
+    if args.router_request_timeout_secs is not None and args.router_request_timeout_secs < 1:
+        raise ValueError("--router-request-timeout-secs must be positive")
     if args.prefill_hoist_per_batch:
         raise ValueError(
             "--prefill-hoist-per-batch is not ported to cc-main: upstream rewrote "

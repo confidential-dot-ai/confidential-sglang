@@ -770,6 +770,9 @@ class TestLaunch(unittest.TestCase):
         self.assertEqual(
             parsed("--router-retry-max-retries", "5").retry_max_retries, 5
         )
+        # The router refuses a request timeout of 0, so the launcher does first.
+        with self.assertRaisesRegex(ValueError, "router-request-timeout-secs must be positive"):
+            launch.validate(self.args("--router-request-timeout-secs", "0"))
 
     def test_open_file_soft_limit_is_raised_to_the_hard_limit(self):
         with patch.object(
