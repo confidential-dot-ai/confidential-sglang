@@ -21,7 +21,8 @@ use crate::common::{
         clear_fail_delay_ms, clear_fail_status_code, clear_slow_stream_chunks,
         clear_stream_error_after_chunks, get_stream_tracking_state, reset_stream_tracker,
         set_fail_delay_ms, set_fail_status_code, set_slow_stream_chunks,
-        set_stream_error_after_chunks, wait_for_stream_finish, StreamTrackingState,
+        set_stream_error_after_chunks, take_request_arrivals, wait_for_stream_finish,
+        StreamTrackingState,
         MOCK_STREAM_BUFFER,
     },
     AppTestContext, TestRouterConfig, TestWorkerConfig,
@@ -2911,6 +2912,53 @@ mod upstream_cancel_tests {
                 0,
                 "stream={stream}: a 4xx is a client fault; the breaker must not record a failure"
             );
+            assert!(worker.is_available(), "stream={stream}: the worker must stay available");
+            clear_fail_status_code(worker_port);
+            ctx.shutdown().await;
+        }
+    }
+
+    /// Regular router with one worker: a 429 is the worker shedding load. It
+    /// reaches the client as 429 with the worker's Retry-After, is not
+    /// retried, and does not count against the breaker, so the next request
+    /// is not refused with 503 while the breaker would be open.
+    #[tokio::test]
+    async fn test_http_429_passes_through_without_retry_or_breaker() {
+        for (worker_port, router_port, stream) in [(20370, 4370, false), (20371, 4371, true)] {
+            set_fail_status_code(worker_port, 429);
+            let mut worker_config = TestWorkerConfig::healthy(worker_port);
+            worker_config.fail_rate = 1.0;
+            let ctx = AppTestContext::new_with_config(
+                TestRouterConfig::round_robin(router_port),
+                vec![worker_config],
+            )
+            .await;
+            let app = ctx.create_app().await;
+            let worker = pin_worker(&ctx, &format!("http://127.0.0.1:{}", worker_port));
+            let (_s_pre, f_pre) = breaker_counts(&worker);
+            take_request_arrivals(worker_port);
+
+            for _ in 0..5 {
+                let payload = json!({ "text": "x", "stream": stream });
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/generate")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
+                assert_eq!(
+                    resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                    Some("7"),
+                    "stream={stream}"
+                );
+                let _ = resp.into_body().collect().await;
+            }
+
+            assert_eq!(take_request_arrivals(worker_port).len(), 5, "stream={stream}: a 429 is not retried");
+            let (_s_post, f_post) = breaker_counts(&worker);
+            assert_eq!(f_post - f_pre, 0, "stream={stream}: a 429 is not a worker fault");
             assert!(worker.is_available(), "stream={stream}: the worker must stay available");
             clear_fail_status_code(worker_port);
             ctx.shutdown().await;
