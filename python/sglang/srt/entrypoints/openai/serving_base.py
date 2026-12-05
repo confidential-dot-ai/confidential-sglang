@@ -80,7 +80,12 @@ async def prefetch_first_chunk(
 
 def validation_event(request: Any) -> asyncio.Event:
     """confidential-sglang: the event the tokenizer manager sets once
-    ``request`` passed tokenization and validation (prefetch_first_chunk)."""
+    ``request`` passed tokenization and validation (prefetch_first_chunk).
+
+    The event rides on this request object, so the same instance must reach
+    ``TokenizerManager.generate_request``; a copy made in between loses it,
+    and the stream then waits ``SGLANG_STREAM_VALIDATE_WAIT_S`` before its
+    200. A batch request is marked on the batch object, not per item."""
     event = asyncio.Event()
     request.validated_event = event
     return event

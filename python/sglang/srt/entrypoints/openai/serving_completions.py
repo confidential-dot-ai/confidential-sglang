@@ -231,8 +231,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
         )
 
         # Kick-start the generator to trigger validation before HTTP 200 is sent.
-        # confidential-sglang: at most SGLANG_STREAM_KEEPALIVE_AFTER_S, then 200
-        # and keep-alive comments until output starts (see serving_chat).
+        # confidential-sglang: tokenization and validation first (at most
+        # SGLANG_STREAM_VALIDATE_WAIT_S), then at most
+        # SGLANG_STREAM_KEEPALIVE_AFTER_S, then 200 and keep-alive comments
+        # until output starts (see serving_chat).
         first = await prefetch_first_chunk(
             generator,
             envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get(),

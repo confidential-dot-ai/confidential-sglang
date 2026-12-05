@@ -520,7 +520,8 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   show up within the 5 s (tokenization, context length, admission refusals)
   keep their HTTP status; a later one goes in-stream as `data: {"error": ...}`
   then `data: [DONE]`, as mid-stream errors already do.
-  `SGLANG_STREAM_KEEPALIVE_AFTER_S=0` restores the old behavior.
+  `SGLANG_STREAM_KEEPALIVE_AFTER_S=0` restores the old behavior. (Since
+  2026-12-05, below, the 5 s start only after tokenization and validation.)
 - Chat applies it only on the OpenAI wire (DeepSeek's recipe uses it); the
   Kimi K3 wire builds its headers from the first engine event and keeps
   waiting.

@@ -2486,9 +2486,12 @@ class OpenAIServingChat(OpenAIServingBase):
         # Kick-start the generator to trigger validation before HTTP 200 is sent.
         # If validation fails (e.g., context length exceeded), we can still return
         # a proper HTTP 400 error response instead of streaming it as SSE payload.
-        # confidential-sglang: wait at most SGLANG_STREAM_KEEPALIVE_AFTER_S, then
-        # answer 200 and keep the connection alive until output starts. Only the
-        # OpenAI wire: another wire's headers depend on the first engine event.
+        # confidential-sglang: first wait for tokenization and validation (at
+        # most SGLANG_STREAM_VALIDATE_WAIT_S; a refusal by then keeps its HTTP
+        # status), then at most SGLANG_STREAM_KEEPALIVE_AFTER_S for the first
+        # chunk, then answer 200 and keep the connection alive until output
+        # starts. Only the OpenAI wire: another wire's headers depend on the
+        # first engine event.
         keepalive = wire_response is chat_encoding_adapters.OPENAI_CHAT_WIRE
         first = await prefetch_first_chunk(
             generator,
