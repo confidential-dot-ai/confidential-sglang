@@ -141,7 +141,8 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
     if stream:
         body["stream"] = True
     start = time.time()
-    row = {"start": start - t0, "kind": kind, "cls": "ok", "status": None, "ttft": None, "ctoks": None, "err": None}
+    row = {"start": start - t0, "kind": kind, "cls": "ok", "status": None, "ttft": None, "ptoks": None, "ctoks": None,
+           "err": None}
     try:
         async with session.post(
             url, json=body, timeout=aiohttp.ClientTimeout(total=timeout)
@@ -156,7 +157,7 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
                 await _read_stream(r, row, start, cancel_at=rnd.randint(3, 60) if kind == "stream_cancel" else None)
             else:
                 j = await r.json()
-                row["ctoks"] = j["usage"]["completion_tokens"]
+                row["ptoks"], row["ctoks"] = j["usage"].get("prompt_tokens"), j["usage"]["completion_tokens"]
                 m = j["choices"][0]["message"]
                 if kind == "tool_call":
                     if not m.get("tool_calls"):
