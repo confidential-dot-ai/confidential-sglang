@@ -1054,6 +1054,10 @@ def build_plan(args):
         "deepseekv41",
         "--reasoning-parser",
         "deepseek-v41",
+        # usage.prompt_tokens_details.cached_tokens. Under PD the client gets
+        # decode's usage, with the prefill's prefix-cache hit carried over in the
+        # KV transfer metadata; prefill sets it too so both answer the same.
+        "--enable-cache-report",
         "--host",
         "127.0.0.1",
         "--tp-size",
