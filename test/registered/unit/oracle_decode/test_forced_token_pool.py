@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.oracle_decode.forced_token_pool import OracleTokenPool, oracle_commit
 from sglang.test.ci.ci_register import register_cpu_ci
 

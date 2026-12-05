@@ -1,10 +1,11 @@
-"""DSpark masks its verify logits with the request's grammar, so tool_choice
-required/named and response_format requests must reach it rather than be
-rejected; DFlash's verify would ignore the grammar, so it keeps rejecting them."""
+"""The DFLASH family (DSpark and DFlash) masks its verify logits with the
+request's grammar (VerifyStep.adjust), so tool_choice required/named and
+response_format requests must reach it rather than be rejected."""
 
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -22,7 +23,12 @@ def _req(**constraint):
 
 
 class TestDflashGrammarAdmission(unittest.TestCase):
-    def test_dspark_admits_every_grammar_kind_and_dflash_rejects_them(self):
+    def setUp(self):
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_every_grammar_kind_is_admitted(self):
         constraints = {
             "json_schema": '{"type": "object"}',
             "regex": "[0-9]+",
@@ -32,15 +38,7 @@ class TestDflashGrammarAdmission(unittest.TestCase):
         for kind, value in constraints.items():
             with self.subTest(kind):
                 req = _req(**{kind: value})
-                self.assertIsNone(
-                    validate_dflash_request(
-                        req, False, "xgrammar", masks_grammar_in_verify=True
-                    )
-                )
-                self.assertIn(
-                    "grammar-constrained",
-                    validate_dflash_request(req, False, "xgrammar"),
-                )
+                self.assertIsNone(validate_dflash_request(req, bound_runtime=False))
 
 
 if __name__ == "__main__":
