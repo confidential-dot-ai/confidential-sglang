@@ -2494,6 +2494,7 @@ class OpenAIServingChat(OpenAIServingBase):
             generator,
             envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get() if keepalive else 0,
             validated if keepalive else None,
+            envs.SGLANG_STREAM_VALIDATE_WAIT_S.get(),
         )
         if not first.done():
             return KeepaliveStreamingResponse(

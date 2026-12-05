@@ -39,6 +39,7 @@ async def prefetch_first_chunk(
     generator: AsyncGenerator[Any, None],
     wait_s: float,
     validated: Optional[asyncio.Event] = None,
+    validated_wait_s: float = 0,
 ) -> asyncio.Task:
     """confidential-sglang: start a stream and wait for its first chunk, at most
     ``wait_s`` seconds (forever when ``wait_s`` <= 0). The returned task is done
@@ -48,6 +49,11 @@ async def prefetch_first_chunk(
     With ``validated`` (set by the tokenizer manager after tokenization and
     validation), the ``wait_s`` clock starts only then: a prompt over the
     context length still gets HTTP 400, however long its tokenization takes.
+    That first wait also covers a remote media fetch and the pause gate of a
+    weight update, so it stops after ``validated_wait_s`` (no limit when <= 0)
+    and the stream goes on as without ``validated``. A caller that passes a
+    positive ``wait_s`` without ``validated`` gets the old behavior: HTTP 200
+    after ``wait_s`` even while the request is still in tokenization.
 
     The first chunk only comes with the first output token, so a long prompt
     held the connection silent for the whole prefill: 37 s for 870K tokens on
@@ -57,7 +63,11 @@ async def prefetch_first_chunk(
         if validated is not None:
             gate = asyncio.ensure_future(validated.wait())
             try:
-                await asyncio.wait({first, gate}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(
+                    {first, gate},
+                    timeout=validated_wait_s if validated_wait_s > 0 else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
             finally:
                 gate.cancel()
         if not first.done():

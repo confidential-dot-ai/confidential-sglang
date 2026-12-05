@@ -234,7 +234,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
         # confidential-sglang: at most SGLANG_STREAM_KEEPALIVE_AFTER_S, then 200
         # and keep-alive comments until output starts (see serving_chat).
         first = await prefetch_first_chunk(
-            generator, envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get(), validated
+            generator,
+            envs.SGLANG_STREAM_KEEPALIVE_AFTER_S.get(),
+            validated,
+            envs.SGLANG_STREAM_VALIDATE_WAIT_S.get(),
         )
         if not first.done():
             return KeepaliveStreamingResponse(

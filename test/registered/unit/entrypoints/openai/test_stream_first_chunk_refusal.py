@@ -212,6 +212,30 @@ class TestStreamValidatedBeforeOk(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(response, KeepaliveStreamingResponse)
         await response.body_iterator.aclose()
 
+    async def test_chat_waits_for_validation_too(self):
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
+        async def stream(adapted):
+            await asyncio.sleep(0.2)
+            raise ValueError("The input (9 tokens) is longer than the model's context length")
+            yield
+
+        serving = OpenAIServingChat.__new__(OpenAIServingChat)
+        serving._encoding_adapter = None
+        serving.tokenizer_manager = SimpleNamespace(create_abort_task=lambda _: None)
+        serving._generate_chat_stream = lambda adapted, request, raw, wire: stream(adapted)
+        with mock.patch.dict(os.environ, {"SGLANG_STREAM_KEEPALIVE_AFTER_S": "0.02"}):
+            response = await serving._handle_streaming_request(SimpleNamespace(), SimpleNamespace(), None)
+        self.assertEqual(response.status_code, 400)
+
+    async def test_the_wait_for_validation_is_bounded(self):
+        # A remote media fetch or the pause gate: no validation in time, so the
+        # stream answers 200 and keep-alives as before.
+        gen = _Stream(0.5).gen()
+        first = await prefetch_first_chunk(gen, 0.02, asyncio.Event(), 0.05)
+        self.assertFalse(first.done())
+        await _response(first, gen).body_iterator.aclose()
+
     async def test_the_tokenizer_manager_marks_a_request_validated(self):
         from sglang.srt.managers.tokenizer_manager import _mark_validated
 
