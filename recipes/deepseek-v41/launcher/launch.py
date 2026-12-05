@@ -142,7 +142,9 @@ def parser():
         type=int,
         default=2,
         help="Router attempts per request (router default 5); retries of an "
-        "overloaded pair add load rather than finding a free worker",
+        "overloaded pair add load rather than finding a free worker, except "
+        "that a prefill's 429 is retried on another prefill of the pair, one "
+        "try each, within this count (1 turns that off)",
     )
     p.add_argument(
         "--router-max-concurrent-requests",
