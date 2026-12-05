@@ -162,6 +162,12 @@ def parser():
         help="Longest a queued request waits for admission (router default 60)",
     )
     p.add_argument(
+        "--router-request-timeout-secs",
+        type=int,
+        help="Longest one request may take, its stream included (router default "
+        "1800); keep it above the cluster router's and the gateway's limits",
+    )
+    p.add_argument(
         "--router-max-images-per-request",
         type=int,
         default=0,
@@ -798,6 +804,9 @@ def validate(args):
     ):
         if value is not None and value < 0:
             raise ValueError(f"{flag} must not be negative")
+    # The router refuses 0 only after the workers have loaded.
+    if args.router_request_timeout_secs is not None and args.router_request_timeout_secs < 1:
+        raise ValueError("--router-request-timeout-secs must be positive")
     if args.prefill_hoist_per_batch:
         raise ValueError(
             "--prefill-hoist-per-batch is not ported to cc-main: upstream rewrote "
@@ -1397,6 +1406,7 @@ def router_admission_args(args):
         ("--max-concurrent-requests", args.router_max_concurrent_requests, -1),
         ("--queue-size", args.router_queue_size, None),
         ("--queue-timeout-secs", args.router_queue_timeout_secs, None),
+        ("--request-timeout-secs", args.router_request_timeout_secs, None),
         ("--max-images-per-request", args.router_max_images_per_request, 0),
         ("--max-inflight-images", args.router_max_inflight_images, 0),
         ("--max-inflight-megapixels", args.router_max_inflight_megapixels, 0),
