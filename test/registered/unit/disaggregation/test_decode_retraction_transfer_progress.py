@@ -185,6 +185,7 @@ class _DecodeNode:
             token_to_kv_pool_allocator=self.allocator,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             max_running_requests=ROWS,
+            max_total_num_tokens=self.pool_size,
             model_config=SimpleNamespace(
                 context_len=self.pool_size,
                 vocab_size=16,
@@ -224,6 +225,9 @@ class _DecodeNode:
         )
         s._preallocate_new_requests = lambda: (
             SchedulerDisaggregationDecodeMixin._preallocate_new_requests(s)
+        )
+        s._promote_ready_grammar_requests = lambda: (
+            SchedulerDisaggregationDecodeMixin._promote_ready_grammar_requests(s)
         )
         processor = SimpleNamespace(
             model_config=s.model_config, logprob_result_processor=None
