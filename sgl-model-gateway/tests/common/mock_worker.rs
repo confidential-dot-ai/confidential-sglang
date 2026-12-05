@@ -315,14 +315,21 @@ async fn generate_handler(
         if let Some(delay_ms) = get_fail_delay_ms_for_port(config.port) {
             tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
         }
-        return (
-            fail_status_code(config.port),
+        let status = fail_status_code(config.port);
+        let mut response = (
+            status,
             [("x-worker-id", worker_id)],
             Json(json!({
                 "error": "Random failure for testing"
             })),
         )
             .into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert("retry-after", axum::http::HeaderValue::from_static("7"));
+        }
+        return response;
     }
 
     if config.response_delay_ms > 0 {

@@ -11,7 +11,6 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_MANY_REQUESTS
             | StatusCode::INTERNAL_SERVER_ERROR
             | StatusCode::BAD_GATEWAY
             | StatusCode::SERVICE_UNAVAILABLE
@@ -24,14 +23,16 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
 /// A 4xx is the worker correctly refusing a bad request (a prompt longer than
 /// the context, invalid parameters): the worker is healthy. Counting it as a
 /// failure let a few bad requests from one client open the circuit of every
-/// worker, and the router then answered 503 to all clients. 408 and 429 still
-/// count: they mean the worker is slow or full.
+/// worker, and the router then answered 503 to all clients. A 429 is the
+/// worker shedding load on purpose: it passes to the client with its
+/// Retry-After, is not retried, and does not count. 408 still counts: the
+/// worker is slow.
 pub fn is_worker_fault(status: StatusCode) -> bool {
     if status.is_success() {
         return false;
     }
     if status.is_client_error() {
-        return matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS);
+        return status == StatusCode::REQUEST_TIMEOUT;
     }
     true
 }
@@ -158,13 +159,14 @@ mod tests {
 
     #[test]
     fn a_client_error_is_not_a_worker_fault() {
-        for code in [400, 401, 403, 404, 413, 422] {
+        for code in [400, 401, 403, 404, 413, 422, 429] {
             assert!(!is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
         }
+        assert!(!is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
         for code in [200, 201, 204] {
             assert!(!is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
         }
-        for code in [408, 429, 500, 502, 503, 504] {
+        for code in [408, 500, 502, 503, 504] {
             assert!(is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
         }
     }
