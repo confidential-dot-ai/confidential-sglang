@@ -11,7 +11,8 @@ It lacked four:
   408) does not count against the regular router's circuit breaker, so a
   few bad requests cannot eject every worker. A 429 (the worker shedding
   load) is also not retried: it reaches the client with the worker's
-  `Retry-After`.
+  `Retry-After`. One exception: a PD pair with several prefills retries a
+  prefill's 429 once on each other prefill first.
 - `private-errors`: ported. PD request errors log fixed `ci_event` names,
   roles and status numbers; no error bodies, body previews, URLs or error
   text. The fork's extra decode-gate preparation path got the same treatment.

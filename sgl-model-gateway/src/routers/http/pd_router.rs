@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -172,6 +172,40 @@ struct PDRequestContext<'a> {
 /// transport failure can't be misattributed to a healthy prefill.
 #[derive(Clone, Copy)]
 struct BreakerOutcomesRecorded;
+
+/// Response extension: the prefill at this URL refused the request with 429
+/// (its admission deadline or queue limit). Another prefill of the pair may
+/// still have room, so the request is retried once there.
+#[derive(Clone)]
+struct PrefillRefused(String);
+
+/// Whether a response is worth another attempt: a retryable status, or a
+/// prefill's 429 while the pair has a prefill that has not refused it yet.
+fn should_retry_pd(res: &Response, refused: &Mutex<Vec<String>>, prefills: usize) -> bool {
+    if is_retryable_status(res.status()) {
+        return true;
+    }
+    res.extensions().get::<PrefillRefused>().is_some()
+        && refused.lock().map_or(false, |r| r.len() < prefills)
+}
+
+/// Candidates without the prefills that already refused this request; all of
+/// them when every candidate has refused.
+fn without_refused(workers: Vec<Arc<dyn Worker>>, refused: &[String]) -> Vec<Arc<dyn Worker>> {
+    if refused.is_empty() {
+        return workers;
+    }
+    let rest: Vec<_> = workers
+        .iter()
+        .filter(|w| !refused.iter().any(|url| url == w.url()))
+        .cloned()
+        .collect();
+    if rest.is_empty() {
+        workers
+    } else {
+        rest
+    }
+}
 
 impl PDRouter {
     fn worker_endpoint_url(worker: &dyn Worker, endpoint: &str) -> String {
@@ -493,15 +527,23 @@ impl PDRouter {
         // Clone request once outside the retry loop, then use Arc to share across attempts
         // This avoids O(retries) clones by sharing the same data
         let shared_request = Arc::new(original_request.clone());
+        // Prefills that refused this request with 429; a retry picks another.
+        let refused: Arc<Mutex<Vec<String>>> = Arc::default();
+        let prefills = self
+            .role_workers(if self.enable_igw { context.model_id } else { None }, false)
+            .len();
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             {
+                let refused = Arc::clone(&refused);
                 move |attempt: u32| {
                     // Clone Arc (cheap reference count increment) instead of cloning the entire request
                     let shared_request = Arc::clone(&shared_request);
                     let context = context.clone();
+                    let refused = Arc::clone(&refused);
                     async move {
                         let request_text = context.request_text.as_deref();
+                        let skip = refused.lock().map(|r| r.clone()).unwrap_or_default();
                         let selected = if self.decode_gate.is_some() {
                             self.select_worker(
                                 request_text,
@@ -509,14 +551,16 @@ impl PDRouter {
                                 context.headers.as_ref(),
                                 false,
                                 None,
+                                &skip,
                             )
                             .await
                             .map(|prefill| (prefill, None))
                         } else {
-                            self.select_pd_pair(
+                            self.select_pd_pair_excluding(
                                 request_text,
                                 context.model_id,
                                 context.headers.as_ref(),
+                                &skip,
                             )
                             .await
                             .map(|(prefill, decode)| (prefill, Some(decode)))
@@ -600,11 +644,16 @@ impl PDRouter {
                             );
                         }
 
+                        if let Some(PrefillRefused(url)) = response.extensions().get() {
+                            if let Ok(mut r) = refused.lock() {
+                                r.push(url.clone());
+                            }
+                        }
                         response
                     }
                 }
             },
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| should_retry_pd(res, &refused, prefills),
             |delay, attempt| {
                 // Layer 3 worker metrics (PD mode uses both prefill and decode workers)
                 Metrics::record_worker_retry(metrics_labels::WORKER_PREFILL, endpoint);
@@ -832,6 +881,7 @@ impl PDRouter {
                         context.headers.as_ref(),
                         true,
                         Some(&prefill),
+                        &[],
                     )
                     .await
                     .map_err(Self::handle_server_selection_error)?,
@@ -1280,11 +1330,22 @@ impl PDRouter {
         model_id: Option<&str>,
         headers: Option<&HeaderMap>,
     ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
+        self.select_pd_pair_excluding(request_text, model_id, headers, &[])
+            .await
+    }
+
+    async fn select_pd_pair_excluding(
+        &self,
+        request_text: Option<&str>,
+        model_id: Option<&str>,
+        headers: Option<&HeaderMap>,
+        refused_prefills: &[String],
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
         let prefill = self
-            .select_worker(request_text, model_id, headers, false, None)
+            .select_worker(request_text, model_id, headers, false, None, refused_prefills)
             .await?;
         let decode = self
-            .select_worker(request_text, model_id, headers, true, Some(&prefill))
+            .select_worker(request_text, model_id, headers, true, Some(&prefill), &[])
             .await?;
         Ok((prefill, decode))
     }
@@ -1296,6 +1357,7 @@ impl PDRouter {
         headers: Option<&HeaderMap>,
         decode: bool,
         paired_prefill: Option<&Arc<dyn Worker>>,
+        refused_prefills: &[String],
     ) -> Result<Arc<dyn Worker>, String> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
@@ -1314,7 +1376,10 @@ impl PDRouter {
                 None => workers,
             }
         } else {
-            pair_prefill_candidates(workers, &self.role_workers(effective_model_id, true))
+            without_refused(
+                pair_prefill_candidates(workers, &self.role_workers(effective_model_id, true)),
+                refused_prefills,
+            )
         };
 
         let (policy, role, label) = if decode {
@@ -1691,7 +1756,7 @@ impl PDRouter {
     async fn process_prefill_response(
         &self,
         prefill_result: Result<reqwest::Response, reqwest::Error>,
-        _prefill_url: &str,
+        prefill_url: &str,
         return_logprob: bool,
     ) -> Result<(StatusCode, Option<bytes::Bytes>), Response> {
         // Check prefill result first - it's critical for disaggregated mode
@@ -1750,11 +1815,16 @@ impl PDRouter {
                 // The prefill engine sheds load (its start deadline or queue
                 // limit): keep the 429 and tell the client when to retry,
                 // instead of reporting our own overload as a 500.
-                StatusCode::TOO_MANY_REQUESTS => error::too_many_requests(
-                    "prefill_busy",
-                    format!("Prefill server busy ({}): {}", prefill_status, error_msg),
-                    PREFILL_BUSY_RETRY_AFTER_SECONDS,
-                ),
+                StatusCode::TOO_MANY_REQUESTS => {
+                    let mut busy = error::too_many_requests(
+                        "prefill_busy",
+                        format!("Prefill server busy ({}): {}", prefill_status, error_msg),
+                        PREFILL_BUSY_RETRY_AFTER_SECONDS,
+                    );
+                    busy.extensions_mut()
+                        .insert(PrefillRefused(prefill_url.to_string()));
+                    busy
+                }
                 StatusCode::SERVICE_UNAVAILABLE => error::service_unavailable(
                     "prefill_unavailable",
                     format!("Prefill server error ({}): {}", prefill_status, error_msg),
