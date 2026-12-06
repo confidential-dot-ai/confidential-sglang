@@ -15,8 +15,10 @@ private_router = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(private_router)
 
 # Logged by the router below the launcher's --log-level warn; the launcher
-# drops it, which is intended (a client going away is not a router event).
-NOT_FORWARDED = {"client_disconnected"}
+# drops them, which is intended: a client going away is not a router event,
+# and a prefill that fails while decode's stream is held is answered with the
+# prefill's status, where that failure is logged.
+NOT_FORWARDED = {"client_disconnected", "decode_stream_held_prefill_failed"}
 
 
 class RouterRecipeTests(unittest.TestCase):
