@@ -211,7 +211,8 @@ class DistPolicyTests(unittest.TestCase):
                 manager = SimpleNamespace(
                     dist_init_addr=None, bootstrap_host=host, bootstrap_port=8999, kv_args=SimpleNamespace(page_size=1),
                     supported_versions=None,
-                    _register_topology_row=lambda url, payload: urls.append(url), **dict.fromkeys(
+                    _register_topology_row=lambda url, payload: urls.append(url),
+                    _registered_attn_tp_cp=lambda: ((0, 0), (0, 0)), **dict.fromkeys(
                         ("attn_tp_size", "attn_tp_rank", "attn_cp_size", "attn_cp_rank", "attn_dp_size",
                          "attn_dp_rank", "pp_size", "pp_rank", "system_dp_size", "system_dp_rank", "local_ip",
                          "rank_port", "kv_cache_dtype_str", "kv_layout", "dsv41_spec_layout", "spec_kv_layout",
