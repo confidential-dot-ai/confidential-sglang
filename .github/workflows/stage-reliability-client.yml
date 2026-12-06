@@ -1,0 +1,50 @@
+# Keep the client code on the reliability-run VM up to date. On a push that
+# changes the load-test client, send that commit's client code to the VM,
+# where it becomes the code of the next new run (code/next). It starts, stops
+# and changes no run: the person who oversees the runs does that with run.sh.
+# The SSH key can run one command on the VM, the one that takes this code.
+name: Stage the reliability client
+
+on:
+  push:
+    branches: [stress/long-run, main]
+    paths:
+      - recipes/deepseek-v41/loadtest/**
+      - .github/workflows/stage-reliability-client.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-reliability-client
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VM_HOST: ${{ vars.RELIABILITY_VM_HOST }}
+      VM_KNOWN_HOSTS: ${{ vars.RELIABILITY_VM_KNOWN_HOSTS }}
+      VM_SSH_KEY: ${{ secrets.RELIABILITY_STAGE_SSH_KEY }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Send the client code of this commit to the VM
+        run: |
+          set -euo pipefail
+          if [ -z "$VM_HOST" ] || [ -z "$VM_KNOWN_HOSTS" ] || [ -z "$VM_SSH_KEY" ]; then
+            echo "::notice::no VM is configured (the run is over): nothing to stage"
+            exit 0
+          fi
+          umask 077
+          keys=$(mktemp -d)
+          printf '%s\n' "$VM_SSH_KEY" > "$keys/key"
+          printf '%s\n' "$VM_KNOWN_HOSTS" > "$keys/known_hosts"
+          git init -q code
+          git -C code -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" \
+            fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C code archive FETCH_HEAD:recipes/deepseek-v41/loadtest |
+            ssh -F /dev/null -i "$keys/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$keys/known_hosts" -o ConnectTimeout=20 "root@$VM_HOST" "${GITHUB_SHA:0:9}" |
+            tee -a "$GITHUB_STEP_SUMMARY"

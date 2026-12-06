@@ -286,3 +286,13 @@ through the router with a placeholder Bearer key (`--known-failures t_n2
 The fault phase ran only against the fake gateway in `test_cluster_stress.py`.
 At 64-256 clients the router queued everything (no 429): its admission cap is
 192 in flight plus a queue of 256, so shedding needs more clients than that.
+
+### The client code on the run's VM
+
+A push to `stress/long-run` (or `main`) that changes this directory sends
+that commit's client code to the VM of the 100B-token run
+(`.github/workflows/stage-reliability-client.yml`). There it becomes the code
+of the next new run. No run starts, stops or changes: the person who oversees
+the runs starts one with `run.sh new <name>` on the VM, and `run.sh status`
+names the staged commit. The workflow does nothing once its repository
+variables are removed.
