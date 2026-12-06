@@ -185,13 +185,20 @@ Mount a CA bundle and pass `--ca-cert` for a private CA, and use
 
 `long_run.py` is for a run measured in tokens, not minutes: replay the realmix
 dataset in a loop at `--replay-concurrency` sessions, with the soak mix at
-`--mix-concurrency` and needle checks every `--needles-every` minutes, until
+`--mix-concurrency` and a round of needle checks (one prompt of each
+`--needle-sizes`) `--needles-every` minutes after the last round ended, until
 `--token-target` prompt + output tokens were served (or `--hours` passed: a run
 that `--hours` stopped short of the target did not pass). A 429 of the replay or
 of a needle is retried (Retry-After, else backoff); the mix does not retry its
-429s. Every 429 is counted, never a failure; every other error is. Each request is appended to `requests.jsonl` as it ends and a
-line of totals goes to `minutes.jsonl` every minute, so a crash loses nothing:
-rerun with the same `--out-dir` and the totals and replay position continue.
+429s. Every 429 is counted, never a failure; every other error is. The run passes
+only when no request failed and the token target was reached; `result.json`
+records both. Each request is appended to `requests.jsonl` as it ends, a line
+of totals goes to `minutes.jsonl` every minute, and both logs are fsynced each
+minute: a crash of the process loses nothing, a crash of the host at most that
+minute. Rerun with the same `--out-dir` and the totals and replay position
+continue from what is on disk. Resuming trusts `requests.jsonl`: do not change
+the dataset, `--token-target` or the flags of a run in progress; start a new
+`--out-dir` instead.
 A run that reached its end exits 0 whether it passed or not (`result.json` says
 which), so `--restart on-failure` resumes only a crashed run. A load that ends
 with an unexpected error crashes the run.
@@ -211,6 +218,10 @@ docker run -d --name long-run --restart on-failure -e STRESS_API_KEY -e LONG_RUN
     -v "$PWD/out:/work" --entrypoint python cluster-stress:REVISION \
     /opt/cluster-stress/long_run.py /opt/cluster-stress/data/oracle-realmix-256-r36-m3-modeled-long25-38k-v3.json \
     --url https://GATEWAY --replay-concurrency 128 --token-target 100e9 --out-dir /work/run1
+    # Per deployment, add:
+    #   --needle-sizes 32000,256000   the sizes must fit the deployment's context (default 32K, 256K, 1M)
+    #   --mix-concurrency 8           replay + mix + 1 needle must stay under the gateway's and the key's limits
+    #   --max-429-retries 30          how often the replay and the needles retry one refused request
 ```
 
 `--needle-sizes` must fit the deployment's context (default 32K, 256K and 1M
