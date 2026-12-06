@@ -188,7 +188,10 @@ dataset in a loop at `--replay-concurrency` sessions, with the soak mix at
 `--mix-concurrency` and a round of needle checks (one prompt of each
 `--needle-sizes`) `--needles-every` minutes after the last round ended, until
 `--token-target` prompt + output tokens were served (or `--hours` passed: a run
-that `--hours` stopped short of the target did not pass). A 429 of the replay or
+that `--hours` stopped short of the target did not pass). `--hours` is 168 (a
+week) by default and counts from the run's first request, restarts included:
+set it above the time that the target needs at the rate you measure (100B
+tokens at 350K tokens/s are 79 hours). A 429 of the replay or
 of a needle is retried (Retry-After, else backoff); the mix does not retry its
 429s. Every 429 is counted, never a failure; every other error is. The run passes
 only when no request failed and the token target was reached; `result.json`
@@ -223,6 +226,9 @@ docker run -d --name long-run --restart on-failure -e STRESS_API_KEY -e LONG_RUN
     #   --needle-sizes 32000,256000   the sizes must fit the deployment's context (default 32K, 256K, 1M)
     #   --mix-concurrency 8           replay + mix + 1 needle must stay under the gateway's and the key's limits
     #   --max-429-retries 30          how often the replay and the needles retry one refused request
+    #   --replay-concurrency N        128 is an example: more sessions than the deployment's limit of requests in
+    #                                 flight add refusals, not tokens. Measure the rate at a few values first
+    #   --hours H                     above the time that the target needs at that rate (default 168)
 ```
 
 `--needle-sizes` must fit the deployment's context (default 32K, 256K and 1M
