@@ -7,8 +7,9 @@ Three loads run together until --token-target tokens were served or --hours pass
            message, so a pass reuses its own prefix but not the last pass's
   mix      the soak mix of traffic.py (streams, cancelled streams, tool calls,
            thinking, sampling parameters, long prompts) at --mix-concurrency
-  needles  a needle prompt of each --needle-sizes every --needles-every
-           minutes (needles.py's prompts), the answer checked; streamed, so
+  needles  a round of one needle prompt of each --needle-sizes (needles.py's
+           prompts), the next round --needles-every minutes after the last
+           one ended, the answer checked; streamed, so
            the time to the first token is logged. A stream does not keep the
            connection busy during the prefill: keep the largest needle's
            prefill under --request-timeout and the path's idle timeouts
@@ -161,9 +162,11 @@ class Run:
         self.window = Window()
         for name in ("requests.jsonl", "minutes.jsonl"):  # a crash can cut the last line: the next starts a new one
             f = self.dir / name
-            if f.exists() and f.stat().st_size and f.read_bytes()[-1:] != b"\n":
-                with open(f, "a") as cut:
-                    cut.write("\n")
+            if f.exists() and f.stat().st_size:
+                with open(f, "rb+") as cut:  # only the last byte: the log of a long run is large
+                    cut.seek(-1, os.SEEK_END)
+                    if cut.read(1) != b"\n":
+                        cut.write(b"\n")
         self.log = open(self.dir / "requests.jsonl", "a", buffering=1)
         self.minutes = open(self.dir / "minutes.jsonl", "a", buffering=1)
         for d in (self.dir, self.dir.parent):  # the new files' and the directory's own entries, to the disk
@@ -415,6 +418,8 @@ async def needle_check(run, session, target, seed):
 
 async def needles_worker(run, session):
     args, n = run.args, 0
+    if run.stopping:  # a finished run that is started again sends nothing, no calibration either
+        return
     if not args.needle_tokens_per_sentence:  # 0: measured on the served tokenizer, as needles.py
         args.needle_tokens_per_sentence = await needles.calibrate(session, args)
     while not run.stopping:
@@ -529,7 +534,7 @@ def parser():
         default=["min_p"],
         help="sampling parameters the deployment rejects, left out of the mix (min_p with DSpark)",
     )
-    p.add_argument("--needles-every", type=float, default=60, help="minutes between needle checks (0 = none)")
+    p.add_argument("--needles-every", type=float, default=60, help="minutes from the end of a needle round to the next (0 = none)")
     p.add_argument("--needle-sizes", type=lambda t: [int(x) for x in t.split(",") if x],
                    default=[32000, 256000, 1000000], help="prompt tokens of each needle check (inside the context)")
     p.add_argument("--needle-tokens-per-sentence", type=float, default=needles.DSV41_TOKENS_PER_SENTENCE,

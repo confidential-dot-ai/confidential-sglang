@@ -211,5 +211,20 @@ class LongRunTest(unittest.TestCase):
         self.assertIn("realmix datasets only", r.stderr)
 
 
+
+class FinishedRunTest(unittest.TestCase):
+    def test_a_finished_run_that_is_started_again_does_not_calibrate_the_needles(self):
+        import asyncio
+        import types
+        from unittest import mock
+
+        import long_run
+
+        run = types.SimpleNamespace(args=types.SimpleNamespace(needle_tokens_per_sentence=0), stopping=True)
+        with mock.patch.object(long_run.needles, "calibrate", side_effect=AssertionError("a request was sent")):
+            asyncio.run(long_run.needles_worker(run, None))
+        self.assertEqual(run.args.needle_tokens_per_sentence, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
