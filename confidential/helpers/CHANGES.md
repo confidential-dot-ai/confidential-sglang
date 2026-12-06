@@ -226,3 +226,15 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   changed `srt/disaggregation/decode.py`; the decode bootstrap edit still
   applies once, and its pin moved to `578ae510…6b6ad67e`. No other pinned
   file (http, media, dist) changed.
+
+## Upstream merge to 6c383e7e85 (2026-12-06)
+
+- `harden_dist.py`: upstream #53826 (typed PD control messages) changed
+  `srt/disaggregation/common/conn.py` and `decode.py`, and #55518 (pushed
+  counts in /v1/loads) changed `srt/entrypoints/engine.py` (shm unlink only).
+  The conn and decode bootstrap edits and the engine listener guard still
+  apply once; no new listener or network argument. Pins moved for engine,
+  decode and conn.
+- `harden_http.py`: #55518 added only a shm unlink to
+  `srt/entrypoints/http_server.py`; no new route. `http` pin moved.
+- `harden_media.py`: no pinned media file changed.

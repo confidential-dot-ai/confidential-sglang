@@ -18,11 +18,11 @@ from pathlib import Path
 # line, merged with upstream 5726ab3906); every file of a tree must match.
 FORK_HASHES = {
     "bootstrap": "4952d435285c582c016ea95a8805f439af43fbb4c0a17a7628cb10c48cba5d69",
-    "engine": "7abb16b877a3067dd0b560f448357f43e1e3c09d659862e9d441f17f91275d76",
+    "engine": "dfe0cd67ce4a3400ee5c261690ac0858807f029a3343e2bbae62a99b01663db8",
     "network": "0e581c6832ec426cf2724dd7f4bb756edafb051c454f39fbe12dcd410fda26c4",
     "disagg_service": "7a68022ee990f4f897e6c6b3a8501938d4f0b1f43e4becf772d9d0d32a5c5978",
-    "decode": "578ae510f57fd9afa60cccc6e3090afbbdaec67fcefbe851a62ffaa49b6ad67e",
-    "conn": "a359f0ddf899df2ac49769d6d5ffa6210a4328978ece302038f306002cc28c13",
+    "decode": "6f479bc365452320fb9876a01d32b316082bc0eb5e01f2e2b642446fae98dbaa",
+    "conn": "864c0f281ff4b85c7cc1a423212815e2a5ef38c241a3d8a5267e9e19b92bccd9",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
 PATHS = {"bootstrap": "srt/distributed/bootstrap.py", "engine": "srt/entrypoints/engine.py",
