@@ -186,13 +186,15 @@ Mount a CA bundle and pass `--ca-cert` for a private CA, and use
 `long_run.py` is for a run measured in tokens, not minutes: replay the realmix
 dataset in a loop at `--replay-concurrency` sessions, with the soak mix at
 `--mix-concurrency` and needle checks every `--needles-every` minutes, until
-`--token-target` prompt + output tokens were served (or `--hours` passed). A
-429 is retried (Retry-After, else backoff) and counted, never a failure; every
-other error is. Each request is appended to `requests.jsonl` as it ends and a
+`--token-target` prompt + output tokens were served (or `--hours` passed: a run
+that `--hours` stopped short of the target did not pass). A 429 of the replay or
+of a needle is retried (Retry-After, else backoff); the mix does not retry its
+429s. Every 429 is counted, never a failure; every other error is. Each request is appended to `requests.jsonl` as it ends and a
 line of totals goes to `minutes.jsonl` every minute, so a crash loses nothing:
 rerun with the same `--out-dir` and the totals and replay position continue.
 A run that reached its end exits 0 whether it passed or not (`result.json` says
-which), so `--restart on-failure` resumes only a crashed run.
+which), so `--restart on-failure` resumes only a crashed run. A load that ends
+with an unexpected error crashes the run.
 The needle prompts are streamed, so each logs its time to the first token. Nothing
 is known to send bytes during a prefill, so size the largest needle so that its
 prefill under load ends well inside `--request-timeout` (1800 s) and the idle

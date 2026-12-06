@@ -51,7 +51,7 @@ class LongRunTest(unittest.TestCase):
 
     def setUp(self):
         self.fake.capacity, self.fake.wrong_needles, self.fake.down_until = 1000, False, 0.0
-        self.fake.no_usage = False
+        self.fake.no_usage, self.fake.needle_preamble = False, ""
         self.fake.over_capacity_status = 429
         self.tmp = tempfile.mkdtemp()
         self.dataset = os.path.join(self.tmp, "realmix.json")
@@ -157,6 +157,43 @@ class LongRunTest(unittest.TestCase):
         self.assertEqual(total["ok_without_usage"], len(ok))
         self.assertEqual((total["tokens"], total["failures"]), (0, 0))
         self.assertIn("answers without usage", r.stdout)
+
+    def test_a_needle_answer_with_a_long_preamble_passes(self):
+        self.fake.needle_preamble = "The secret vault access code mentioned in the text above is, I believe, "
+        r = self.run_tool("--mix-concurrency", "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        needle_rows = [row for row in self.rows() if row["src"] == "needles"]
+        self.assertTrue(needle_rows and all(row["cls"] == "ok" for row in needle_rows), needle_rows[:2])
+
+    def test_a_load_that_crashes_ends_the_run_with_an_error(self):
+        with open(self.dataset) as f:
+            data = json.load(f)
+        data["conversations"] = [[{"not": "a step"}]]
+        with open(self.dataset, "w") as f:
+            json.dump(data, f)
+        r = self.run_tool("--mix-concurrency", "0", "--needles-every", "0", "--hours", str(20 / 3600), target=10**9)
+        self.assertNotEqual(r.returncode, 0, "a crashed load must not end as a finished run")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "result.json")))
+
+    def test_no_load_at_all_is_refused(self):
+        r = self.run_tool("--replay-concurrency", "0", "--mix-concurrency", "0", "--needles-every", "0")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no load", r.stderr)
+
+    def test_a_line_cut_by_a_crash_does_not_spoil_the_next(self):
+        self.assertEqual(self.run_tool(target=1500).returncode, 0)
+        path = os.path.join(self.out, "requests.jsonl")
+        n = len(self.rows())
+        with open(path, "a") as f:
+            f.write('{"t": 1, "src": "repl')
+        self.assertEqual(self.run_tool(target=40000).returncode, 0)
+        with open(path) as f:
+            lines = f.read().splitlines()
+        good = [line for line in lines if line.endswith("}")]
+        self.assertGreater(len(good), n)
+        self.assertEqual(len(lines) - len(good), 1, "only the cut line is lost")
+        for line in good:
+            json.loads(line)
 
     def test_a_restart_after_the_end_sends_nothing(self):
         self.assertEqual(self.run_tool(target=1500).returncode, 0)
