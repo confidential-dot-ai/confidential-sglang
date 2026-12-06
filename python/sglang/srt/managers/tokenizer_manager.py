@@ -66,7 +66,7 @@ from sglang.srt.beam_search.output import (
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_size_to_dp_size,
@@ -115,6 +115,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    PrefillAdmittedReq,
     RequestOutputStats,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
@@ -983,6 +984,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
+                (PrefillAdmittedReq, self._handle_prefill_admitted),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
@@ -1059,7 +1061,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
-                    _mark_validated(obj)
+                    if not self._waits_for_admission(obj):
+                        _mark_validated(obj)
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
@@ -3930,6 +3933,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         await asyncio.sleep(max(0.0, hold_until - time.monotonic()))
         exit_process(ced_pair_stop.EXIT_PAIR_LOST)
         return True
+
+    def _waits_for_admission(self, obj) -> bool:
+        """confidential-sglang: whether `obj`'s stream may answer 200 only once
+        the scheduler admitted it (PrefillAdmittedReq), on a PD prefill that
+        refuses requests (429). The server's own warmup is never judged."""
+        return (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() > 0
+            and isinstance(obj, GenerateReqInput)
+            and obj.bootstrap_host != FAKE_BOOTSTRAP_HOST
+        )
+
+    def _handle_prefill_admitted(self, recv_obj: PrefillAdmittedReq):
+        state = self.rid_to_state.get(recv_obj.rid)
+        if state is not None:
+            _mark_validated(state.obj)
 
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):

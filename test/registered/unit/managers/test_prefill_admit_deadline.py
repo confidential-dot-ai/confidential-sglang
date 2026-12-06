@@ -4,6 +4,7 @@
 is driven directly on a stand-in scheduler: no model, no GPU.
 """
 
+import asyncio
 import time
 import unittest
 from array import array
@@ -11,7 +12,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from unittest import mock
 
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -20,6 +21,16 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation import prefill as disagg_prefill
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.entrypoints.openai.serving_base import (
+    prefetch_first_chunk,
+    validation_event,
+)
+from sglang.srt.managers.io_struct import (
+    GenerateReqInput,
+    PrefillAdmittedReq,
+    msgpack_decode,
+    msgpack_encode,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import (
     Scheduler,
@@ -33,6 +44,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -62,10 +74,21 @@ class _Sched(SimpleNamespace):
     _prefill_admit_rate = Scheduler._prefill_admit_rate
     _prefill_admit_aborts = Scheduler._prefill_admit_aborts
     _prefill_admit_next_pass = Scheduler._prefill_admit_next_pass
+    _prefill_admit_notify = Scheduler._prefill_admit_notify
+
+
+class _ToTokenizer:
+    def __init__(self):
+        self.sent = []
+
+    def send_output(self, output, recv_obj=None):
+        self.sent.append(output)
 
 
 def _sched(bootstrap=(), waiting=(), chunked=None, counter=0, policy="fcfs"):
     return _Sched(
+        rust_server=None,
+        ipc_channels=SimpleNamespace(send_to_tokenizer=_ToTokenizer()),
         schedule_policy=policy,
         chunked_prefill_size=12288,
         page_size=64,
@@ -130,6 +153,20 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         # A refused request is not refused twice, and adds nothing ahead.
         d = _req("d", 50_000, now + 0.003)
         self.assertEqual(_poll(_sched(bootstrap=[a, b, c], waiting=[d])), [])
+
+    def test_admitted_requests_are_reported_once_and_refused_ones_never(self):
+        now = time.perf_counter()
+        a, b, c = (
+            _req("a", 200_000, now),
+            _req("b", 200_000, now + 0.001),
+            _req("c", 10_000, now + 0.002),
+        )
+        s = _sched(bootstrap=[a, b, c])
+        _poll(s)
+        _poll(s)
+        sent = s.ipc_channels.send_to_tokenizer.sent
+        self.assertTrue(all(isinstance(m, PrefillAdmittedReq) for m in sent))
+        self.assertEqual([m.rid for m in sent], ["a", "c"])
 
     def test_rate_scale_slows_the_estimate(self):
         # 10K tok/s halved: the second 100K prompt ends at 40 s + margin, past 30 s.
@@ -435,6 +472,62 @@ class TestPrefillAdmitDeadline(CustomTestCase):
         s.processed_tokens_counter = 200_000
         _poll(s)
         self.assertAlmostEqual(s._admit_rate_state["rate"], 50_000, delta=500)
+
+
+class _TokenizerSide(SimpleNamespace):
+    _waits_for_admission = TokenizerManager._waits_for_admission
+    _handle_prefill_admitted = TokenizerManager._handle_prefill_admitted
+
+
+class TestStreamWaitsForAdmission(CustomTestCase):
+    """A PD prefill stream answers HTTP 200 only after admission, so a 429
+    never follows a 200 (it would only end the stream)."""
+
+    def test_admitted_message_survives_ipc(self):
+        sent = PrefillAdmittedReq(rid="r1", http_worker_ipc="ipc://w")
+        got = msgpack_decode(msgpack_encode(sent))
+        self.assertIsInstance(got, PrefillAdmittedReq)
+        self.assertEqual((got.rid, got.http_worker_ipc), ("r1", "ipc://w"))
+
+    def test_only_judged_requests_wait(self):
+        prefill = _TokenizerSide(disaggregation_mode=DisaggregationMode.PREFILL)
+        decode = _TokenizerSide(disaggregation_mode=DisaggregationMode.DECODE)
+        real = GenerateReqInput(text="x", bootstrap_host="10.0.0.1")
+        warmup = GenerateReqInput(text="x", bootstrap_host=FAKE_BOOTSTRAP_HOST)
+        self.assertFalse(prefill._waits_for_admission(real))  # admission off by default
+        with envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.override(30.0):
+            self.assertTrue(prefill._waits_for_admission(real))
+            self.assertFalse(prefill._waits_for_admission(warmup))
+            self.assertFalse(decode._waits_for_admission(real))
+
+    def test_admission_releases_the_stream(self):
+        async def scenario():
+            obj = SimpleNamespace()
+            validated = validation_event(obj)
+            tm = _TokenizerSide(rid_to_state={"r1": SimpleNamespace(obj=obj)})
+
+            async def gen():
+                await asyncio.sleep(5)
+                yield "first token"
+
+            loop = asyncio.get_running_loop()
+            loop.call_later(
+                0.3, tm._handle_prefill_admitted, PrefillAdmittedReq(rid="r1")
+            )
+            t0 = loop.time()
+            first = await prefetch_first_chunk(
+                gen(), wait_s=0.05, validated=validated, validated_wait_s=10
+            )
+            waited = loop.time() - t0
+            first.cancel()
+            tm._handle_prefill_admitted(PrefillAdmittedReq(rid="gone"))
+            return validated.is_set(), waited
+
+        is_set, waited = asyncio.run(scenario())
+        self.assertTrue(is_set)
+        # Not before admission (0.3 s), then the usual keep-alive wait.
+        self.assertGreaterEqual(waited, 0.3)
+        self.assertLess(waited, 2.0)
 
 
 if __name__ == "__main__":

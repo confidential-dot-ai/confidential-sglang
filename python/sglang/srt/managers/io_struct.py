@@ -2454,6 +2454,11 @@ class AbortReq(BaseReq, kw_only=True):
         return self.abort_all or rid.startswith(self.rid)
 
 
+class PrefillAdmittedReq(BaseReq, kw_only=True):
+    """confidential-sglang: scheduler-to-tokenizer, a PD prefill admitted request
+    `rid` (see Scheduler._prefill_admit_aborts); its stream may now answer 200."""
+
+
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):
     """Tokenizer-to-scheduler failure for one EPD encoder dispatch."""
 
