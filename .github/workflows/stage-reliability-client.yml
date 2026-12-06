@@ -7,7 +7,7 @@ name: Stage the reliability client
 
 on:
   push:
-    branches: [stress/long-run, main]
+    branches: [stress/long-run, main, ci/stage-reliability-client]
     paths:
       - recipes/deepseek-v41/loadtest/**
       - .github/workflows/stage-reliability-client.yml
