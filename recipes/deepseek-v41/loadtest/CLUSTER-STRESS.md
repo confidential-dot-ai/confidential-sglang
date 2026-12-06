@@ -193,6 +193,12 @@ line of totals goes to `minutes.jsonl` every minute, so a crash loses nothing:
 rerun with the same `--out-dir` and the totals and replay position continue.
 A run that reached its end exits 0 whether it passed or not (`result.json` says
 which), so `--restart on-failure` resumes only a crashed run.
+The needle prompts are streamed, so each logs its time to the first token. Nothing
+is known to send bytes during a prefill, so size the largest needle so that its
+prefill under load ends well inside `--request-timeout` (1800 s) and the idle
+timeouts of the path. A replay or needle answer that ended well but
+reported no usage adds no tokens: `ok_without_usage` in the totals counts them
+(not the mix, which cancels streams on purpose).
 With `LONG_RUN_WEBHOOK` set to a Slack incoming webhook, it posts on start, on
 the first failure (time, class, status, request id), every `--alert-every`
 minutes while failures continue, when nothing succeeded for `--stall-minutes`,
