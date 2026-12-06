@@ -524,7 +524,7 @@ def parser():
     p.add_argument("--name", default="long-run", help="names the run in alerts and in the replay's salt")
     p.add_argument("--out-dir", default="long-run")
     p.add_argument("--token-target", type=float, default=100e9, help="stop after this many prompt + output tokens")
-    p.add_argument("--hours", type=float, default=168, help="stop this long after the run's first request, target reached or not (a run stopped short did not pass)")
+    p.add_argument("--hours", type=float, default=168, help="stop this long after the first request; short of the target = not passed")
     p.add_argument("--replay-concurrency", type=int, default=128)
     p.add_argument("--mix-concurrency", type=int, default=8)
     p.add_argument("--max-prompt-tokens", type=int, default=80000, help="largest long prompt in the mix")
