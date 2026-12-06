@@ -13,8 +13,9 @@ Three loads run together until --token-target tokens were served or --hours pass
            connection busy during the prefill: keep the largest needle's
            prefill under --request-timeout and the path's idle timeouts
 
-A 429 is not a failure: the replay waits (Retry-After, else backoff) and
-retries, up to --max-429-retries; every 429 is counted. A failure is any other
+A 429 is not a failure: the replay and the needles wait (Retry-After, else
+backoff) and retry, up to --max-429-retries; the mix counts its 429s and does
+not retry them (as soak.py). Every 429 is counted. A failure is any other
 non-200, a dropped connection, a timeout, an error inside a 200 stream, a
 malformed answer or a failed needle check.
 
@@ -158,6 +159,11 @@ class Run:
         self.resumed = self.totals.requests > 0
         self.next_session = self.totals.max_session + 1
         self.window = Window()
+        for name in ("requests.jsonl", "minutes.jsonl"):  # a crash can cut the last line: the next starts a new one
+            f = self.dir / name
+            if f.exists() and f.stat().st_size and f.read_bytes()[-1:] != b"\n":
+                with open(f, "a") as cut:
+                    cut.write("\n")
         self.log = open(self.dir / "requests.jsonl", "a", buffering=1)
         self.minutes = open(self.dir / "minutes.jsonl", "a", buffering=1)
         for d in (self.dir, self.dir.parent):  # the new files' and the directory's own entries, to the disk
@@ -295,7 +301,7 @@ async def read_stream(resp, row, t0):
         if row["ttft"] is None and any((c.get("delta") or {}).get(k) for c in chunk.get("choices", [])
                                        for k in ("content", "reasoning_content", "tool_calls")):  # not a role-only delta
             row["ttft"] = round(time.time() - t0, 3)
-        if "text" in row and len(row["text"]) < 400:  # only the caller that checks the answer keeps it
+        if "text" in row and len(row["text"]) < 4000:  # only the caller that checks the answer keeps it
             row["text"] += "".join((c.get("delta") or {}).get("content") or "" for c in chunk.get("choices", []))
     row["cls"] = "conn"
     return "stream closed before [DONE]"
@@ -319,6 +325,7 @@ async def post(session, args, body, row):
 
     t0, answer, payload = time.time(), None, json.dumps(endpoint.with_thinking(args, body))
     for attempt in range(args.max_429_retries + 1):
+        sent = time.time()  # ttft is of the attempt that was accepted, without the waits after a 429
         try:
             async with session.post(args.url + "/v1/chat/completions", data=payload) as resp:
                 row["status"], row["request_id"] = resp.status, resp.headers.get("x-request-id")
@@ -330,7 +337,7 @@ async def post(session, args, body, row):
                 if resp.status != 200:
                     row["cls"], row["err"] = traffic._status_class(resp.status), (await resp.text())[:200]
                 elif body.get("stream"):
-                    row["err"] = await read_stream(resp, row, t0)
+                    row["err"] = await read_stream(resp, row, sent)
                 else:
                     answer = json.loads(await resp.text())
                     take_usage(row, answer["usage"])
@@ -383,6 +390,7 @@ async def mix_worker(run, session, rnd):
     url = args.url + "/v1/chat/completions"
     while not run.stopping:
         kind, stream, body = traffic.mixed(rnd, args.max_prompt_tokens, samplers)
+        body = endpoint.with_thinking(args, body)
         r = await traffic.send(session, url, args.model, kind, stream, body, rnd, time.time(), args.request_timeout)
         run.record({"src": "mix", "kind": kind, "cls": r["cls"], "status": r["status"], "ttft": r["ttft"],
                     "latency": r["lat"], "prompt_tokens": r.get("ptoks"), "completion_tokens": r["ctoks"],
@@ -399,14 +407,16 @@ async def needle_check(run, session, target, seed):
             "temperature": 0.0, "stream": True, "stream_options": {"include_usage": True}}
     row = new_row("needles", f"needle_{target // 1000}k", seed=seed, text="")
     await post(session, args, body, row)
-    text = row.pop("text")[:40]  # a right answer is not logged; a wrong one's start is, in err
+    text = row.pop("text")  # a right answer is not logged; a wrong one's start is, in err
     if row["cls"] == "ok" and code not in text:
-        row["cls"], row["err"] = "bad", f"needle missed: expected {code}, answered {text!r}"
+        row["cls"], row["err"] = "bad", f"needle missed: expected {code}, answered {text[:40]!r}"
     run.record(row)
 
 
 async def needles_worker(run, session):
     args, n = run.args, 0
+    if not args.needle_tokens_per_sentence:  # 0: measured on the served tokenizer, as needles.py
+        args.needle_tokens_per_sentence = await needles.calibrate(session, args)
     while not run.stopping:
         for target in args.needle_sizes:
             if run.stopping:
@@ -429,6 +439,14 @@ async def ticker(run, started):
         run.periodic_alerts()
         if time.time() - (run.totals.first_t or started) >= 3600 * run.args.hours:
             run.stop(f"{run.args.hours} h passed")
+
+
+def crashed(tasks):
+    """Raise the error of a load or of the ticker that ended with one: the run then exits non-zero, so a
+    restart policy of on-failure resumes it, and a run with a dead load cannot pass."""
+    for task in tasks:
+        if task.done() and not task.cancelled() and task.exception():
+            raise task.exception()
 
 
 def load_convs(path):
@@ -459,15 +477,21 @@ async def main_async(args):
         workers += [mix_worker(run, session, random.Random(rnd.random())) for _ in range(args.mix_concurrency)]
         if args.needles_every:
             workers.append(needles_worker(run, session))
+        if not workers:
+            raise SystemExit("no load: every concurrency and --needles-every is 0")
         tasks = [asyncio.create_task(w) for w in workers]
         tick = asyncio.create_task(ticker(run, started))
-        while not run.stopping:
-            await asyncio.sleep(1)
-        _, pending = await asyncio.wait(tasks, timeout=args.drain_seconds)
-        for p in pending:
-            p.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        await tick
+        try:
+            while not run.stopping:
+                await asyncio.sleep(1)
+                crashed(tasks + [tick])
+            _, pending = await asyncio.wait(tasks, timeout=args.drain_seconds)
+            crashed(tasks)
+            await tick
+        finally:  # a crash of one load ends the others too
+            for p in tasks + [tick]:
+                p.cancel()
+            await asyncio.gather(*tasks, tick, return_exceptions=True)
     if run.window.rows:
         run.write_minute(started)  # the requests that ended while draining
     return finish(run)
@@ -508,7 +532,8 @@ def parser():
     p.add_argument("--needles-every", type=float, default=60, help="minutes between needle checks (0 = none)")
     p.add_argument("--needle-sizes", type=lambda t: [int(x) for x in t.split(",") if x],
                    default=[32000, 256000, 1000000], help="prompt tokens of each needle check (inside the context)")
-    p.add_argument("--needle-tokens-per-sentence", type=float, default=needles.DSV41_TOKENS_PER_SENTENCE)
+    p.add_argument("--needle-tokens-per-sentence", type=float, default=needles.DSV41_TOKENS_PER_SENTENCE,
+                   help="default: DeepSeek-V4.1's; 0 measures it on the served tokenizer (other models)")
     p.add_argument("--max-429-retries", type=int, default=30)
     p.add_argument("--request-timeout", type=float, default=1800)
     p.add_argument("--drain-seconds", type=float, default=120, help="wait for requests in flight when stopping")
