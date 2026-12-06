@@ -181,6 +181,60 @@ docker run --rm -e STRESS_API_KEY -e PROM_TOKEN -v "$PWD/out:/work" \
 Mount a CA bundle and pass `--ca-cert` for a private CA, and use
 `--network host` when the endpoint is on the machine running the container.
 
+## Long run (days, to a token target)
+
+`long_run.py` is for a run measured in tokens, not minutes: replay the realmix
+dataset in a loop at `--replay-concurrency` sessions, with the soak mix at
+`--mix-concurrency` and a round of needle checks (one prompt of each
+`--needle-sizes`) `--needles-every` minutes after the last round ended, until
+`--token-target` prompt + output tokens were served (or `--hours` passed: a run
+that `--hours` stopped short of the target did not pass). `--hours` is 168 (a
+week) by default and counts from the run's first request, restarts included:
+set it above the time that the target needs at the rate you measure (100B
+tokens at 350K tokens/s are 79 hours). A 429 of the replay or
+of a needle is retried (Retry-After, else backoff); the mix does not retry its
+429s. Every 429 is counted, never a failure; every other error is. The run passes
+only when no request failed and the token target was reached; `result.json`
+records both. Each request is appended to `requests.jsonl` as it ends, a line
+of totals goes to `minutes.jsonl` every `--report-every` seconds (a minute by
+default), and both logs are fsynced then: a crash of the process loses at most
+the line it was writing, a crash of the host what came after the last fsync
+that worked. Rerun with the same `--out-dir` and the totals and replay position
+continue from what is on disk. Resuming trusts `requests.jsonl`: do not change
+the dataset, `--token-target` or the flags of a run in progress; start a new
+`--out-dir` instead.
+A run that reached its end exits 0 whether it passed or not (`result.json` says
+which), so `--restart on-failure` resumes only a crashed run. A load that ends
+with an unexpected error crashes the run.
+The needle prompts are streamed, so each logs its time to the first token. Nothing
+is known to send bytes during a prefill, so size the largest needle so that its
+prefill under load ends well inside `--request-timeout` (1800 s) and the idle
+timeouts of the path. A replay or needle answer that ended well but
+reported no usage adds no tokens: `ok_without_usage` in the totals counts them
+(not the mix, which cancels streams on purpose).
+With `LONG_RUN_WEBHOOK` set to a Slack incoming webhook, it posts on start, on
+the first failure (time, class, status, request id), every `--alert-every`
+minutes while failures continue, when nothing succeeded for `--stall-minutes`,
+and at the end.
+
+```sh
+docker run -d --name long-run --restart on-failure -e STRESS_API_KEY -e LONG_RUN_WEBHOOK \
+    -v "$PWD/out:/work" --entrypoint python cluster-stress:REVISION \
+    /opt/cluster-stress/long_run.py /opt/cluster-stress/data/oracle-realmix-256-r36-m3-modeled-long25-38k-v3.json \
+    --url https://GATEWAY --replay-concurrency 128 --token-target 100e9 --out-dir /work/run1
+    # Per deployment, add:
+    #   --needle-sizes 32000,256000   the sizes must fit the deployment's context (default 32K, 256K, 1M)
+    #   --mix-concurrency 8           replay + mix + 1 needle must stay under the gateway's and the key's limits
+    #   --max-429-retries 30          how often the replay and the needles retry one refused request
+    #   --replay-concurrency N        128 is an example: more sessions than the deployment's limit of requests in
+    #                                 flight add refusals, not tokens. Measure the rate at a few values first
+    #   --hours H                     above the time that the target needs at that rate (default 168)
+```
+
+`--needle-sizes` must fit the deployment's context (default 32K, 256K and 1M
+tokens). The run's concurrency must stay under the API key's own limit, or the
+key's 429s are counted as load.
+
 ## Choices to make per deployment
 
 - **Load bands.** Without Oracle decoding (production workers do not run
