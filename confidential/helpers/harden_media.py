@@ -16,20 +16,32 @@ from pathlib import Path
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
 SOURCE_HASHES = {
-    "srt/multimodal/media_io.py": "b06fba99a205a411a300128fde46f37781bef49e6c386f92e804428ddfdbd596",
-    "srt/utils/video_decoder.py": "c82ee85f5cc3848210b5b12716c2dba58bcdbd1bce3a64b8e7f5cb9b71dad8c3",
-    "srt/multimodal/cache/identity.py": "d2518920b868f3710c1b31e54ba412468d0776870449d5dbc3712e319a73bbd6",
-    "srt/multimodal/processors/mimo_v2.py": "f3376ab506033642836b5e26bbf39e56f9073b8b105aa3774039f36efab720a8",
-    "srt/multimodal/processors/mimo_audio.py": "4c918fafa55b1d85694e9e4ce3e1f4ab113b5357b24e2c00e54daa65b7ee0b4d",
-    "srt/multimodal/processors/moss_vl.py": "5a4b778a36117505b0cb0a6e987b81f63c6727a33554d1c99fad68a64dabd7d9",
-    "srt/multimodal/processors/inkling.py": "da4eda70b46ba960b7975af3f80663b4957bc98a3da0f07eb91ec226608a0343",
-    "srt/multimodal/inkling/image_processing.py": "416e805d66ae0a2a4ff69a18f8f1cf3ef7b8052b4369609425ebcf3df1cf9029",
-    "srt/multimodal/inkling/feature_extraction.py": "57a1873f449cb5ef4518fc39ddb9b6d37313a15237896585f348fc7bc090aebc",
-    "srt/multimodal/audio_from_video.py": "caaad30b5339ea5508a5a0a1ac688520b24a1d989f106a04d66d2b5cbfaebe77",
-    "srt/multimodal/processors/transformers_auto.py": "39fb6bdbae761663db96ad7ec8ad2c802723aab031408c13dc5789e550103929",
-    "srt/multimodal/processors/bailing_mm.py": "c1fa80e0c093b14ab7094bf58e0db85cb463858bc0fca44729a9384f2965af70",
+    "srt/multimodal/media_io.py": "98d968b03537f1bcdb2734e99bb836e0e5b04be1dd0b62ee44439eda297ce3ca",
+    "srt/utils/video_decoder.py": "48f3318c2e84371c26ff75d5c6f0468a6243fb01259377bf77a2b832f3b2edf5",
+    "srt/multimodal/cache/identity.py": "2210bf5df04cbd2763a795cc676c2d30e13ff3652591d5845fbbce1f1f662d93",
+    "srt/multimodal/processors/mimo_v2.py":
+        "2a77c09cbe079c1ddaa8e4547e0e15ba42a9c0bad069bf69db7e57a2901c534a",
+    "srt/multimodal/processors/mimo_audio.py":
+        "a5b82934dd6d1e37aae71c85d533107cdd05bd6a4dd8486bf483bcbc4a86b281",
+    "srt/multimodal/processors/moss_vl.py":
+        "b6a1449e2c8ee12d98288b061600d49b3b00a242e93036e7a44ad032de2e6e91",
+    "srt/multimodal/processors/inkling.py":
+        "b1dc705d653be39c85feac3a8aa2590124338e518b889f775c2c4eef870b6069",
+    "srt/multimodal/inkling/image_processing.py":
+        "b7146ff5667b4ca61684c48e54c75ee4436ce75086b49c2c15868dfb77bb264f",
+    "srt/multimodal/inkling/feature_extraction.py":
+        "51bd74ba735aeb493be8f66eb917c69c1b3c10c8a16a021bb37aec7a9ce7ea74",
+    "srt/multimodal/audio_from_video.py": "885a7093a4abe7dca3e80689ee4cc48014ed9a446839fdfc0b9444eab0e8daf3",
+    "srt/multimodal/processors/transformers_auto.py":
+        "af4fec22d171362b3aae97089af4f5d93c1699f6c7fc98d71a29083c0cc38371",
+    "srt/multimodal/processors/bailing_mm.py":
+        "c1fa80e0c093b14ab7094bf58e0db85cb463858bc0fca44729a9384f2965af70",
     "srt/multimodal/processors/dots_note_omni_video_core/preprocess.py":
         "63c70d1cf7ea1e73a1070934c01a07bc59898dcbf1a2c49554b4273747336143",
+    "srt/multimodal/inkling2/image_processing.py":
+        "98840bba1aa282dca28063e4ed206656323fb542ede5bf7f01a4df0c863b0a3b",
+    "srt/multimodal/inkling2/processor.py":
+        "82fc470b656addb5baa313bbac970da944b93421067cd5a7ff856dc1d2124a25",
 }
 
 INLINE_ONLY = "Media URLs and paths are not supported; send media inline as a data: URL or base64"
@@ -37,8 +49,10 @@ INLINE_ONLY = "Media URLs and paths are not supported; send media inline as a da
 # Whole definitions replaced by qualified name.
 DEFINITIONS = {
     "srt/multimodal/media_io.py": {
-        "_assert_media_url_allowed": f'''\
-def _assert_media_url_allowed(url: str) -> None:
+        # Upstream #51738 checks client URLs here (validate_remote_media_url and
+        # every redirect of open_remote_media call it).
+        "check_remote_media_url": f'''\
+def check_remote_media_url(url: str) -> str:
     raise ValueError({INLINE_ONLY!r})
 ''',
         "download_remote_media": f'''\
@@ -48,6 +62,34 @@ def download_remote_media(url: str, timeout: float) -> bytes:
         "get_mm_http_session": f'''\
 def get_mm_http_session() -> requests.Session:
     raise ValueError({INLINE_ONLY!r})
+''',
+        # Upstream's remote fetch and its local-file allowlist (#51738): no URL is
+        # fetched and no caller-named path is opened, whatever the server flags.
+        "open_remote_media": f'''\
+@contextmanager
+def open_remote_media(url: str, timeout: float):
+    raise ValueError({INLINE_ONLY!r})
+    yield
+''',
+        "_open_local_media_file": f'''\
+def _open_local_media_file(path: str) -> BinaryIO:
+    raise ValueError({INLINE_ONLY!r})
+''',
+        "check_local_media_file": f'''\
+def check_local_media_file(path: str) -> str:
+    raise ValueError({INLINE_ONLY!r})
+''',
+        "local_media_decoder_source": f'''\
+def local_media_decoder_source(path: str) -> Union[str, bytes]:
+    raise ValueError({INLINE_ONLY!r})
+''',
+        "read_local_media_file": f'''\
+def read_local_media_file(path: str) -> bytes:
+    raise ValueError({INLINE_ONLY!r})
+''',
+        "is_local_media_path": '''\
+def is_local_media_path(value: str) -> bool:
+    return False
 ''',
         "load_image": '''\
 def load_image(
@@ -61,6 +103,8 @@ def load_image(
         image = _fully_load_pil_image(image_file)
         return image, (image.width, image.height)
     if isinstance(image_file, (bytes, str)):
+        if isinstance(image_file, bytes):
+            charge_media_buffer(image_file)
         image_bytes = inline_media_bytes(image_file)
         return _load_image(image_bytes=image_bytes, gpu_image_decode=gpu_image_decode), None
     raise ValueError(f"Invalid image: {image_file}")
@@ -86,9 +130,11 @@ def inline_media_bytes(media: Union[str, bytes]) -> bytes:
         _, separator, encoded = media.partition(",")
         if not separator:
             raise ValueError("Invalid media data URL")
+        charge_base64(encoded)
         return pybase64.b64decode(encoded, validate=True)
     if _URL_SCHEME.match(media):
         raise ValueError({INLINE_ONLY!r})
+    charge_base64(media)
     try:
         return pybase64.b64decode(media, validate=True)
     except ValueError as error:
@@ -115,6 +161,8 @@ def inline_media_container(media: Union[str, bytes]) -> bytes:
 
 def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     """Normalize an inline image input into raw bytes."""
+    if isinstance(image_file, bytes):
+        charge_media_buffer(image_file)
     return inline_media_bytes(image_file)
 
 
@@ -128,8 +176,12 @@ _open_any_image = Image.open
 Image.open = _open_allowed_image
 ''',
         "_normalize_video_input": '''\
-def _normalize_video_input(video_file: Union[str, bytes]) -> bytes:
+def _normalize_video_input(
+    video_file: Union[str, bytes], *, read_local_bytes: bool = False
+) -> bytes:
     """Decode an inline video input to bytes."""
+    if isinstance(video_file, bytes):
+        charge_media_buffer(video_file)
     return inline_media_bytes(video_file)
 ''',
         "get_video_bytes": '''\
@@ -137,6 +189,8 @@ def get_video_bytes(video_file: Union[str, bytes, VideoData]) -> bytes:
     """Decode an inline video input to its encoded bytes."""
     if isinstance(video_file, VideoData):
         video_file = video_file.url
+    if isinstance(video_file, bytes):
+        charge_media_buffer(video_file)
     return inline_media_bytes(video_file)
 ''',
     },
@@ -165,6 +219,34 @@ def get_video_bytes(video_file: Union[str, bytes, VideoData]) -> bytes:
         return temp_path, temp_path
 ''',
     },
+    "srt/multimodal/inkling2/image_processing.py": {
+        "_load_image_bytes": f'''\
+def _load_image_bytes(image: bytes | str | os.PathLike | Image.Image) -> bytes:
+    if isinstance(image, (bytes, bytearray, memoryview)):
+        return bytes(image)
+    if isinstance(image, Image.Image):
+        buffer = io.BytesIO()
+        mode = "RGBA" if image.has_transparency_data else "RGB"
+        with image.convert(mode) as pixels:
+            pixels.save(buffer, format="PNG")
+        return buffer.getvalue()
+    if isinstance(image, str):
+        from sglang.srt.multimodal.media_io import inline_media_bytes
+
+        return inline_media_bytes(image)
+    raise ValueError({INLINE_ONLY!r})
+''',
+    },
+    "srt/multimodal/inkling2/processor.py": {
+        "_resolve_image": '''\
+def _resolve_image(image):
+    if isinstance(image, Mapping):
+        image = image["url"]
+    elif isinstance(image, ImageData):
+        image = image.url
+    return image
+''',
+    },
     "srt/multimodal/cache/identity.py": {
         "_read_media_bytes": '''\
 def _read_media_bytes(media: str | bytes) -> bytes:
@@ -183,21 +265,26 @@ TEXT_EDITS = {
         ('''\
     # Normalize input: resolve URL / base64 / file:// to bytes or path
     if isinstance(audio_file, bytes):
+        charge_media_buffer(audio_file)
         source = audio_file
     elif isinstance(audio_file, str) and audio_file.startswith("data:"):
-        source = pybase64.b64decode(audio_file.split(",")[1], validate=True)
+        source = _decode_bare_base64(audio_file.split(",", 1)[1])
     elif isinstance(audio_file, str) and (
         audio_file.startswith("http://") or audio_file.startswith("https://")
     ):
-        timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+        timeout = media_url_timeout(5)
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
-        source = unquote(urlparse(audio_file).path)
+        source = local_media_decoder_source(unquote(urlparse(audio_file).path))
     elif isinstance(audio_file, str):
-        source = audio_file
+        source = local_media_decoder_source(audio_file)
     else:
         raise ValueError(f"Invalid audio format: {audio_file}")
-''', "    source = inline_media_container(audio_file)\n"),
+''', """\
+    if isinstance(audio_file, bytes):
+        charge_media_buffer(audio_file)
+    source = inline_media_container(audio_file)
+"""),
         ('''\
     if isinstance(source, bytes):
         header = source[:16]
@@ -208,6 +295,10 @@ TEXT_EDITS = {
     ],
     "srt/utils/video_decoder.py": [
         ('''\
+        if isinstance(source, str) and source.startswith(("http://", "https://")):
+            from sglang.srt.multimodal.media_io import get_video_bytes
+
+            source = get_video_bytes(source)
         self._source = source
         self._num_decode_threads = num_decode_threads
 ''', f'''\
@@ -221,8 +312,8 @@ TEXT_EDITS = {
 '''),
     ],
     "srt/multimodal/processors/mimo_v2.py": [
-        ("from sglang.srt.multimodal.media_io import ImageData, VideoData, download_remote_media\n",
-         "from sglang.srt.multimodal.media_io import ImageData, VideoData, inline_media_bytes, inline_media_container\n"),
+        ("    download_remote_media,\n    local_media_decoder_source,\n    media_url_timeout,\n    read_local_media_file,\n)\n",
+         "    inline_media_bytes,\n    inline_media_container,\n)\n"),
         ('''\
         # Never hand a client-supplied URL to ffprobe: its internal HTTP client
         # would bypass the shared domain and redirect policy. Resolve it through
@@ -230,7 +321,7 @@ TEXT_EDITS = {
         if isinstance(path_or_data, str) and path_or_data.startswith(
             ("http://", "https://")
         ):
-            timeout = int(os.getenv("REQUEST_TIMEOUT", "10"))
+            timeout = media_url_timeout(10)
             path_or_data = download_remote_media(path_or_data, timeout=timeout)
 
         if isinstance(path_or_data, bytes):
@@ -243,14 +334,25 @@ TEXT_EDITS = {
             source = BytesIO(base64.b64decode(path_or_data.split(";base64,")[1]))
         else:
             source = path_or_data  # local path or file://
-''', "        source = BytesIO(inline_media_container(path_or_data))\n"),
+        try:
+            if isinstance(source, str):
+                if source.startswith("file://"):
+                    source = unquote(urlparse(source).path)
+                source = local_media_decoder_source(source)
+''', """\
+        source = BytesIO(inline_media_container(path_or_data))
+        try:
+"""),
         ('''\
         elif isinstance(image, str):
             if image.startswith("http://") or image.startswith("https://"):
-                with BytesIO(download_remote_media(image, timeout=3)) as bio:
+                timeout = media_url_timeout(3)
+                with BytesIO(download_remote_media(image, timeout=timeout)) as bio:
                     image_obj = copy.deepcopy(Image.open(bio))
             elif image.startswith("file://"):
-                image_obj = Image.open(image[7:])
+                image_obj = Image.open(
+                    BytesIO(read_local_media_file(unquote(urlparse(image).path)))
+                )
             elif image.startswith("data:image"):
                 if "base64," in image:
                     _, base64_data = image.split("base64,", 1)
@@ -258,7 +360,7 @@ TEXT_EDITS = {
                     with BytesIO(data) as bio:
                         image_obj = copy.deepcopy(Image.open(bio))
             else:
-                image_obj = Image.open(image)
+                image_obj = Image.open(BytesIO(read_local_media_file(image)))
 ''', '''\
         elif isinstance(image, str):
             image_obj = Image.open(BytesIO(inline_media_bytes(image)))
@@ -275,7 +377,7 @@ TEXT_EDITS = {
                     )
                 elif audio.startswith("http://") or audio.startswith("https://"):
                     dl_start = time.perf_counter()
-                    timeout = int(os.getenv("REQUEST_TIMEOUT", "5"))
+                    timeout = media_io.media_url_timeout(5)
                     try:
                         content = media_io.download_remote_media(audio, timeout=timeout)
                         dl_elapsed_ms = (time.perf_counter() - dl_start) * 1000
@@ -292,19 +394,23 @@ TEXT_EDITS = {
                             f"error={type(e).__name__}: {e}, url={audio}"
                         )
                         raise
+                elif audio.startswith("file://"):
+                    file = media_io.local_media_decoder_source(
+                        unquote(urlparse(audio).path)
+                    )
                 else:
-                    file = audio
+                    file = media_io.local_media_decoder_source(audio)
 ''', '''\
             if isinstance(audio, (bytes, str)):
                 file = io.BytesIO(media_io.inline_media_container(audio))
 '''),
     ],
     "srt/multimodal/processors/moss_vl.py": [
-        ("from sglang.srt.multimodal.media_io import download_remote_media\n",
-         "from sglang.srt.multimodal.media_io import inline_media_container\n"),
+        ("    download_remote_media,\n    get_video_bytes,\n",
+         "    get_video_bytes,\n    inline_media_container,\n"),
     ],
     "srt/multimodal/processors/inkling.py": [
-        ("    CLIENT_MEDIA_EXCEPTIONS,\n    download_remote_media,\n)\n",
+        ("    CLIENT_MEDIA_EXCEPTIONS,\n    download_remote_media,\n    media_url_timeout,\n)\n",
          "    CLIENT_MEDIA_EXCEPTIONS,\n    inline_media_bytes,\n)\n"),
         ('''\
         if url.startswith("data:"):
@@ -313,31 +419,26 @@ TEXT_EDITS = {
                 base64.b64decode(payload) if ";base64" in header else payload.encode()
             )
         if url.startswith(("http://", "https://")):
-            return download_remote_media(url, timeout=30)
+            return download_remote_media(url, timeout=media_url_timeout(30))
 ''', "        return inline_media_bytes(url)\n"),
     ],
     "srt/multimodal/inkling/image_processing.py": [
         ('''\
         path = image[len("file://") :] if image.startswith("file://") else image
-        try:
-            with open(path, "rb") as f:
-                return f.read()
-        except OSError as e:
-            if e.errno not in _EXPECTED_PATH_ERRNOS:
-                raise
-            path_str = path
-            if len(path_str) > 100:
-                path_str = path_str[:100] + "..."
-            # str(e) re-embeds the full, untruncated path; use e.strerror instead.
-            raise ValueError(
-                f"Could not read image from path {path_str}: {e.strerror}"
-            ) from e
+        return read_local_media_file(path)
 ''', f"        raise ValueError({INLINE_ONLY!r})\n"),
     ],
     "srt/multimodal/audio_from_video.py": [
         ('''\
     if isinstance(source, bytes) and not source:
-        raise ValueError(_INVALID_AUDIO_CONTAINER_MESSAGE)
+        raise AudioContainerDecodeError()
+    if isinstance(source, str) and source.startswith(("http://", "https://")):
+        from sglang.srt.multimodal.media_io import (
+            download_remote_media,
+            media_url_timeout,
+        )
+
+        source = download_remote_media(source, timeout=media_url_timeout(5))
 ''', '''\
     from sglang.srt.multimodal.media_io import inline_media_container
 
@@ -379,19 +480,7 @@ def _make_video_decoder(video_bytes):
     "srt/multimodal/inkling/feature_extraction.py": [
         ('''\
         path = audio[len("file://") :] if audio.startswith("file://") else audio
-        try:
-            with open(path, "rb") as f:
-                return f.read()
-        except OSError as e:
-            if e.errno not in _EXPECTED_PATH_ERRNOS:
-                raise
-            path_str = path
-            if len(path_str) > 100:
-                path_str = path_str[:100] + "..."
-            # str(e) re-embeds the full, untruncated path; use e.strerror instead.
-            raise ValueError(
-                f"Could not read audio from path {path_str}: {e.strerror}"
-            ) from e
+        return read_local_media_file(path)
 ''', f"        raise ValueError({INLINE_ONLY!r})\n"),
     ],
 }

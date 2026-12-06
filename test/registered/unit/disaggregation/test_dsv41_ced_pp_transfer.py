@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -123,7 +124,14 @@ class TestCEDPPTransfer(unittest.TestCase):
         manager.pp_size = 2
         # TP1 prefill stages feeding a TP2 decode, as in the CED PP2 topology.
         manager.attn_tp_size = 1
-        manager._transfer_data = lambda session, entries: blocks.extend(entries) or 0
+        # Real transport over an engine that records every block it is handed.
+        attach_mooncake_transport(
+            manager,
+            engine_writes(lambda session, entries: blocks.extend(entries) or 0),
+            state=[[100, 200, 300]],
+            peer_state=[[1000, 2000, 3000, 4000]],
+            sessions=("test",),
+        )
         manager.kv_args = SimpleNamespace(
             state_types=[StateType.DSV4_REQUEST_STATE],
             state_data_ptrs=[[100, 200, 300]],

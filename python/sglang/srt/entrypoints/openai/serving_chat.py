@@ -6,10 +6,9 @@ import logging
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
 from enum import Enum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Dict, List, Optional
 
 from sglang.srt.runtime_context import get_model, get_serving
 
@@ -107,6 +106,7 @@ from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
+    hoist_json_schema_defs,
     normalize_json_schema_types,
     strip_structural_tag_excludes,
     without_schema_identifiers,
@@ -471,6 +471,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.tokenizer_manager.model_config.hf_config.model_type
             == "minimax_m3_vl"
         )
+        self.is_gigachat4 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
+            and self.tokenizer_manager.model_config.hf_config.model_type == "gigachat4"
+        )
 
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
@@ -565,8 +570,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
         If continue_final_message is enabled and the last message is from assistant,
         extract its content and remove it from the message list.
-        If continue_final_message is False and the last message is from assistant,
-        convert it to a user message to ensure the last message is always from user.
+        Otherwise, convert a final text reply to a user message only when
+        it has no reasoning_content for the template to render.
 
         Only processes text-based content (strings), ignoring multimodal content (lists).
 
@@ -588,7 +593,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     # Extract content and remove the assistant message
                     assistant_prefix = last_content
                     messages = messages[:-1]
-                else:
+                elif messages[-1].get("reasoning_content") is None:
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
@@ -673,6 +678,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 model_path=self.tokenizer_manager.model_path,
                 revision=get_model().revision,
                 default_chat_template_kwargs=get_serving().default_chat_template_kwargs,
+                inkling2_tool_call_author_name_mode=get_model().inkling2_tool_call_author_name_mode,
             )
         )
 
@@ -1048,6 +1054,10 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         if not self.tool_call_parser or request._response_parser_json_response_format:
             return False
+        if request._drops_unlisted_tool_calls:
+            # The model may call a tool it cannot call now, under `none` or before
+            # the tool loads; parsing drops the call, where skipping it leaks markup.
+            return True
         if not self._effective_tools(request):
             # With no tools declared, tool_choice only holds its default and limits
             # nothing. The contract above holds for every parser, so this does not
@@ -1164,6 +1174,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 return encoding_error
         if request.return_flat_raw_output_top_logprobs and not request.return_meta_info:
             return "return_flat_raw_output_top_logprobs requires return_meta_info=true."
+        if request.return_flat_raw_sampling_mask and not request.return_meta_info:
+            return "return_flat_raw_sampling_mask requires return_meta_info=true."
 
         media_error = self._validate_media_content(request)
         if media_error:
@@ -1208,6 +1220,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # guards against hand-crafted cyclic schemas so the request gets
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
+                hoist_json_schema_defs(tool.function.parameters)
                 Draft202012Validator.check_schema(
                     without_schema_identifiers(tool.function.parameters)
                 )
@@ -1428,6 +1441,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.return_flat_raw_output_top_logprobs
                 and request.return_flat_raw_top_logprobs_b64
             ),
+            return_flat_raw_sampling_mask=request.return_flat_raw_sampling_mask,
+            return_flat_raw_sampling_mask_b64=(
+                request.return_flat_raw_sampling_mask
+                and request.return_flat_raw_sampling_mask_b64
+            ),
             modalities=processed_messages.modalities,
             lora_path=lora_path,
             bootstrap_host=request.bootstrap_host,
@@ -1447,13 +1465,13 @@ class OpenAIServingChat(OpenAIServingBase):
             routing_key=self.extract_routing_key(raw_request),
             custom_labels=custom_labels,
             custom_logit_processor=request.custom_logit_processor,
-            images_config=getattr(request, "images_config", None),
+            images_config=request.images_config,
             video_config=_build_video_config(request),
             mm_processor_kwargs=request.mm_processor_kwargs,
             image_max_dynamic_patch=img_max_dynamic_patch,
             video_max_dynamic_patch=vid_max_dynamic_patch,
-            max_dynamic_patch=getattr(request, "max_dynamic_patch", None),
-            use_audio_in_video=getattr(request, "use_audio_in_video", False),
+            max_dynamic_patch=request.max_dynamic_patch,
+            use_audio_in_video=request.use_audio_in_video,
             return_prompt_token_ids=(
                 request.return_prompt_token_ids
                 or request.return_token_ids
@@ -1844,25 +1862,7 @@ class OpenAIServingChat(OpenAIServingBase):
         output_constrained: bool = False,
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
-        if self.is_minimax_m3:
-            # Settle the request's own thinking and effort first; server defaults
-            # only fill what it left unset.
-            _normalize_minimax_m3_request(request)
-        if self.default_chat_template_kwargs:
-            ctk = dict(request.chat_template_kwargs or {})
-            for k, v in self.default_chat_template_kwargs.items():
-                ctk.setdefault(k, v)
-            request.chat_template_kwargs = ctk
-            effort = ctk.get("reasoning_effort")
-            if effort is not None and request.reasoning_effort is None:
-                request.reasoning_effort = effort
-
-        if self.is_minimax_m3:
-            _normalize_minimax_m3_request(request)
-
-        normalize_hunyuan_reasoning_effort(
-            request, self.reasoning_parser, self.template_manager.reasoning_config
-        )
+        self._apply_request_defaults(request)
 
         # GptOss model needs to keep special tokens for harmony parsing
         if self.is_gpt_oss or self.is_gemma4:
@@ -2004,7 +2004,7 @@ class OpenAIServingChat(OpenAIServingBase):
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
-                image_data=None,
+                image_data=request._input_image_data,
                 audio_data=None,
                 video_data=None,
                 modalities=[],
@@ -2063,6 +2063,71 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
             result.reasoning_end_token_ids = list(token_ids)
         return result
+
+    def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
+        """Settle the thinking and effort that rendering reads; repeating it
+        changes nothing."""
+        if self.is_minimax_m3:
+            # Settle the request's own thinking and effort first; server defaults
+            # only fill what it left unset.
+            _normalize_minimax_m3_request(request)
+        if self.default_chat_template_kwargs:
+            ctk = dict(request.chat_template_kwargs or {})
+            for k, v in self.default_chat_template_kwargs.items():
+                ctk.setdefault(k, v)
+            request.chat_template_kwargs = ctk
+            effort = ctk.get("reasoning_effort")
+            if effort is not None and request.reasoning_effort is None:
+                request.reasoning_effort = effort
+
+        if self.is_minimax_m3:
+            _normalize_minimax_m3_request(request)
+
+        normalize_hunyuan_reasoning_effort(
+            request, self.reasoning_parser, self.template_manager.reasoning_config
+        )
+
+    @property
+    def native_tool_loading(self) -> bool:
+        """Whether Responses and Messages requests that load tools mid-conversation
+        render from their own wire form (see `prepare_native_prompt`)."""
+        return (
+            self._encoding_adapter is not None
+            and self._encoding_adapter.native_encoder is not None
+        )
+
+    def prepare_native_prompt(
+        self,
+        request: ChatCompletionRequest,
+        *,
+        protocol: chat_encoding_adapters.NativeProtocol,
+        body: dict[str, Any],
+        resolved_input_prefix: int = 0,
+    ) -> chat_encoding_adapters.NativePrompt:
+        """Render `body`, the Responses or Messages form of `request`, into its
+        `input_ids` and images, and set its `tools` to the tools the model can call
+        after the history; rendering then keeps only grammar, stops and parsing."""
+        self._apply_request_defaults(request)
+        response_format = request.response_format
+        prompt = self._encoding_adapter.native_encoder.encode_native(
+            protocol=protocol,
+            body=body,
+            thinking=self._get_reasoning_from_request(request),
+            effort=request.reasoning_effort,
+            resolved_input_prefix=resolved_input_prefix,
+            response_schema=(
+                response_format.json_schema.schema_
+                if response_format is not None and response_format.json_schema
+                else None
+            ),
+        )
+        if prompt.image_data and not self.tokenizer_manager.model_config.is_multimodal:
+            raise ValueError("image input is not supported for this model")
+        request.input_ids = prompt.prompt_ids
+        request.tools = prompt.tools or None
+        request._input_image_data = prompt.image_data or None
+        request._drops_unlisted_tool_calls = True
+        return prompt
 
     def _apply_jinja_template(
         self,
@@ -2177,13 +2242,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
         else:
-            # The M3 template renders tool results by position, not by tool_call_id.
+            # These templates pair tool results by position.
+            sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
             if (
                 self.template_manager.jinja_template_may_reorder_tool_results
-                or self.is_minimax_m3
+                or sort_text_runs
             ):
                 messages = self._canonicalize_tool_message_order(
-                    messages, sort_text_runs=self.is_minimax_m3
+                    messages, sort_text_runs=sort_text_runs
                 )
             for msg_dict in copy.deepcopy(messages):
                 if msg_dict.get("content") is None:
@@ -2199,9 +2265,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     modalities,
                 )
 
-                processed_msg["content"] = normalize_tool_content(
-                    processed_msg["role"], processed_msg.get("content")
-                )
+                if not self.is_gigachat4:
+                    processed_msg["content"] = normalize_tool_content(
+                        processed_msg["role"], processed_msg.get("content")
+                    )
 
                 openai_compatible_messages.append(processed_msg)
 
@@ -2452,6 +2519,8 @@ class OpenAIServingChat(OpenAIServingBase):
         stop = copy.copy(conv.stop_str or [] if not request.ignore_eos else [])
 
         if request.stop:
+            # A template declares stop_str as a string, a tuple or a list.
+            stop = [stop] if isinstance(stop, str) else list(stop)
             if isinstance(request.stop, str):
                 stop.append(request.stop)
             else:
@@ -3594,14 +3663,17 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "muse":
             request.skip_special_tokens = False
+        elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
+            request.skip_special_tokens = False
 
     def supports_native_reasoning_history(self) -> bool:
         """Whether the chat encoder or template takes history as ``reasoning_content``
         rather than via :meth:`wrap_reasoning_history`; see
-        :func:`chat_encoding.spec_owns_reasoning_history` for why.
+        :func:`chat_encoding.spec_owns_reasoning_history` for why. Rewrapping
+        can change whitespace at the end marker and break prefix-cache reuse.
         """
         return chat_encoding.spec_owns_reasoning_history(self.chat_encoding_spec) or (
-            isinstance(self._reasoning_detector, ResponseTemplateReasoningDetector)
+            self._reasoning_detector is not None
             and self.template_manager.chat_template_name is None
             and self._template_reads_reasoning_content
         )
@@ -3639,7 +3711,7 @@ class OpenAIServingChat(OpenAIServingBase):
             return config.toggle_param
 
         mode = self._reasoning_default_mode()
-        if mode in ("thinking", "enable_thinking"):
+        if mode in ("thinking", "enable_thinking", "reasoning"):
             return mode
         if mode in ("explicit_thinking", "explicit_enable_thinking"):
             return mode.replace("explicit_", "")
@@ -3789,7 +3861,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     request.reasoning_effort is not None
                     and request.reasoning_effort != "none"
                 )
-            if mode in ("thinking", "enable_thinking"):
+            if mode in ("thinking", "enable_thinking", "reasoning"):
                 return (
                     not request.chat_template_kwargs
                     or request.chat_template_kwargs.get(mode) is not False
@@ -3897,9 +3969,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 results.append(parser.finish(effective_tools))
             segments = [(result.normal_text, result.calls) for result in results]
         else:
-            segments = parser.parse_stream_segments(delta)
-            if flush:
-                segments.append(parser.parse_stream_end())
+            segments = parser.parse_stream_segments(delta, finished=flush)
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:

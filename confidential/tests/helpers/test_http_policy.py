@@ -108,6 +108,8 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
                 self.assertEqual(RETAINED[variant], {route_path(d) for _, d in declarations(hardened)})
                 self.assertNotIn("app.include_router(elastic_ep_router)", hardened)
                 self.assertIn("app.include_router(v1_loads_router)", hardened)
+                self.assertIn("add_api_route(", sources["http"])
+                self.assertNotIn("add_api_route(", hardened)
                 self.assertEqual({"openapi_url": None, "docs_url": None, "redoc_url": None},
                                  app_doc_kwargs(hardened))
 
@@ -156,10 +158,13 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
             namespace = {
                 "_global_state": SimpleNamespace(tokenizer_manager=SimpleNamespace(server_args=object()), scheduler_info={}),
                 "__version__": "test", "build_server_info": lambda *args: info,
-                "dataclasses": SimpleNamespace(asdict=lambda _: info),
+                "dataclasses": SimpleNamespace(asdict=lambda _: info), "Request": object,
             }
             exec(compile(ast.Module(body=[node], type_ignores=[]), "server_info", "exec"), namespace)
-            result = asyncio.run(namespace["server_info"]())
+            # Upstream's handler takes the request (route auth levels); the
+            # hardened body ignores it.
+            args = [None] * len(node.args.args)
+            result = asyncio.run(namespace["server_info"](*args))
             self.assertEqual(set(result), set(policy.SERVER_INFO_FIELDS))
 
     def test_request_export_startup_settings_are_refused(self):
@@ -209,7 +214,9 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
             run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_server")
             namespace = {}
             exec(compile(ast.Module(body=[run], type_ignores=[]), "launcher", "exec"), namespace)
-            fields = dict.fromkeys(("encoder_only", "smg_grpc_mode", "grpc_mode", "grpc_port", "use_ray"), False)
+            # Only fields ServerArgs still has (upstream dropped smg_grpc_mode): a
+            # missing one would raise AttributeError at every boot.
+            fields = dict.fromkeys(("encoder_only", "grpc_mode", "grpc_port", "use_ray"), False)
             for field in (*fields, "SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT", "DUMPER_SERVER_PORT"):
                 envs = SimpleNamespace(**{name: SimpleNamespace(get=lambda n=name: n == field)
                                          for name in ("SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT")})
