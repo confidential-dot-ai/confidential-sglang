@@ -17,6 +17,7 @@ while nothing else loads the deployment: it disturbs a run that is going.
 """
 import argparse
 import json
+import math
 import subprocess
 import sys
 import time
@@ -69,8 +70,8 @@ def main(argv=None, run=subprocess.run, sleep=time.sleep, now=time.time):
                    help="wait this long for requests in flight at the end; one still unanswered fails the trial")
     p.add_argument("--out-dir", default="burst")
     args, rest = p.parse_known_args(argv)
-    if args.trials < 1 or args.token_target <= 0 or args.minutes <= 0:
-        p.error("--trials, --token-target and --minutes must be above 0: a test that sends nothing proves nothing")
+    if args.trials < 1 or not all(math.isfinite(v) and v > 0 for v in (args.token_target, args.minutes)):
+        p.error("--trials, --token-target and --minutes must be finite and above 0: a test that sends nothing, or never ends, proves nothing")
     out = Path(args.out_dir)
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty: a trial must start from no log (long_run.py resumes one)")

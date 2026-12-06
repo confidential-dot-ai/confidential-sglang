@@ -74,7 +74,7 @@ class BurstTrialsTest(unittest.TestCase):
         self.assertEqual((code, summary["failed_trials"]), (1, [1, 2, 3]))
 
     def test_no_trials_or_no_tokens_is_an_error(self):
-        for extra in (["--trials", "0"], ["--token-target", "0"]):
+        for extra in (["--trials", "0"], ["--token-target", "0"], ["--minutes", "inf"], ["--minutes", "nan"]):
             with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
                 with __import__("contextlib").redirect_stderr(io.StringIO()):
                     burst_trials.main(["data.json", "--out-dir", str(Path(d) / "b"), *extra], run=fake_run({}), sleep=lambda s: None)
