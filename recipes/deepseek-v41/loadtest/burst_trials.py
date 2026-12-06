@@ -4,8 +4,8 @@
 A deployment that gets more than it can take must answer 429, never fail. Each
 trial is one short long_run.py from idle, with no ramp and no alert: all the
 sessions start in the same moment. A trial passes when it has no failure (a
-5xx, a dropped connection, a timeout, a malformed answer); 429s are counted and
-are not failures. The test passes only when every trial passes, because a burst
+5xx, a dropped connection, a timeout, a malformed answer) and no request left
+without an answer at its end; 429s are counted and are not failures. The test passes only when every trial passes, because a burst
 fails by chance: on 2026-12-06 half of the starts had one.
 
     python3 burst_trials.py DATASET --url https://... --model ... --trials 6
@@ -46,13 +46,16 @@ def read_trial(directory):
                     failed.append(row)
     return {"requests": total["requests"], "tokens": total["tokens"], "failures": total["failures"],
             "final_429": total["classes"].get("429", 0), "stopped": result["stopped"],
+            "unfinished": result.get("unfinished"),
             "failed": [{"at": r["t"], "src": r["src"], "kind": r["kind"], "cls": r["cls"], "status": r["status"],
                         "retries_429": r.get("retries_429"), "err": str(r.get("err"))[:200]} for r in failed]}
 
 
 def passed(trial):
-    """No failure, and the trial ended on its token target, not on its time limit or a signal."""
-    return trial["failures"] == 0 and trial["stopped"] == "token target reached"
+    """No failure, requests were sent, every one of them got its answer before the drain ended, and
+    the trial ended on its token target inside its time limit."""
+    return (trial["failures"] == 0 and trial["requests"] > 0 and trial["unfinished"] == 0
+            and trial["stopped"] == "token target reached" and trial["seconds"] <= trial["limit_seconds"])
 
 
 def main(argv=None, run=subprocess.run, sleep=time.sleep, now=time.time):
@@ -62,9 +65,12 @@ def main(argv=None, run=subprocess.run, sleep=time.sleep, now=time.time):
     p.add_argument("--token-target", type=float, default=20e6, help="tokens of one trial (about a minute at 340K tokens/s)")
     p.add_argument("--minutes", type=float, default=10, help="time limit of one trial; a trial that meets it has not passed")
     p.add_argument("--pause", type=float, default=30, help="seconds of idle before each trial")
-    p.add_argument("--drain-seconds", type=float, default=60)
+    p.add_argument("--drain-seconds", type=float, default=300,
+                   help="wait this long for requests in flight at the end; one still unanswered fails the trial")
     p.add_argument("--out-dir", default="burst")
     args, rest = p.parse_known_args(argv)
+    if args.trials < 1 or args.token_target <= 0 or args.minutes <= 0:
+        p.error("--trials, --token-target and --minutes must be above 0: a test that sends nothing proves nothing")
     out = Path(args.out_dir)
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty: a trial must start from no log (long_run.py resumes one)")
@@ -73,14 +79,18 @@ def main(argv=None, run=subprocess.run, sleep=time.sleep, now=time.time):
     trials = []
     for index in range(1, args.trials + 1):
         sleep(args.pause)
+        began = now()
         with open(out / f"t{index}.log", "w") as log:
             code = run(trial_command(args, rest, index, stamp), stdout=log, stderr=subprocess.STDOUT).returncode
+        seconds = now() - began
         if not (out / f"t{index}" / "result.json").exists():
             raise SystemExit(f"trial {index} wrote no result (long_run.py exit {code}): see {out / f't{index}.log'}")
-        trial = {"trial": index, **read_trial(out / f"t{index}")}
+        # long_run.py looks at its own time limit once a minute, so the limit is checked here too.
+        trial = {"trial": index, **read_trial(out / f"t{index}"), "seconds": round(seconds, 1),
+                 "limit_seconds": 60 * args.minutes + args.drain_seconds}
         trials.append(trial)
         print(f"trial {index}: {'pass' if passed(trial) else 'FAIL'}  requests {trial['requests']}  failures {trial['failures']}  "
-              f"final 429s {trial['final_429']}  ({trial['stopped']})", flush=True)
+              f"final 429s {trial['final_429']}  unanswered {trial['unfinished']}  {trial['seconds']:.0f} s  ({trial['stopped']})", flush=True)
         for row in trial["failed"]:
             print(f"    {row['src']} {row['kind']} {row['cls']} {row['status']} after {row['retries_429']} retried 429s: {row['err'].strip()[:80]}")
     failed = [t["trial"] for t in trials if not passed(t)]

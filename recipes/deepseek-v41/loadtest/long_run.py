@@ -176,6 +176,7 @@ class Run:
             finally:
                 os.close(fd)
         self.stop_reason = None
+        self.unfinished = 0  # loads still waiting for an answer when the drain ended; their requests have no line
         self.last_ok = time.time()
         self.alerted_failures, self.last_alert, self.stall_alerted = self.totals.failures, 0.0, False
 
@@ -491,6 +492,7 @@ async def main_async(args):
                 await asyncio.sleep(1)
                 crashed(tasks + [tick])
             _, pending = await asyncio.wait(tasks, timeout=args.drain_seconds)
+            run.unfinished = len(pending)
             crashed(tasks)
             await tick
         finally:  # a crash of one load ends the others too
@@ -506,7 +508,8 @@ def finish(run):
     t = run.totals
     passed = t.failures == 0 and t.tokens >= run.args.token_target
     result = {"endpoint": endpoint.describe(run.args), "name": run.args.name, "stopped": run.stop_reason,
-              "token_target": run.args.token_target, "total": t.snapshot(), "passed": passed}
+              "token_target": run.args.token_target, "total": t.snapshot(), "unfinished": run.unfinished,
+              "passed": passed}
     (run.dir / "result.json").write_text(json.dumps(result, indent=1))
     run.alert(f"{run.args.name}: {'PASS' if passed else 'FAIL'}, stopped ({run.stop_reason}) at "
               f"{t.tokens / 1e9:.3f}B tokens, {t.requests} requests, {t.failures} failures, "
