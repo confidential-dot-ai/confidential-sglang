@@ -46,7 +46,7 @@ def read_trial(directory):
                     failed.append(row)
     return {"requests": total["requests"], "tokens": total["tokens"], "failures": total["failures"],
             "final_429": total["classes"].get("429", 0), "stopped": result["stopped"],
-            "unfinished": result.get("unfinished"),
+            "unfinished": result.get("unfinished"), "seconds_to_stop": result.get("seconds_to_stop"),
             "failed": [{"at": r["t"], "src": r["src"], "kind": r["kind"], "cls": r["cls"], "status": r["status"],
                         "retries_429": r.get("retries_429"), "err": str(r.get("err"))[:200]} for r in failed]}
 
@@ -55,7 +55,7 @@ def passed(trial):
     """No failure, requests were sent, every one of them got its answer before the drain ended, and
     the trial ended on its token target inside its time limit."""
     return (trial["failures"] == 0 and trial["requests"] > 0 and trial["unfinished"] == 0
-            and trial["stopped"] == "token target reached" and trial["seconds"] <= trial["limit_seconds"])
+            and trial["stopped"] == "token target reached" and trial["seconds_to_stop"] <= trial["limit_seconds"])
 
 
 def main(argv=None, run=subprocess.run, sleep=time.sleep, now=time.time):
@@ -79,18 +79,16 @@ def main(argv=None, run=subprocess.run, sleep=time.sleep, now=time.time):
     trials = []
     for index in range(1, args.trials + 1):
         sleep(args.pause)
-        began = now()
         with open(out / f"t{index}.log", "w") as log:
             code = run(trial_command(args, rest, index, stamp), stdout=log, stderr=subprocess.STDOUT).returncode
-        seconds = now() - began
         if not (out / f"t{index}" / "result.json").exists():
             raise SystemExit(f"trial {index} wrote no result (long_run.py exit {code}): see {out / f't{index}.log'}")
-        # long_run.py looks at its own time limit once a minute, so the limit is checked here too.
-        trial = {"trial": index, **read_trial(out / f"t{index}"), "seconds": round(seconds, 1),
-                 "limit_seconds": 60 * args.minutes + args.drain_seconds}
+        # long_run.py looks at its own time limit once a minute, so the limit is checked here too,
+        # against the time it took to reach the target (the drain after it is not part of it).
+        trial = {"trial": index, **read_trial(out / f"t{index}"), "limit_seconds": 60 * args.minutes}
         trials.append(trial)
         print(f"trial {index}: {'pass' if passed(trial) else 'FAIL'}  requests {trial['requests']}  failures {trial['failures']}  "
-              f"final 429s {trial['final_429']}  unanswered {trial['unfinished']}  {trial['seconds']:.0f} s  ({trial['stopped']})", flush=True)
+              f"final 429s {trial['final_429']}  unanswered {trial['unfinished']}  {trial['seconds_to_stop']:.0f} s  ({trial['stopped']})", flush=True)
         for row in trial["failed"]:
             print(f"    {row['src']} {row['kind']} {row['cls']} {row['status']} after {row['retries_429']} retried 429s: {row['err'].strip()[:80]}")
     failed = [t["trial"] for t in trials if not passed(t)]

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import burst_trials
 
 
-def fake_run(failures_by_trial, stopped="token target reached", write=True, unfinished=0, requests=3):
+def fake_run(failures_by_trial, stopped="token target reached", write=True, unfinished=0, requests=3, seconds=58.0):
     """Stands in for long_run.py: writes the result and the request log of each trial."""
     calls = []
 
@@ -25,7 +25,7 @@ def fake_run(failures_by_trial, stopped="token target reached", write=True, unfi
             rows += [{"t": 107.0, "src": "replay", "kind": "realmix", "cls": "5xx", "status": 502, "latency": 6.6,
                       "retries_429": 2, "err": "backend unavailable\n"} for _ in range(failures)]
             (out / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + '{"t": 111.0, "src": "repl')
-            (out / "result.json").write_text(json.dumps({"stopped": stopped, "passed": False, "unfinished": unfinished, "total": {
+            (out / "result.json").write_text(json.dumps({"stopped": stopped, "passed": False, "unfinished": unfinished, "seconds_to_stop": seconds, "total": {
                 "requests": len(rows) if requests else 0, "tokens": 20_000_000, "failures": failures, "classes": {"ok": 3, "429": 1, "5xx": failures}}}))
         return SimpleNamespace(returncode=1 if failures else 0)
     run.calls = calls
@@ -68,12 +68,10 @@ class BurstTrialsTest(unittest.TestCase):
         code, summary, _ = self.go(fake_run({}, requests=0))
         self.assertEqual(code, 1)
 
-    def test_a_trial_longer_than_its_limit_has_not_passed(self):
-        clock = iter(range(0, 100000, 1000))   # each look at the clock is 1000 s later
-        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()):
-            code = burst_trials.main(["data.json", "--trials", "1", "--minutes", "10", "--out-dir", str(Path(d) / "b")],
-                                     run=fake_run({}), sleep=lambda s: None, now=lambda: next(clock))
-        self.assertEqual(code, 1)
+    def test_a_trial_that_reached_its_target_after_its_limit_has_not_passed(self):
+        self.assertEqual(self.go(fake_run({}, seconds=600.0), "--minutes", "10")[0], 0)
+        code, summary, _ = self.go(fake_run({}, seconds=610.0), "--minutes", "10")   # inside the limit plus the drain
+        self.assertEqual((code, summary["failed_trials"]), (1, [1, 2, 3]))
 
     def test_no_trials_or_no_tokens_is_an_error(self):
         for extra in (["--trials", "0"], ["--token-target", "0"]):
