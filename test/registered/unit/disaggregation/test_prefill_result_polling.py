@@ -55,7 +55,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+register_cpu_ci(est_time=94, suite="base-a-test-cpu")
 
 
 class _StopLoop(Exception):
@@ -133,11 +133,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     _copy_result_to_cpu = Scheduler._copy_result_to_cpu
     _issue_result_copy_to_cpu = Scheduler._issue_result_copy_to_cpu
     pause_generation = Scheduler.pause_generation
-    _start_pause_window = Scheduler._start_pause_window
     _retract_batches = Scheduler._retract_batches
     _publish_paused_state = Scheduler._publish_paused_state
     continue_generation = Scheduler.continue_generation
-    _resume_pause = Scheduler._resume_pause
     increment_scheduler_iterations = Scheduler.increment_scheduler_iterations
     _on_step_processed = Scheduler._on_step_processed
     _release_mm_inputs = Scheduler._release_mm_inputs
@@ -229,7 +227,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
                 "log_batch_result_stats",
                 "update_device_timer",
                 "record_scheduler_active",
-                "prefill_busy_clock",
             ]
         )
         self.metrics_reporter.current_scheduler_metrics_enabled = False
