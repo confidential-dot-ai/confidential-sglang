@@ -8,7 +8,10 @@ Three loads run together until --token-target tokens were served or --hours pass
   mix      the soak mix of traffic.py (streams, cancelled streams, tool calls,
            thinking, sampling parameters, long prompts) at --mix-concurrency
   needles  a needle prompt of each --needle-sizes every --needles-every
-           minutes (needles.py's prompts), the answer checked
+           minutes (needles.py's prompts), the answer checked; streamed, so
+           the time to the first token is logged. A stream does not keep the
+           connection busy during the prefill: keep the largest needle's
+           prefill under --request-timeout and the path's idle timeouts
 
 A 429 is not a failure: the replay waits (Retry-After, else backoff) and
 retries, up to --max-429-retries; every 429 is counted. A failure is any other
@@ -69,6 +72,7 @@ class Totals:
     def __init__(self):
         self.requests, self.classes, self.by_src = 0, {c: 0 for c in traffic.CLASSES}, {}
         self.prompt_tokens = self.cached_tokens = self.completion_tokens = self.retries_429 = 0
+        self.ok_without_usage = 0  # replay and needle answers that ended well but reported no usage: uncounted tokens
         self.first_t, self.max_session = None, -1
 
     @property
@@ -85,6 +89,8 @@ class Totals:
         self.by_src[row["src"]] = self.by_src.get(row["src"], 0) + 1
         self.retries_429 += row.get("retries_429") or 0
         if row["cls"] == "ok":
+            if row.get("prompt_tokens") is None and row["src"] != "mix":  # the mix cancels streams on purpose
+                self.ok_without_usage += 1
             self.prompt_tokens += row.get("prompt_tokens") or 0
             self.cached_tokens += row.get("cached_tokens") or 0
             self.completion_tokens += row.get("completion_tokens") or 0
@@ -104,6 +110,7 @@ class Totals:
             "cached_tokens": self.cached_tokens,
             "completion_tokens": self.completion_tokens,
             "retries_429": self.retries_429,
+            "ok_without_usage": self.ok_without_usage,
         }
 
     @classmethod
@@ -153,6 +160,12 @@ class Run:
         self.window = Window()
         self.log = open(self.dir / "requests.jsonl", "a", buffering=1)
         self.minutes = open(self.dir / "minutes.jsonl", "a", buffering=1)
+        for d in (self.dir, self.dir.parent):  # the new files' and the directory's own entries, to the disk
+            fd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         self.stop_reason = None
         self.last_ok = time.time()
         self.alerted_failures, self.last_alert, self.stall_alerted = self.totals.failures, 0.0, False
@@ -229,6 +242,12 @@ class Run:
             "next_session": self.next_session,
         }
         self.minutes.write(json.dumps(line) + "\n")
+        try:  # to the disk each minute: a host that dies loses at most that minute
+            for f in (self.log, self.minutes):
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:  # the reports, the alerts and --hours go on; the lines are still written
+            print(f"long_run: the logs were not synced to the disk: {e}", file=sys.stderr, flush=True)
         print(f"[{time.strftime('%H:%M:%S')}] tokens {t.tokens / 1e9:.3f}B ({rate / 1e3:.0f}K/s)  "
               f"requests {t.requests}  failures {t.failures}  429 {t.classes['429']} retries {t.retries_429}  "
               f"ttft p50 {w['replay_ttft_s']['p50']} s  eta {line['eta_hours']} h", flush=True)
@@ -273,8 +292,11 @@ async def read_stream(resp, row, t0):
             row["cls"] = traffic._status_class(code) if isinstance(code, int) else "5xx"
             return f"in-stream {code}: {str(err.get('message'))[:180]}"
         usage = chunk.get("usage") or usage
-        if row["ttft"] is None and any((c.get("delta") or {}) for c in chunk.get("choices", [])):
+        if row["ttft"] is None and any((c.get("delta") or {}).get(k) for c in chunk.get("choices", [])
+                                       for k in ("content", "reasoning_content", "tool_calls")):  # not a role-only delta
             row["ttft"] = round(time.time() - t0, 3)
+        if "text" in row and len(row["text"]) < 400:  # only the caller that checks the answer keeps it
+            row["text"] += "".join((c.get("delta") or {}).get("content") or "" for c in chunk.get("choices", []))
     row["cls"] = "conn"
     return "stream closed before [DONE]"
 
@@ -374,13 +396,12 @@ async def needle_check(run, session, target, seed):
     args = run.args
     prompt, code = needles.case(target, 0.5, seed, args.needle_tokens_per_sentence)
     body = {"model": args.model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 64,
-            "temperature": 0.0}
-    row = new_row("needles", f"needle_{target // 1000}k", seed=seed)
-    answer = await post(session, args, body, row)
-    if answer is not None:
-        text = (answer["choices"][0]["message"].get("content") or "")[:40]
-        if code not in text:
-            row["cls"], row["err"] = "bad", f"needle missed: expected {code}, answered {text!r}"
+            "temperature": 0.0, "stream": True, "stream_options": {"include_usage": True}}
+    row = new_row("needles", f"needle_{target // 1000}k", seed=seed, text="")
+    await post(session, args, body, row)
+    text = row.pop("text")[:40]  # a right answer is not logged; a wrong one's start is, in err
+    if row["cls"] == "ok" and code not in text:
+        row["cls"], row["err"] = "bad", f"needle missed: expected {code}, answered {text!r}"
     run.record(row)
 
 
@@ -460,7 +481,8 @@ def finish(run):
     (run.dir / "result.json").write_text(json.dumps(result, indent=1))
     run.alert(f"{run.args.name}: {'PASS' if passed else 'FAIL'}, stopped ({run.stop_reason}) at "
               f"{t.tokens / 1e9:.3f}B tokens, {t.requests} requests, {t.failures} failures, "
-              f"{t.classes['429']} final 429s, {t.retries_429} retried 429s", wait=True)
+              f"{t.classes['429']} final 429s, {t.retries_429} retried 429s, "
+              f"{t.ok_without_usage} answers without usage", wait=True)
     run.close()
     print(f"{'PASS' if passed else 'FAIL'} -> {run.dir / 'result.json'}", flush=True)
     return 0
