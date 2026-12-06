@@ -157,7 +157,7 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
                 await _read_stream(r, row, start, cancel_at=rnd.randint(3, 60) if kind == "stream_cancel" else None)
             else:
                 j = await r.json()
-                row["ptoks"], row["ctoks"] = j["usage"].get("prompt_tokens"), j["usage"]["completion_tokens"]
+                row["ptoks"], row["ctoks"] = j["usage"]["prompt_tokens"], j["usage"]["completion_tokens"]
                 m = j["choices"][0]["message"]
                 if kind == "tool_call":
                     if not m.get("tool_calls"):

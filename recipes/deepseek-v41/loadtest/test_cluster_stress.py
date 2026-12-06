@@ -37,6 +37,7 @@ class FakeGateway:
         self.capacity, self.inflight = 1000, 0
         self.down_until, self.wrong_needles, self.over_capacity_status = 0.0, False, 429
         self.no_usage = False  # a stream then ends without its usage chunk
+        self.needle_preamble = ""  # said before a needle's code
         self.refused, self.refuse_status, self.query_times = {"min_p"}, 400, []
         self.prom_methods = []
         self.busy_code = "inference_capacity"
@@ -99,7 +100,7 @@ class FakeGateway:
             return resp
         content = body["messages"][-1]["content"]
         m = re.search(r"access code is (\d{6})", content)
-        text = ("000000" if self.wrong_needles else m.group(1)) if m else "fine, thanks"
+        text = (self.needle_preamble + ("000000" if self.wrong_needles else m.group(1))) if m else "fine, thanks"
         prompt_tokens = max(1, len(content) // 4)
         self.counters["prompt"] += prompt_tokens
         self.counters["cached"] += prompt_tokens // 2
