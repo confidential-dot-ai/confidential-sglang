@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -7,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import burst_trials
+from test_cluster_stress import FakeGateway, start, tool, web
+from test_long_run import realmix
 
 
 def fake_run(failures_by_trial, stopped="token target reached", write=True, unfinished=0, requests=3, seconds=58.0):
@@ -100,6 +103,50 @@ class BurstTrialsTest(unittest.TestCase):
             (Path(d) / "old").write_text("x")
             with self.assertRaises(SystemExit):
                 burst_trials.main(["data.json", "--out-dir", d], run=fake_run({}), sleep=lambda s: None)
+
+
+@unittest.skipIf(web is None, "aiohttp is not installed")
+class BurstTrialsEndToEndTest(unittest.TestCase):
+    """The real long_run.py under burst_trials.py, against the fake gateway."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = start(FakeGateway())
+        cls.url = f"http://127.0.0.1:{cls.fake.port}"
+
+    def setUp(self):
+        self.fake.capacity, self.fake.wrong_needles, self.fake.down_until = 1000, False, 0.0
+        self.fake.over_capacity_status = 429
+        self.tmp = tempfile.mkdtemp()
+        self.dataset = os.path.join(self.tmp, "realmix.json")
+        with open(self.dataset, "w") as f:
+            json.dump(realmix(), f)
+        self.out = os.path.join(self.tmp, "burst")
+
+    def trials(self, *extra):
+        r = tool("burst_trials.py", self.dataset, "--url", self.url, "--out-dir", self.out, "--trials", "2",
+                 "--pause", "0", "--token-target", "3000", "--drain-seconds", "10", "--replay-concurrency", "2",
+                 "--mix-concurrency", "1", "--max-prompt-tokens", "6000", "--report-every", "1", *extra, timeout=120)
+        with open(os.path.join(self.out, "burst.json")) as f:
+            return r, json.load(f)
+
+    def test_two_clean_trials_pass(self):
+        r, summary = self.trials()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(summary["passed"])
+        for trial in summary["trials"]:
+            self.assertGreater(trial["requests"], 0)
+            self.assertEqual((trial["failures"], trial["unfinished"], trial["stopped"]), (0, 0, "token target reached"))
+            self.assertGreater(trial["seconds_to_stop"], 0)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "t2", "requests.jsonl")))
+
+    def test_a_deployment_that_answers_503_fails_every_trial(self):
+        self.fake.down_until = 1e12
+        r, summary = self.trials("--minutes", str(3 / 60))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(summary["failed_trials"], [1, 2])
+        self.assertEqual(summary["trials"][0]["failed"][0]["status"], 503)
+        self.assertIn("FAIL: 0 of 2 trials had no failure", r.stdout)
 
 
 if __name__ == "__main__":
