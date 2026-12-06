@@ -36,7 +36,6 @@ class _TestSender(CommonKVSender):
 
 def _registration(*, session_id: str, port: int) -> KVArgsRegisterInfo:
     return KVArgsRegisterInfo(
-        room="None",
         endpoint="127.0.0.1",
         dst_port=port,
         mooncake_session_id=session_id,
@@ -113,14 +112,8 @@ class _FakeDecode:
     def receive_one(self, timeout_ms: int = 5000) -> bool:
         if not self.pull.poll(timeout_ms):
             return False
-        parsed = self.mgr.parse_kv_status_message(self.pull.recv_multipart())
-        room, status, prefill_rank, reason = parsed
-        self.mgr.apply_prefill_status(
-            bootstrap_room=room,
-            status=status,
-            prefill_rank=prefill_rank,
-            failure_reason=reason,
-        )
+        parsed = self.mgr.parse_legacy_kv_status(self.pull.recv_multipart())
+        self.mgr.apply_kv_status(parsed)
         return True
 
     def close(self):
