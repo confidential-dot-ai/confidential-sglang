@@ -193,9 +193,10 @@ of a needle is retried (Retry-After, else backoff); the mix does not retry its
 429s. Every 429 is counted, never a failure; every other error is. The run passes
 only when no request failed and the token target was reached; `result.json`
 records both. Each request is appended to `requests.jsonl` as it ends, a line
-of totals goes to `minutes.jsonl` every minute, and both logs are fsynced each
-minute: a crash of the process loses nothing, a crash of the host at most that
-minute. Rerun with the same `--out-dir` and the totals and replay position
+of totals goes to `minutes.jsonl` every `--report-every` seconds (a minute by
+default), and both logs are fsynced then: a crash of the process loses at most
+the line it was writing, a crash of the host what came after the last fsync
+that worked. Rerun with the same `--out-dir` and the totals and replay position
 continue from what is on disk. Resuming trusts `requests.jsonl`: do not change
 the dataset, `--token-target` or the flags of a run in progress; start a new
 `--out-dir` instead.
