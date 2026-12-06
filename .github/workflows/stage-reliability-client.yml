@@ -22,6 +22,8 @@ concurrency:
 
 jobs:
   stage:
+    # A manual run too: only these two branches may put their code on the VM.
+    if: github.ref == 'refs/heads/stress/long-run' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
