@@ -196,6 +196,7 @@ from sglang.srt.managers.io_struct import (
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
+    PrefillAdmittedReq,
     ProfileReq,
     ReleaseMemoryOccupationReqInput,
     ReleaseUocrDocReqInput,
@@ -4415,6 +4416,7 @@ class Scheduler(
             else:
                 r.admit_state = "admitted"
                 admitted.append((own, (now - r.admit_t) * rate))
+                self._prefill_admit_notify(r)
                 if own > step:
                     logger.info(
                         f"prefill admit: admitted {r.rid} uncached={own} ahead={ahead} "
@@ -4422,6 +4424,15 @@ class Scheduler(
                         f"deadline={r.admit_deadline:.1f}s"
                     )
         return aborts
+
+    def _prefill_admit_notify(self, req: Req) -> None:
+        """confidential-sglang: tell the tokenizer side that `req` was admitted,
+        so its stream may answer HTTP 200 (serving_base prefetch_first_chunk)."""
+        if self.rust_server is not None:
+            return
+        self.ipc_channels.send_to_tokenizer.send_output(
+            PrefillAdmittedReq(rid=req.rid), req
+        )
 
     def _poll_timeout_aborts(self) -> List[AbortReq]:
         """Emit aborts only; every rank must drop the same requests in the
