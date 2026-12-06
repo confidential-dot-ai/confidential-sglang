@@ -51,6 +51,7 @@ class LongRunTest(unittest.TestCase):
 
     def setUp(self):
         self.fake.capacity, self.fake.wrong_needles, self.fake.down_until = 1000, False, 0.0
+        self.fake.no_usage = False
         self.fake.over_capacity_status = 429
         self.tmp = tempfile.mkdtemp()
         self.dataset = os.path.join(self.tmp, "realmix.json")
@@ -89,6 +90,12 @@ class LongRunTest(unittest.TestCase):
         self.assertEqual(srcs, {"replay", "mix", "needles"})
         replay = [row for row in self.rows() if row["src"] == "replay"]
         self.assertTrue(all(row["prompt_tokens"] for row in replay))
+        needle_rows = [row for row in self.rows() if row["src"] == "needles"]
+        self.assertTrue(all(row["cls"] == "ok" and row["ttft"] is not None and row["prompt_tokens"]
+                            for row in needle_rows), "a needle is streamed, its answer checked and its usage read")
+        self.assertTrue(all(row["ttft"] >= 0.2 for row in needle_rows), "a role-only delta is not the first token")
+        self.assertTrue(all("text" not in row for row in needle_rows), "a right answer is not logged")
+        self.assertEqual(res["total"]["ok_without_usage"], 0)
         self.assertTrue(os.path.getsize(os.path.join(self.out, "minutes.jsonl")) > 0)
         for name in os.listdir(self.out):
             with open(os.path.join(self.out, name)) as f:
@@ -139,6 +146,17 @@ class LongRunTest(unittest.TestCase):
         bad = [row for row in self.rows() if row["src"] == "needles" and row["cls"] == "bad"]
         self.assertTrue(bad)
         self.assertIn("needle missed", bad[0]["err"])
+
+    def test_answers_without_usage_are_counted_not_passed_over(self):
+        self.fake.no_usage = True
+        r = self.run_tool("--mix-concurrency", "0", "--hours", str(3 / 3600), target=10**9)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        total = self.result()["total"]
+        ok = [row["src"] for row in self.rows() if row["cls"] == "ok"]
+        self.assertEqual(set(ok), {"replay", "needles"})
+        self.assertEqual(total["ok_without_usage"], len(ok))
+        self.assertEqual((total["tokens"], total["failures"]), (0, 0))
+        self.assertIn("answers without usage", r.stdout)
 
     def test_a_restart_after_the_end_sends_nothing(self):
         self.assertEqual(self.run_tool(target=1500).returncode, 0)
