@@ -126,6 +126,12 @@ import sys
 sys.path.insert(0, "/opt/confidential-inference/sglang-simulator/src")
 assert importlib.util.find_spec("sglang_simulator.simulation.sglang.launch_server")
 
+# The upstream base version, not the setuptools-scm fallback 0.0.0.dev0.
+import sglang
+from importlib.metadata import version
+assert version("sglang") == sglang.__version__ != "0.0.0.dev0", (version("sglang"), sglang.__version__)
+print("sglang", sglang.__version__)
+
 print("source:", json.load(open("/opt/sglang/SOURCE_RECORD.json")))
 PY
 

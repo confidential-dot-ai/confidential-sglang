@@ -158,18 +158,19 @@ RUN --mount=type=bind,from=dcgm-exporter,source=/,target=/run-dcgm,readonly \
 
 # This checkout's SGLang, editable at /opt/sglang/python (workers and the
 # launcher import it from there). No .git reaches the build, so the version is
-# fixed. uv_cache.json holds the build-time ctime of pyproject.toml (uv's
-# reinstall check, never used in the image): it leaves the dist-info and its
-# RECORD line.
+# fixed: the 0.5.24.devN that upstream's setuptools-scm gives the merged
+# upstream main (past v0.5.23); an upstream merge may move it. uv_cache.json
+# holds the build-time ctime of pyproject.toml (uv's reinstall check, never
+# used in the image): it leaves the dist-info and its RECORD line.
 WORKDIR /opt/sglang
 COPY python /opt/sglang/python
 RUN --mount=type=bind,source=confidential/helpers,target=/run-src/helpers,readonly \
     --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
-    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 SGLANG_BUILD_RUST_EXTS=none \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.5.24.dev0 SGLANG_BUILD_RUST_EXTS=none \
         uv pip install --no-deps --no-build-isolation -e /opt/sglang/python \
-    && dist=/opt/dsv41/lib/python3.12/site-packages/sglang-0.0.0.dev0.dist-info \
+    && dist=$(echo /opt/dsv41/lib/python3.12/site-packages/sglang-*.dist-info) \
     && rm "$dist/uv_cache.json" \
-    && sed -i '/^sglang-0\.0\.0\.dev0\.dist-info\/uv_cache\.json,/d' "$dist/RECORD" \
+    && sed -i '/^sglang-[^/]*\.dist-info\/uv_cache\.json,/d' "$dist/RECORD" \
     && ! grep -q uv_cache "$dist/RECORD" \
     && python -I -B /run-src/helpers/harden_http.py --root /opt/sglang/python/sglang --variant pd \
     && python -I -B /run-src/helpers/harden_media.py --root /opt/sglang/python/sglang \
