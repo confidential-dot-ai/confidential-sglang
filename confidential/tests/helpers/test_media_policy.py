@@ -72,7 +72,7 @@ FORBIDDEN_CALLS = {"open", "download_remote_media", "media_io.download_remote_me
 LIFTED = ("IMAGE_FORMATS", "_URL_SCHEME", "inline_media_bytes", "get_image_bytes", "_open_allowed_image",
           "_load_image", "_fully_load_pil_image", "load_image", "download_remote_media",
           "_normalize_video_input", "get_video_bytes", "_MEDIA_CONTAINER", "_MEDIA_MANIFEST",
-          "inline_media_container", "ImageDecodeError")
+          "inline_media_container", "ImageDecodeError", "_apply_exif_orientation")
 NO_PILLOW = SimpleNamespace(Image=type("Image", (), {}), open=None)
 
 
@@ -95,6 +95,8 @@ def lift(source):
         "_open_any_image": (Image or NO_PILLOW).open,
         "charge_media_buffer": lambda data: None, "charge_base64": lambda encoded: None,
         "is_npu": lambda: False,
+        "ExifTags": __import__("PIL.ExifTags").ExifTags if Image else None,
+        "ImageOps": __import__("PIL.ImageOps").ImageOps if Image else None,
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), COMMON, "exec"), namespace)
     return namespace
@@ -258,6 +260,16 @@ class MediaPolicyTests(unittest.TestCase):
                 image, size = common["load_image"](value, False)
                 self.assertEqual((8, 6), image.size)
                 self.assertIsNone(size)
+
+    @unittest.skipIf(Image is None, "needs Pillow")
+    def test_inline_images_follow_exif_orientation_unless_opted_out(self):
+        common = lift(self.hardened[COMMON])
+        exif = Image.Exif()
+        exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise.
+        value = data_url(encoded("JPEG", exif=exif.tobytes()), "image/jpeg")
+        self.assertEqual((6, 8), common["load_image"](value, False)[0].size)
+        image, _ = common["load_image"](value, False, apply_exif_orientation=False)
+        self.assertEqual((8, 6), image.size)
 
     def test_urls_and_paths_are_refused_without_io(self):
         common = lift(self.hardened[COMMON])

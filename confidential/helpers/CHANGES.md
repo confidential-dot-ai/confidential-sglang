@@ -238,3 +238,26 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
 - `harden_http.py`: #55518 added only a shm unlink to
   `srt/entrypoints/http_server.py`; no new route. `http` pin moved.
 - `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to fe7807659c (2026-12-07)
+
+- `harden_media.py`: upstream #46123 (JPEGs decoded on GPU with torchcodec, EXIF
+  orientation applied by the loader instead of `smart_to_rgb`) added
+  `apply_exif_orientation` to `load_image` and `_load_image`; processors pass
+  it (`base_processor`, `media_artifacts`, the encoder preprocessor). The
+  hardened `load_image` takes the argument and applies the orientation the
+  same way (PIL images through `_apply_exif_orientation`, inline bytes through
+  `_load_image`); without it every image request would raise TypeError.
+  #55425 (bounded decoded audio and video) changed `load_audio`,
+  `VideoDecoderWrapper` and `decode_audio_container`: the text edits still
+  apply once; the decoded-byte checks are upstream's and stay. Pins moved for
+  `media_io.py` `a6381fdd…5a64ed98`, `video_decoder.py`
+  `e3faa20f…54ecf909`, `audio_from_video.py` `5adc7bbb…cf237f15`.
+- `harden_http.py`: #54329 loads plugins in multi-tokenizer HTTP workers
+  (`load_plugins()` in `init_multi_tokenizer`); no new route. `http` pin moved
+  to `1314022e…a621c665`.
+- `harden_dist.py`: #45776 (bidir_prefix_len) changed the decode prefix match in
+  `srt/disaggregation/decode.py`; #54389 bumped the FlashInfer version check in
+  `srt/entrypoints/engine.py`. No listener or network change; the decode
+  bootstrap edit and the engine guard still apply once. Pins moved for engine
+  `7862f8de…2f6d7305` and decode `8fef751a…f5c0e5e4`.

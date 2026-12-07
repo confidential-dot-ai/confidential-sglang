@@ -16,8 +16,8 @@ from pathlib import Path
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
 SOURCE_HASHES = {
-    "srt/multimodal/media_io.py": "98d968b03537f1bcdb2734e99bb836e0e5b04be1dd0b62ee44439eda297ce3ca",
-    "srt/utils/video_decoder.py": "48f3318c2e84371c26ff75d5c6f0468a6243fb01259377bf77a2b832f3b2edf5",
+    "srt/multimodal/media_io.py": "a6381fdd22e9fe3590db5568a6c02cdf308d6bb21e71d6c5ed6e02865a64ed98",
+    "srt/utils/video_decoder.py": "e3faa20fdb79fab97a27346fba273b96a02d87198c3105dbeb376d1a54ecf909",
     "srt/multimodal/cache/identity.py": "2210bf5df04cbd2763a795cc676c2d30e13ff3652591d5845fbbce1f1f662d93",
     "srt/multimodal/processors/mimo_v2.py":
         "2a77c09cbe079c1ddaa8e4547e0e15ba42a9c0bad069bf69db7e57a2901c534a",
@@ -31,7 +31,7 @@ SOURCE_HASHES = {
         "b7146ff5667b4ca61684c48e54c75ee4436ce75086b49c2c15868dfb77bb264f",
     "srt/multimodal/inkling/feature_extraction.py":
         "51bd74ba735aeb493be8f66eb917c69c1b3c10c8a16a021bb37aec7a9ce7ea74",
-    "srt/multimodal/audio_from_video.py": "885a7093a4abe7dca3e80689ee4cc48014ed9a446839fdfc0b9444eab0e8daf3",
+    "srt/multimodal/audio_from_video.py": "5adc7bbb670090b364c4ad9437a15eb4ff39dbaf4061e83326daea95cf237f15",
     "srt/multimodal/processors/transformers_auto.py":
         "af4fec22d171362b3aae97089af4f5d93c1699f6c7fc98d71a29083c0cc38371",
     "srt/multimodal/processors/bailing_mm.py":
@@ -95,18 +95,26 @@ def is_local_media_path(value: str) -> bool:
 def load_image(
     image_file: Union[Image.Image, str, ImageData, bytes],
     gpu_image_decode: GPUImageDecodeMode = True,
+    apply_exif_orientation: bool = True,
 ) -> tuple[Union[torch.Tensor, Image.Image], Optional[tuple[int, int]]]:
     """Load an image given as ImageData, a PIL Image, bytes, a data: URL or base64."""
     if isinstance(image_file, ImageData):
         image_file = image_file.url
     if isinstance(image_file, Image.Image):
         image = _fully_load_pil_image(image_file)
+        if apply_exif_orientation:
+            image = _apply_exif_orientation(image)
         return image, (image.width, image.height)
     if isinstance(image_file, (bytes, str)):
         if isinstance(image_file, bytes):
             charge_media_buffer(image_file)
         image_bytes = inline_media_bytes(image_file)
-        return _load_image(image_bytes=image_bytes, gpu_image_decode=gpu_image_decode), None
+        image = _load_image(
+            image_bytes=image_bytes,
+            gpu_image_decode=gpu_image_decode,
+            apply_exif_orientation=apply_exif_orientation,
+        )
+        return image, None
     raise ValueError(f"Invalid image: {image_file}")
 ''',
         "get_image_bytes": f'''\
