@@ -7,12 +7,13 @@
 #     --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
 #     --output type=oci,dest=router.tar,rewrite-timestamp=true .
 #
-# Every input is pinned: both base images by digest, Debian packages by one
-# snapshot.debian.org timestamp, Rust crates by sgl-model-gateway/Cargo.lock
-# (--locked), maturin by version and hash, Python wheels by SHA-256
-# (requirements.lock). SOURCE_DATE_EPOCH (the commit time) sets the router's
-# build time; the wheel's entries are sorted (canonicalize_wheel.py), and
-# no bytecode is written, so two clean builds give the same image digest.
+# Every input is pinned: both base images by digest, Debian packages by a
+# snapshot.debian.org timestamp per stage, Rust crates by
+# sgl-model-gateway/Cargo.lock (--locked), maturin by version and hash, Python
+# wheels by SHA-256 (requirements.lock). SOURCE_DATE_EPOCH (the commit time)
+# sets the router's build time; the wheel's entries are sorted
+# (canonicalize_wheel.py), and no bytecode is written, so two clean builds give
+# the same image digest.
 #
 # The router-wheel stage is also the engine image's router
 # (confidential/engine/Dockerfile copies it verbatim): the DeepSeek-V4.1
@@ -62,6 +63,17 @@ LABEL ai.confidential.build.source-date-epoch="${SOURCE_DATE_EPOCH}"
 ENV CI_DIAGNOSTIC_SOURCE_REVISION=${SOURCE_REVISION} \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/tmp
+# The base image's Debian packages, upgraded from one snapshot.debian.org
+# timestamp (bookworm and bookworm-security); its own apt sources are not read.
+ARG RUNTIME_DEBIAN_SNAPSHOT=20261201T000000Z
+RUN printf 'deb http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
+        "${RUNTIME_DEBIAN_SNAPSHOT}" "${RUNTIME_DEBIAN_SNAPSHOT}" > /tmp/snapshot.list \
+    && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
+        -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list \
+        -o Dir::Etc::SourceParts=/dev/null upgrade -y --no-install-recommends \
+    && rm -rf /tmp/snapshot.list /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb \
+        /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache
 # No pip cache: with one, pip writes its self-check state with the wall-clock
 # time under /root/.cache/pip. No bytecode: a .pyc records the mtime of its
 # source at import time, which is the install time.

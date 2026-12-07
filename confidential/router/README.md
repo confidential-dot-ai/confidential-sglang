@@ -17,8 +17,9 @@ DeepSeek-V4.1 launcher runs the router inside the pair pod.
 | `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`) in the pinned build image |
 
 Pins: the Rust 1.90.0 build image and the Python runtime image by digest,
-Debian packages by one `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT`),
-crates by `sgl-model-gateway/Cargo.lock` (committed; the build uses
+Debian packages by `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT` for
+the build stage; `RUNTIME_DEBIAN_SNAPSHOT` for the runtime image, whose
+packages are upgraded from it), crates by `sgl-model-gateway/Cargo.lock` (committed; the build uses
 `--locked`), maturin by version and SHA-256, Python wheels by SHA-256.
 `SOURCE_DATE_EPOCH` sets the router's build time. Build with BuildKit
 `rewrite-timestamp=true`; two clean builds give the same digest.

@@ -37,6 +37,15 @@ class RouterRecipeTests(unittest.TestCase):
         self.assertIn("rm -f /etc/apt/sources.list.d/*", DOCKERFILE)
         self.assertNotIn("deb.debian.org", DOCKERFILE)
 
+    def test_runtime_stage_upgrades_from_a_snapshot(self):
+        runtime = DOCKERFILE.split("\nFROM ")[-1]
+        self.assertRegex(runtime, r"(?m)^ARG RUNTIME_DEBIAN_SNAPSHOT=\d{8}T\d{6}Z$")
+        self.assertIn("archive/debian/%s bookworm main", runtime)
+        self.assertIn("archive/debian-security/%s bookworm-security main", runtime)
+        self.assertIn("-o Dir::Etc::SourceParts=/dev/null upgrade -y", runtime)
+        for path in ("/var/lib/apt/lists/*", "/var/log/dpkg.log", "/var/cache/ldconfig/aux-cache"):
+            self.assertIn(path, runtime)
+
     def test_inputs_are_locked(self):
         self.assertIn("maturin build --locked", DOCKERFILE)
         self.assertIn("--require-hashes -r /inputs/requirements.lock", DOCKERFILE)
