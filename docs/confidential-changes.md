@@ -687,3 +687,18 @@ name; the DSV4.1 launcher watches its marker path):
   their ranks, write their own progress files, and a stall of the second
   fails the pair), `test_pair_progress.py` (a second prefill's progress file
   follows the first's ranks; fails without the change).
+
+## Pillow 13.0.0 in the engine image (2026-12-07)
+
+- `confidential/engine/requirements.in`: pillow 12.3.0 to 13.0.0
+  ([vulnwatch#892](https://github.com/confidential-dot-ai/vulnwatch/issues/892)).
+  `confidential/ci/test-requirements.in` follows.
+- `python/sglang/srt/multimodal/deepseek_v41_image_processing.py`
+  `patchify_image`: the PIL path resizes in two bicubic passes in Pillow
+  12.3's order (`resize_bicubic`), so its patches match Pillow 12.3 and the
+  Rust and GPU backends. Pillow 13 resizes height first when the height
+  shrinks more than twice as much as the width.
+- `python/pyproject*.toml` keep `pillow<13`: sglang-mm, the DSV4.1 GPU path,
+  the Triton Lanczos kernel and dynamo-multimodal reproduce Pillow 12.x.
+- Tests: `test_deepseek_v41_image_processing.py` (fails under Pillow 13
+  without the change).
