@@ -98,6 +98,16 @@ const PREFILL_BUSY_RETRY_AFTER_SECONDS: u64 = 5;
 /// Arbitrary; one prefill scheduler step is well under it.
 const PREFILL_VERDICT_GRACE: Duration = Duration::from_secs(2);
 
+/// True when an SSE chunk holds only comments (keep-alives) and blank lines,
+/// i.e. no event a client could act on. A chunk that splits a line counts as
+/// data, so the caller relays rather than holds it.
+fn is_sse_comment_only(chunk: &[u8]) -> bool {
+    chunk
+        .split(|&c| c == b'\n')
+        .all(|line| matches!(line, [] | [b'\r'] | [b':', ..]))
+        && chunk.last().is_none_or(|&c| c == b'\n')
+}
+
 fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
     worker
         .metadata()
@@ -933,11 +943,13 @@ impl PDRouter {
         let mut decode_early = None;
 
         // A streaming request without logprobs needs nothing from prefill's
-        // body, and decode sends its headers only with its first token, i.e.
-        // once prefill's KV has arrived. So relay decode as soon as its 2xx
-        // headers do, instead of after prefill's response, which trails the
-        // KV transfer by a prefill scheduler iteration. Prefill keeps being
-        // driven by the stream task; its failure ends the client stream.
+        // body, so relay decode once prefill can no longer refuse the request,
+        // not after prefill's response; the stream task keeps driving prefill.
+        // Decode's 2xx alone does not show that: past SGLANG_STREAM_KEEPALIVE_AFTER_S
+        // it answers 200 with SSE keep-alives before its first token, and a later
+        // prefill 429 could then only end the client's stream. So hold decode's
+        // response until prefill answers (a PD prefill with admission on sends
+        // 2xx only once admitted) or decode sends data.
         if context.is_stream && !context.return_logprob {
             loop {
                 tokio::select! {
@@ -956,18 +968,58 @@ impl PDRouter {
                     leg = &mut decode_leg => {
                         match leg {
                             Ok((decode, _decode_guard, Ok(res))) if res.status().is_success() => {
-                                events::RequestReceivedEvent {}.emit();
                                 let status = StatusCode::from_u16(res.status().as_u16())
                                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                                 let response_headers =
                                     header_utils::preserve_response_headers(res.headers());
+                                let mut body = res.bytes_stream();
+                                let mut held: Vec<Result<bytes::Bytes, reqwest::Error>> =
+                                    Vec::new();
+                                while prefill_result.is_none() {
+                                    tokio::select! {
+                                        biased;
+                                        pr = &mut prefill_fut => {
+                                            prefill_result = Some(pr);
+                                            if let Some(slot) = &slot {
+                                                slot.release();
+                                            }
+                                        }
+                                        chunk = body.next() => {
+                                            let data = match &chunk {
+                                                Some(Ok(b)) => !is_sse_comment_only(b),
+                                                // An error or the end: nothing left to hold.
+                                                _ => true,
+                                            };
+                                            if let Some(chunk) = chunk {
+                                                held.push(chunk);
+                                            }
+                                            if data {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if matches!(&prefill_result, Some(r) if !matches!(r, Ok(r) if r.status().is_success()))
+                                {
+                                    // Prefill refused or failed before decode sent
+                                    // data: drop decode (closing its connection
+                                    // aborts it) and answer prefill's status below.
+                                    debug!(
+                                        ci_event = "decode_stream_held_prefill_failed",
+                                        held_chunks = held.len(),
+                                        "Prefill failed while decode's stream was held"
+                                    );
+                                    drop(body);
+                                    break;
+                                }
+                                events::RequestReceivedEvent {}.emit();
                                 let completion = Self::prefill_completion(
                                     prefill_result,
                                     prefill_fut,
                                     prefill.url().to_string(),
                                 );
                                 let mut response = self.create_streaming_response(
-                                    res.bytes_stream(),
+                                    futures_util::stream::iter(held).chain(body),
                                     status,
                                     None,
                                     false,
@@ -2311,6 +2363,37 @@ impl RouterTrait for PDRouter {
 mod tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType};
+
+    #[test]
+    fn test_sse_comment_only() {
+        for held in [
+            &b": keep-alive\n\n"[..],
+            b":\r\n\r\n",
+            b"",
+            b"\n",
+            b": a\n: b\n\n",
+        ] {
+            assert!(
+                is_sse_comment_only(held),
+                "{:?}",
+                String::from_utf8_lossy(held)
+            );
+        }
+        for data in [
+            &b"data: {\"text\":\"x\"}\n\n"[..],
+            b": keep-alive\n\ndata: x\n\n",
+            b"event: error\n\n",
+            b": keep-al",
+            b"data: [DONE]\n\n",
+            b"\rdata: x\n\n",
+        ] {
+            assert!(
+                !is_sse_comment_only(data),
+                "{:?}",
+                String::from_utf8_lossy(data)
+            );
+        }
+    }
 
     fn create_test_pd_router() -> PDRouter {
         let worker_registry = Arc::new(WorkerRegistry::new());

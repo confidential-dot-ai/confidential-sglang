@@ -18,12 +18,11 @@ use tower::ServiceExt;
 
 use crate::common::{
     mock_worker::{
-        clear_fail_delay_ms, clear_fail_status_code, clear_slow_stream_chunks,
-        clear_stream_error_after_chunks, get_stream_tracking_state, reset_stream_tracker,
-        set_fail_delay_ms, set_fail_status_code, set_slow_stream_chunks,
-        set_stream_error_after_chunks, take_request_arrivals, wait_for_stream_finish,
-        StreamTrackingState,
-        MOCK_STREAM_BUFFER,
+        clear_fail_delay_ms, clear_fail_status_code, clear_keepalive_first_ms,
+        clear_slow_stream_chunks, clear_stream_error_after_chunks, get_stream_tracking_state,
+        reset_stream_tracker, set_fail_delay_ms, set_fail_status_code, set_keepalive_first_ms,
+        set_slow_stream_chunks, set_stream_error_after_chunks, take_request_arrivals,
+        wait_for_stream_finish, MockWorkerConfig, StreamTrackingState, MOCK_STREAM_BUFFER,
     },
     AppTestContext, TestRouterConfig, TestWorkerConfig,
 };
@@ -972,6 +971,7 @@ mod upstream_cancel_tests {
     /// silent regression — the inner `select! { ... _ = tx.closed() }`
     /// in `handle_streaming_with_tool_interception` is the load-bearing
     /// piece.
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_tool_interception_streaming_cancel_on_client_disconnect() {
         use smg::routers::{RouterFactory, RouterTrait};
@@ -1109,6 +1109,7 @@ mod upstream_cancel_tests {
     /// `request_builder.send().await`, the mock would complete its sleep,
     /// initialise the tracker, and `get_stream_tracking_state` would
     /// return `Some(...)`.
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_tool_interception_cancel_during_send() {
         use smg::routers::{RouterFactory, RouterTrait};
@@ -1221,6 +1222,7 @@ mod upstream_cancel_tests {
     /// upstream errors mid-stream, the gateway must NOT persist a torn
     /// response. Mirrors `test_responses_simple_streaming_error_skips_persistence`
     /// for the MCP-interception branch (streaming.rs:1023-1033).
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_tool_interception_streaming_error_skips_persistence() {
         use data_connector::ResponseId;
@@ -2531,6 +2533,149 @@ mod upstream_cancel_tests {
 
         clear_fail_delay_ms(prefill_port);
         clear_fail_status_code(prefill_port);
+        ctx.shutdown().await;
+    }
+
+    async fn pd_pair_ctx(
+        prefill: MockWorkerConfig,
+        decode: MockWorkerConfig,
+        router_port: u16,
+    ) -> AppTestContext {
+        let config = RouterConfig::builder()
+            .prefill_decode_mode(
+                vec![(format!("http://127.0.0.1:{}", prefill.port), None)],
+                vec![format!("http://127.0.0.1:{}", decode.port)],
+            )
+            .round_robin_policy()
+            .host("127.0.0.1")
+            .port(router_port)
+            .max_payload_size(256 * 1024 * 1024)
+            .request_timeout_secs(600)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        AppTestContext::new_with_config(config, vec![prefill, decode]).await
+    }
+
+    fn stream_request() -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_string(&json!({ "text": "x", "stream": true })).unwrap(),
+            ))
+            .unwrap()
+    }
+
+    /// A decode that answers 200 with keep-alives before its first token must
+    /// not hide a later prefill refusal: the client gets prefill's 429.
+    #[tokio::test]
+    async fn test_pd_prefill_refusal_after_decode_keepalive_is_429() {
+        let prefill_port = 20461;
+        let decode_port = 20462;
+        set_fail_status_code(prefill_port, 429);
+        set_fail_delay_ms(prefill_port, 400);
+        set_keepalive_first_ms(decode_port, 5_000);
+        let ctx = pd_pair_ctx(
+            {
+                let mut w = TestWorkerConfig::prefill(prefill_port);
+                w.fail_rate = 1.0;
+                w
+            },
+            TestWorkerConfig::decode(decode_port),
+            4461,
+        )
+        .await;
+        let app = ctx.create_app().await;
+
+        let resp = tokio::time::timeout(Duration::from_secs(3), app.oneshot(stream_request()))
+            .await
+            .expect("answered before decode's first token")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key("retry-after"));
+        let _ = resp.into_body().collect().await;
+
+        clear_keepalive_first_ms(decode_port);
+        clear_fail_delay_ms(prefill_port);
+        clear_fail_status_code(prefill_port);
+        ctx.shutdown().await;
+    }
+
+    /// Held keep-alives are relayed, in order, once prefill admits the request.
+    #[tokio::test]
+    async fn test_pd_held_keepalive_stream_completes() {
+        let prefill_port = 20463;
+        let decode_port = 20464;
+        set_keepalive_first_ms(decode_port, 800);
+        let ctx = pd_pair_ctx(
+            {
+                let mut w = TestWorkerConfig::prefill(prefill_port);
+                w.response_delay_ms = 300;
+                w
+            },
+            TestWorkerConfig::decode(decode_port),
+            4463,
+        )
+        .await;
+        let app = ctx.create_app().await;
+
+        let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(stream_request()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        let keepalive = text
+            .find(":keep-alive")
+            .or_else(|| text.find(": keep-alive"));
+        let data = text.find("Mock response");
+        assert!(
+            matches!((keepalive, data), (Some(k), Some(d)) if k < d),
+            "keep-alive then data: {text}"
+        );
+        assert!(text.contains("[DONE]"), "{text}");
+
+        clear_keepalive_first_ms(decode_port);
+        ctx.shutdown().await;
+    }
+
+    /// Decode data proves prefill's KV arrived, so it is relayed at once,
+    /// without waiting for prefill's own response.
+    #[tokio::test]
+    async fn test_pd_decode_data_relays_before_prefill_answers() {
+        let prefill_port = 20465;
+        let decode_port = 20466;
+        let ctx = pd_pair_ctx(
+            {
+                let mut w = TestWorkerConfig::prefill(prefill_port);
+                w.response_delay_ms = 2_000;
+                w
+            },
+            TestWorkerConfig::decode(decode_port),
+            4465,
+        )
+        .await;
+        let app = ctx.create_app().await;
+
+        let started = std::time::Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(stream_request()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "headers came after prefill: {:?}",
+            started.elapsed()
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("Mock response"));
+
         ctx.shutdown().await;
     }
 

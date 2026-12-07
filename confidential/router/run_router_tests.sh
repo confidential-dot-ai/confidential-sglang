@@ -7,6 +7,8 @@
 # Cargo.lock (--locked). The tests need protoc (build.rs) and redis-server
 # (the reliability tests' history backend), installed from the same
 # snapshot.debian.org timestamp as the image's build stage.
+# The image builds without the `wasm` feature; the last run keeps that code
+# compiled and tested.
 # SOURCE_DATE_EPOCH is the commit time, as in the image build.
 # WORK_DIR (default: a new temporary directory) holds the Cargo registry and
 # target directory; reuse it to make a second run fast.
@@ -44,4 +46,6 @@ docker run --rm \
     apt-get install -y -qq --no-install-recommends protobuf-compiler libprotobuf-dev redis-server >/dev/null
     cargo test --locked --features vendored-openssl --lib
     cargo test --locked --features vendored-openssl --test reliability_tests
+    cargo test --locked --features vendored-openssl,mcp --test reliability_tests -- tool_interception mock_mcp_server
+    cargo test --locked --features vendored-openssl,wasm --lib --test wasm_test
   '

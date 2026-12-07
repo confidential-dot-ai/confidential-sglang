@@ -13,11 +13,13 @@ use smg::{
     routers::{conversations, RouterFactory},
 };
 
+#[cfg(feature = "mcp")]
 use crate::common::{
     mock_mcp_server::MockMCPServer,
     mock_worker::{HealthStatus, MockWorker, MockWorkerConfig, WorkerType},
 };
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
     // Start mock MCP server
@@ -503,6 +505,7 @@ fn test_json_serialization() {
     assert_eq!(parsed.tools.as_ref().map(|t| t.len()), Some(1));
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn test_multi_turn_loop_with_mcp() {
     // This test verifies the multi-turn loop functionality:
@@ -663,6 +666,7 @@ async fn test_multi_turn_loop_with_mcp() {
     mcp.stop().await;
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn test_max_tool_calls_limit() {
     // This test verifies that max_tool_calls is respected
@@ -782,6 +786,7 @@ async fn test_max_tool_calls_limit() {
 
 /// Helper function to set up common test infrastructure for streaming MCP tests
 /// Returns (mcp_server, worker, router, temp_dir)
+#[cfg(feature = "mcp")]
 async fn setup_streaming_mcp_test() -> (
     MockMCPServer,
     MockWorker,
@@ -829,6 +834,7 @@ async fn setup_streaming_mcp_test() -> (
 }
 
 /// Parse SSE (Server-Sent Events) stream into structured events
+#[cfg(feature = "mcp")]
 fn parse_sse_events(body: &str) -> Vec<(Option<String>, serde_json::Value)> {
     let mut events = Vec::new();
     let blocks: Vec<&str> = body
@@ -863,6 +869,7 @@ fn parse_sse_events(body: &str) -> Vec<(Option<String>, serde_json::Value)> {
     events
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn test_streaming_with_mcp_tool_calls() {
     // This test verifies that streaming works with MCP tool calls:
@@ -1153,6 +1160,7 @@ async fn test_streaming_with_mcp_tool_calls() {
     mcp.stop().await;
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn test_streaming_multi_turn_with_mcp() {
     // Test streaming with multiple tool call rounds

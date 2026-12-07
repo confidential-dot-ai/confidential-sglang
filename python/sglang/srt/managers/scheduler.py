@@ -196,6 +196,7 @@ from sglang.srt.managers.io_struct import (
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
+    PrefillStartedReq,
     ProfileReq,
     ReleaseMemoryOccupationReqInput,
     ReleaseUocrDocReqInput,
@@ -4354,7 +4355,7 @@ class Scheduler(
             r
             for r in list(self.disagg_prefill_bootstrap_queue.queue)
             + list(self.waiting_queue)
-            if r.admit_state in ("new", "admitted")
+            if r.admit_state in ("new", "admitted", "started")
         ]
         if not any(r.admit_state == "new" for r in pending):
             return []
@@ -4378,7 +4379,8 @@ class Scheduler(
         admitted: List[Tuple[int, float]] = []
         aborts: List[AbortReq] = []
         for r in pending:
-            if r.admit_state == "admitted":
+            # A started request back in the queue (preempted) is still work ahead.
+            if r.admit_state in ("admitted", "started"):
                 admitted.append((r.admit_uncached, (now - r.admit_t) * rate))
                 continue
             own = r.admit_uncached
@@ -4422,6 +4424,27 @@ class Scheduler(
                         f"deadline={r.admit_deadline:.1f}s"
                     )
         return aborts
+
+    def _prefill_start_mark(self, reqs: List[Req]) -> None:
+        """confidential-sglang: release the stream of each admitted PD prefill
+        request entering its first prefill step. Until then the waiting
+        timeout or a bootstrap failure can still refuse it, and that refusal
+        must reach the PD router as an HTTP 429, not inside a 200 stream.
+        `admit_state` is "admitted" on rank 0 only, so only rank 0 sends."""
+        for req in reqs:
+            if req.admit_state == "admitted":
+                req.admit_state = "started"
+                self._prefill_start_notify(req)
+
+    def _prefill_start_notify(self, req: Req) -> None:
+        """confidential-sglang: tell the tokenizer side that `req` started its
+        prefill, so its stream may answer HTTP 200 (serving_base
+        prefetch_first_chunk)."""
+        if self.rust_server is not None:
+            return
+        self.ipc_channels.send_to_tokenizer.send_output(
+            PrefillStartedReq(rid=req.rid), req
+        )
 
     def _poll_timeout_aborts(self) -> List[AbortReq]:
         """Emit aborts only; every rank must drop the same requests in the
@@ -5294,6 +5317,7 @@ class Scheduler(
         )
 
         set_time_batch(can_run_list, "set_forward_entry_time")
+        self._prefill_start_mark(can_run_list)
 
         # Create a new batch
         new_batch = ScheduleBatch.init_new(

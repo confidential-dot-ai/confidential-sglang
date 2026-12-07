@@ -527,7 +527,7 @@ struct CliArgs {
     #[arg(long, default_value = "memory", value_parser = ["memory", "none", "oracle", "postgres", "redis"], help_heading = "Backend")]
     history_backend: String,
 
-    /// Enable WebAssembly support
+    /// Enable WebAssembly support (needs a build with the `wasm` feature)
     #[arg(long, default_value_t = false, help_heading = "Backend")]
     enable_wasm: bool,
 

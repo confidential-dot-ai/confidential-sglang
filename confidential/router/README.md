@@ -14,7 +14,7 @@ DeepSeek-V4.1 launcher runs the router inside the pair pod.
 | `canonicalize_wheel.py` | Sorts the wheel's entries so two builds give the same wheel |
 | `private_router.py` | `/usr/local/bin/ci-sglang-router`, the entrypoint (below) |
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
-| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`) in the pinned build image |
+| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the pinned build image |
 
 Pins: the Rust 1.90.0 build image and the Python runtime image by digest,
 Debian packages by one `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT`),
@@ -70,6 +70,8 @@ router commits). In this fork:
 - PD request errors log fixed event names (`ci_event`), roles and status
   numbers, never worker error bodies, URLs or error text.
 - Discovered prefill/decode pairs (below).
+- Service discovery builds its Kubernetes client from four pinned values,
+  without a kubeconfig (below).
 - rustls uses the aws-lc-rs provider, not ring, with X25519MLKEM768 as the
   first key exchange group: the Kubernetes API client of
   `--service-discovery`, the TLS listener, and the worker client when a CA or
@@ -110,3 +112,45 @@ Pods without the annotations keep upstream discovery: one worker on
 A worker added through `POST /workers` with `labels: {"pd_pair": "<name>"}`
 pairs the same way. This replaces the public image's `CI_ROUTER_PD_PAIRS`
 environment value (exactly two fixed URL pairs).
+
+## Kubernetes client
+
+With `--service-discovery`, the router builds its Kubernetes API client from
+these environment values only:
+
+| Variable | Value |
+| --- | --- |
+| `CI_ROUTER_KUBE_API_SERVER` | The API server URL; it must be `https` |
+| `CI_ROUTER_KUBE_TLS_SERVER_NAME` | The name the API server certificate must hold |
+| `CI_ROUTER_KUBE_CA_FILE` | A PEM file of the CA certificates the router trusts for the API server, and no others |
+| `CI_ROUTER_KUBE_TOKEN_FILE` | The bearer token file |
+
+The namespace is `--service-discovery-namespace`, as before.
+`ci-sglang-router` passes its environment to the router unchanged.
+
+The router does not read a kubeconfig: not `KUBECONFIG`, not
+`~/.kube/config`, not the in-cluster service account files, and not the
+client's `KUBE_RS_DEBUG_*` overrides. A kubeconfig can name a command that
+the Kubernetes client runs to get credentials (`users[].user.exec`, or the
+`gcp` auth provider's `cmd-path`); this is documented Kubernetes behaviour,
+and the client library has no option to turn it off. A router that read a
+kubeconfig would therefore run any command that a file it can read, or an
+environment value naming such a file, tells it to. Building the client from
+four values leaves no such path. A unit test in `service_discovery.rs` starts
+discovery with `KUBECONFIG` naming a file that is not a kubeconfig, which the
+default loader would fail on; `confidential/tests/router/test_recipe.py`
+fails if `sgl-model-gateway/src` calls the client's kubeconfig or default
+loaders.
+
+The client re-reads the token file about once a minute, so a projected
+service account token that the kubelet rotates keeps working. The token file
+must exist when the router starts.
+
+If a value is missing or invalid, the router logs the error and runs without
+discovery, so it has no workers. Discovery does not retry. A router without
+`--service-discovery`, such as the prefill/decode router of a pair, reads
+none of these values.
+
+The CA and token files come from a volume that the cluster supplies, so the
+TLS check proves only that the router talks to the API server the cluster
+chose. The API server stays outside the trust boundary.

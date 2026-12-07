@@ -8,12 +8,14 @@ use data_connector::{
     StorageFactoryConfig,
 };
 use reqwest::Client;
-use smg_mcp::McpManager;
 use tracing::debug;
 
+#[cfg(feature = "wasm")]
+use crate::wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager};
 use crate::{
     config::RouterConfig,
     core::{steps::WorkflowEngines, JobQueue, LoadMonitor, WorkerRegistry, WorkerService},
+    mcp::McpManager,
     middleware::TokenBucket,
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
@@ -21,7 +23,6 @@ use crate::{
     routers::router_manager::RouterManager,
     tokenizer::registry::TokenizerRegistry,
     tool_parser::ParserFactory as ToolParserFactory,
-    wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
 };
 
 /// Error type for AppContext builder
@@ -65,6 +66,7 @@ pub struct AppContext {
     pub worker_job_queue: Arc<OnceLock<Arc<JobQueue>>>,
     pub workflow_engines: Arc<OnceLock<WorkflowEngines>>,
     pub mcp_manager: Arc<OnceLock<Arc<McpManager>>>,
+    #[cfg(feature = "wasm")]
     pub wasm_manager: Option<Arc<WasmModuleManager>>,
     pub worker_service: Arc<WorkerService>,
     pub inflight_tracker: Arc<InFlightRequestTracker>,
@@ -95,6 +97,7 @@ pub struct AppContextBuilder {
     worker_job_queue: Option<Arc<OnceLock<Arc<JobQueue>>>>,
     workflow_engines: Option<Arc<OnceLock<WorkflowEngines>>>,
     mcp_manager: Option<Arc<OnceLock<Arc<McpManager>>>>,
+    #[cfg(feature = "wasm")]
     wasm_manager: Option<Arc<WasmModuleManager>>,
 }
 
@@ -135,6 +138,7 @@ impl AppContextBuilder {
             worker_job_queue: None,
             workflow_engines: None,
             mcp_manager: None,
+            #[cfg(feature = "wasm")]
             wasm_manager: None,
         }
     }
@@ -228,6 +232,7 @@ impl AppContextBuilder {
         self
     }
 
+    #[cfg(feature = "wasm")]
     pub fn wasm_manager(mut self, wasm_manager: Option<Arc<WasmModuleManager>>) -> Self {
         self.wasm_manager = wasm_manager;
         self
@@ -287,6 +292,7 @@ impl AppContextBuilder {
             mcp_manager: self
                 .mcp_manager
                 .ok_or(AppContextBuildError("mcp_manager"))?,
+            #[cfg(feature = "wasm")]
             wasm_manager: self.wasm_manager,
             worker_service,
             inflight_tracker: InFlightRequestTracker::new(),
@@ -504,7 +510,7 @@ impl AppContextBuilder {
         // Always create with empty config and defaults
         debug!("Initializing MCP manager with empty config and default settings (5 min TTL, 100 max connections)");
 
-        let empty_config = smg_mcp::McpConfig {
+        let empty_config = crate::mcp::McpConfig {
             servers: Vec::new(),
             pool: Default::default(),
             proxy: None,
@@ -526,6 +532,7 @@ impl AppContextBuilder {
     }
 
     /// Create wasm manager if enabled in config
+    #[cfg(feature = "wasm")]
     fn with_wasm_manager(mut self, config: &RouterConfig) -> Result<Self, String> {
         self.wasm_manager = if config.enable_wasm {
             Some(Arc::new(
@@ -535,6 +542,15 @@ impl AppContextBuilder {
         } else {
             None
         };
+        Ok(self)
+    }
+
+    /// Refuse `--enable-wasm` instead of ignoring it: this build has no WASM runtime.
+    #[cfg(not(feature = "wasm"))]
+    fn with_wasm_manager(self, config: &RouterConfig) -> Result<Self, String> {
+        if config.enable_wasm {
+            return Err("--enable-wasm needs a router built with the `wasm` feature".to_string());
+        }
         Ok(self)
     }
 }
@@ -610,6 +626,26 @@ mod tests {
 
         bucket.return_tokens_sync(1.0);
         assert!(bucket.try_acquire(1.0).await.is_ok());
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    #[test]
+    fn enable_wasm_without_wasm_feature_is_an_error() {
+        let config = RouterConfig {
+            enable_wasm: true,
+            ..RouterConfig::default()
+        };
+        let err = AppContextBuilder::new()
+            .with_wasm_manager(&config)
+            .err()
+            .expect("--enable-wasm must fail without the wasm feature");
+        assert!(
+            err.contains("--enable-wasm"),
+            "with_wasm_manager(enable_wasm) = {err}"
+        );
+        assert!(AppContextBuilder::new()
+            .with_wasm_manager(&RouterConfig::default())
+            .is_ok());
     }
 
     mod post_quantum_tls {

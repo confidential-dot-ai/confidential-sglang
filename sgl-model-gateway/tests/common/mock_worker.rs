@@ -458,7 +458,22 @@ async fn generate_handler(
         // Add [DONE] event
         events.push(Ok(Event::default().data("[DONE]")));
 
-        let stream = stream::iter(events);
+        // Like an engine past SGLANG_STREAM_KEEPALIVE_AFTER_S: 200 and a
+        // keep-alive comment at once, the first token later.
+        let stream = match get_keepalive_first_ms_for_port(config.port) {
+            Some(ms) => stream::iter(vec![Ok::<_, Infallible>(
+                Event::default().comment("keep-alive"),
+            )])
+            .chain(
+                stream::once(async move {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(ms)).await;
+                    stream::iter(events)
+                })
+                .flatten(),
+            )
+            .boxed(),
+            None => stream::iter(events).boxed(),
+        };
 
         (
             [("x-worker-id", worker_id)],
@@ -1595,6 +1610,30 @@ pub fn clear_fail_delay_ms(port: u16) {
     if let Some(map) = FAIL_DELAY_MS.get() {
         map.lock().unwrap().remove(&port);
     }
+}
+
+// When set for `port`, a `/generate` stream sends a keep-alive comment at once
+// and its events this many ms later.
+static KEEPALIVE_FIRST_MS: OnceLock<Mutex<HashMap<u16, u64>>> = OnceLock::new();
+
+pub fn set_keepalive_first_ms(port: u16, ms: u64) {
+    let map = KEEPALIVE_FIRST_MS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap().insert(port, ms);
+}
+
+pub fn clear_keepalive_first_ms(port: u16) {
+    if let Some(map) = KEEPALIVE_FIRST_MS.get() {
+        map.lock().unwrap().remove(&port);
+    }
+}
+
+fn get_keepalive_first_ms_for_port(port: u16) -> Option<u64> {
+    KEEPALIVE_FIRST_MS
+        .get()?
+        .lock()
+        .unwrap()
+        .get(&port)
+        .copied()
 }
 
 fn get_fail_delay_ms_for_port(port: u16) -> Option<u64> {

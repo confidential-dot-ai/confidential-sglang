@@ -688,6 +688,15 @@ name; the DSV4.1 launcher watches its marker path):
   fails the pair), `test_pair_progress.py` (a second prefill's progress file
   follows the first's ranks; fails without the change).
 
+## Router: service discovery without a kubeconfig (2026-12-07)
+
+- `sgl-model-gateway/src/service_discovery.rs`: the discovery client is built
+  from four `CI_ROUTER_KUBE_*` environment values, not from a kubeconfig,
+  which can name a command that the Kubernetes client runs. A router started
+  with `--service-discovery` needs all four, so confidential-inference must
+  set them in its chart before it pins a record with this router. Details and
+  tests: `confidential/router/README.md`, "Kubernetes client".
+
 ## Router TLS prefers X25519MLKEM768 (2026-12-03)
 
 - rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
