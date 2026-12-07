@@ -1,6 +1,7 @@
 // These modules are used by tests and benchmarks
 #![allow(dead_code)]
 
+#[cfg(feature = "mcp")]
 pub mod mock_mcp_server;
 pub mod mock_openai_server;
 pub mod mock_worker;
@@ -386,7 +387,7 @@ pub async fn create_test_context(config: RouterConfig) -> Arc<AppContext> {
     }
 
     // Initialize MCP manager with empty config
-    use smg_mcp::{McpConfig, McpManager};
+    use smg::mcp::{McpConfig, McpManager};
     let empty_config = McpConfig {
         servers: vec![],
         pool: Default::default(),
@@ -510,7 +511,7 @@ pub async fn create_test_context_with_parsers(config: RouterConfig) -> Arc<AppCo
     }
 
     // Initialize MCP manager with empty config
-    use smg_mcp::{McpConfig, McpManager};
+    use smg::mcp::{McpConfig, McpManager};
     let empty_config = McpConfig {
         servers: vec![],
         pool: Default::default(),
@@ -531,11 +532,12 @@ pub async fn create_test_context_with_parsers(config: RouterConfig) -> Arc<AppCo
 }
 
 /// Helper function to create AppContext for tests with MCP config from file
+#[cfg(feature = "mcp")]
 pub async fn create_test_context_with_mcp_config(
     config: RouterConfig,
     mcp_config_path: &str,
 ) -> Arc<AppContext> {
-    use smg_mcp::{McpConfig, McpManager};
+    use smg::mcp::{McpConfig, McpManager};
 
     let client = reqwest::Client::new();
 

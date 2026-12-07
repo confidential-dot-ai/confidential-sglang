@@ -291,7 +291,7 @@ pub struct McpWorkflowData {
     pub app_context: Option<Arc<AppContext>>,
     /// Connected MCP client (transient, not serialized)
     #[serde(skip, default)]
-    pub mcp_client: Option<Arc<rmcp::service::RunningService<rmcp::RoleClient, ()>>>,
+    pub mcp_client: Option<Arc<crate::mcp::McpClient>>,
 }
 
 impl WorkflowData for McpWorkflowData {
