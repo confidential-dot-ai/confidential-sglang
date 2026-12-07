@@ -11,6 +11,8 @@ edition = "2021"
 default = ["grpc-client"]
 grpc-client = []
 grpc-server = []
+# WASM middleware (--enable-wasm). Off by default: it pulls in the wasmtime runtime.
+wasm = ["dep:smg-wasm", "dep:wasmtime"]
 
 vendored-openssl = ["openssl/vendored"]
 
@@ -89,7 +91,7 @@ smg-auth = "=1.0.0"
 wfaas = "=1.0.2"
 data-connector = "=1.0.0"
 smg-mcp = "=1.0.0"
-smg-wasm = "=1.0.0"
+smg-wasm = { version = "=1.0.0", optional = true }
 smg-mesh = "=1.0.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2.2"
@@ -128,7 +130,7 @@ redis = { version = "0.27.6", features = ["tokio-comp", "json", "connection-mana
 
 # wasm dependencies
 sha2 = "0.10"
-wasmtime = { version = "38.0", features = ["component-model", "async"] }
+wasmtime = { version = "38.0", features = ["component-model", "async"], optional = true }
 
 [build-dependencies]
 chrono = { version = "0.4", features = ["clock"] }
@@ -147,6 +149,10 @@ tonic-v12 = { version = "0.12.3", package = "tonic" }
 serial_test = "3.0"
 rsa = { version = "0.9", features = ["sha2"] }
 
+[[test]]
+name = "wasm_test"
+required-features = ["wasm"]
+
 [[bench]]
 name = "consistent_hash_bench"
 harness = false
@@ -155,6 +161,7 @@ path = "benches/consistent_hash_bench.rs"
 name = "wasm_middleware_latency"
 harness = false
 path = "benches/wasm_middleware_latency.rs"
+required-features = ["wasm"]
 [[bench]]
 name = "request_processing"
 harness = false

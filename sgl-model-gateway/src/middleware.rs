@@ -27,6 +27,17 @@ use tower_http::trace::{MakeSpan, OnRequest, OnResponse, TraceLayer};
 use tracing::{debug, error, field::Empty, info, info_span, warn, Span};
 
 pub use crate::core::token_bucket::TokenBucket;
+#[cfg(feature = "wasm")]
+use crate::wasm::{
+    module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
+    spec::{
+        apply_modify_action_to_headers, build_wasm_headers_from_axum_headers,
+        smg::gateway::middleware_types::{
+            Action, Request as WasmRequest, Response as WasmResponse,
+        },
+    },
+    types::WasmComponentInput,
+};
 use crate::{
     observability::{
         inflight_tracker::InFlightRequestTracker,
@@ -34,16 +45,6 @@ use crate::{
     },
     routers::error::{self, extract_error_code_from_response},
     server::AppState,
-    wasm::{
-        module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
-        spec::{
-            apply_modify_action_to_headers, build_wasm_headers_from_axum_headers,
-            smg::gateway::middleware_types::{
-                Action, Request as WasmRequest, Response as WasmResponse,
-            },
-        },
-        types::WasmComponentInput,
-    },
 };
 
 /// `Retry-After` on an admission rejection.
@@ -851,6 +852,7 @@ fn is_dynamic_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[cfg(feature = "wasm")]
 pub async fn wasm_middleware(
     State(app_state): State<Arc<AppState>>,
     request: Request<Body>,
