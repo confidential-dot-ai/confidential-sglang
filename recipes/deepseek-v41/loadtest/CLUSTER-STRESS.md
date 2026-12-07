@@ -286,3 +286,21 @@ through the router with a placeholder Bearer key (`--known-failures t_n2
 The fault phase ran only against the fake gateway in `test_cluster_stress.py`.
 At 64-256 clients the router queued everything (no 429): its admission cap is
 192 in flight plus a queue of 256, so shedding needs more clients than that.
+
+### Burst trials
+
+`burst_trials.py` checks what a sudden step in load does: it opens every
+session at once against an idle deployment, several times, and passes only
+when no trial has a failure. A deployment that gets more than it can take
+must answer 429. Each trial is one short `long_run.py` with no alert and no
+needles; arguments that `burst_trials.py` does not know go to it.
+
+```sh
+python3 burst_trials.py data/realmix.json --url https://... --model ... \
+    --trials 6 --replay-concurrency 116 --mix-concurrency 8 --out-dir burst-$(date -u +%m%d-%H%M)
+```
+
+One clean trial proves little: on 2026-12-06 half of such starts had a
+failure (confidential-kubernetes issue 2115, and issue 71 here), so the
+default is six. Run it while nothing else loads the deployment. The summary
+and every failed request are in `<out-dir>/burst.json`.

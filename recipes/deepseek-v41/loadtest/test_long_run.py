@@ -84,6 +84,8 @@ class LongRunTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = self.result()
         self.assertTrue(res["passed"])
+        self.assertEqual(res["unfinished"], 0)   # every request sent had its answer when the drain ended
+        self.assertGreater(res["seconds_to_stop"], 0)
         self.assertEqual(res["stopped"], "token target reached")
         self.assertGreaterEqual(res["total"]["tokens"], 3000)
         srcs = {row["src"] for row in self.rows()}

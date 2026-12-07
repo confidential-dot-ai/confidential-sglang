@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import random
@@ -176,6 +177,8 @@ class Run:
             finally:
                 os.close(fd)
         self.stop_reason = None
+        self.unfinished = 0  # requests sent and still without an answer when the drain ended; they have no line
+        self.began, self.stopped_t = time.time(), None
         self.last_ok = time.time()
         self.alerted_failures, self.last_alert, self.stall_alerted = self.totals.failures, 0.0, False
 
@@ -185,7 +188,7 @@ class Run:
 
     def stop(self, reason):
         if self.stop_reason is None:
-            self.stop_reason = reason
+            self.stop_reason, self.stopped_t = reason, time.time()
 
     def record(self, row):
         row["t"] = round(time.time(), 3)
@@ -321,6 +324,18 @@ def take_usage(row, usage):
     row["cached_tokens"] = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
 
 
+IN_FLIGHT = [0]  # requests sent and not yet answered; result.json has its value when the drain ends
+
+
+@contextlib.contextmanager
+def in_flight(change=1):
+    IN_FLIGHT[0] += change
+    try:
+        yield
+    finally:
+        IN_FLIGHT[0] -= change
+
+
 async def post(session, args, body, row):
     """Send one chat request, retrying 429s; fills row in place and returns the
     parsed answer of a non-stream request (None otherwise, or when it failed)."""
@@ -329,13 +344,15 @@ async def post(session, args, body, row):
     t0, answer, payload = time.time(), None, json.dumps(endpoint.with_thinking(args, body))
     for attempt in range(args.max_429_retries + 1):
         sent = time.time()  # ttft is of the attempt that was accepted, without the waits after a 429
+        IN_FLIGHT[0] += 1
         try:
             async with session.post(args.url + "/v1/chat/completions", data=payload) as resp:
                 row["status"], row["request_id"] = resp.status, resp.headers.get("x-request-id")
                 if resp.status == 429 and attempt < args.max_429_retries:
                     row["retries_429"] += 1
                     await resp.read()
-                    await asyncio.sleep(retry_delay(resp, attempt))
+                    with in_flight(-1):  # a refused request has its answer; the wait is not a request
+                        await asyncio.sleep(retry_delay(resp, attempt))
                     continue
                 if resp.status != 200:
                     row["cls"], row["err"] = traffic._status_class(resp.status), (await resp.text())[:200]
@@ -350,6 +367,8 @@ async def post(session, args, body, row):
             row["cls"], row["err"] = "conn", f"{type(e).__name__}: {e}"[:200]
         except (ValueError, KeyError, TypeError) as e:
             row["cls"], row["err"] = "bad", f"malformed answer: {type(e).__name__}: {e}"[:200]
+        finally:
+            IN_FLIGHT[0] -= 1
         break
     row["latency"] = round(time.time() - t0, 3)
     return answer if row["cls"] == "ok" else None
@@ -394,7 +413,8 @@ async def mix_worker(run, session, rnd):
     while not run.stopping:
         kind, stream, body = traffic.mixed(rnd, args.max_prompt_tokens, samplers)
         body = endpoint.with_thinking(args, body)
-        r = await traffic.send(session, url, args.model, kind, stream, body, rnd, time.time(), args.request_timeout)
+        with in_flight():
+            r = await traffic.send(session, url, args.model, kind, stream, body, rnd, time.time(), args.request_timeout)
         run.record({"src": "mix", "kind": kind, "cls": r["cls"], "status": r["status"], "ttft": r["ttft"],
                     "latency": r["lat"], "prompt_tokens": r.get("ptoks"), "completion_tokens": r["ctoks"],
                     "retries_429": 0, "err": r["err"]})
@@ -491,6 +511,7 @@ async def main_async(args):
                 await asyncio.sleep(1)
                 crashed(tasks + [tick])
             _, pending = await asyncio.wait(tasks, timeout=args.drain_seconds)
+            run.unfinished = IN_FLIGHT[0]  # read before the cancel below ends them
             crashed(tasks)
             await tick
         finally:  # a crash of one load ends the others too
@@ -506,7 +527,9 @@ def finish(run):
     t = run.totals
     passed = t.failures == 0 and t.tokens >= run.args.token_target
     result = {"endpoint": endpoint.describe(run.args), "name": run.args.name, "stopped": run.stop_reason,
-              "token_target": run.args.token_target, "total": t.snapshot(), "passed": passed}
+              "token_target": run.args.token_target, "total": t.snapshot(), "unfinished": run.unfinished,
+              "seconds_to_stop": round((run.stopped_t or time.time()) - run.began, 1),
+              "passed": passed}
     (run.dir / "result.json").write_text(json.dumps(result, indent=1))
     run.alert(f"{run.args.name}: {'PASS' if passed else 'FAIL'}, stopped ({run.stop_reason}) at "
               f"{t.tokens / 1e9:.3f}B tokens, {t.requests} requests, {t.failures} failures, "
