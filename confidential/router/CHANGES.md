@@ -62,7 +62,10 @@ it (its `load/not-automated` check had no series for it).
 ## Build: WASM middleware compiled out
 
 `wasmtime` and `smg-wasm` are optional behind a non-default `wasm` feature
-(`sgl-model-gateway/Cargo.toml`), and the image does not enable it: the chart
-never passes `--enable-wasm`. A router built without the feature refuses
-`--enable-wasm` at startup and has no `/wasm` admin routes. `Cargo.lock` still
-lists the optional crates; the wheel does not link them.
+(`sgl-model-gateway/Cargo.toml`, forwarded by `bindings/python/Cargo.toml`),
+and the image does not enable it: the chart never passes `--enable-wasm`. A
+router built without the feature refuses `--enable-wasm` at startup and has no
+`/wasm` admin routes. Other build recipes (`docker/Dockerfile*`, the Makefile)
+also build without it; WASM needs `--features wasm`. `Cargo.lock` still lists
+the optional crates; the wheel does not link them. `run_router_tests.sh`
+compiles and tests the feature-on build.

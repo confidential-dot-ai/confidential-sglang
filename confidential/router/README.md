@@ -14,7 +14,7 @@ DeepSeek-V4.1 launcher runs the router inside the pair pod.
 | `canonicalize_wheel.py` | Sorts the wheel's entries so two builds give the same wheel |
 | `private_router.py` | `/usr/local/bin/ci-sglang-router`, the entrypoint (below) |
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
-| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`) in the pinned build image |
+| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the pinned build image |
 
 Pins: the Rust 1.90.0 build image and the Python runtime image by digest,
 Debian packages by one `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT`),
