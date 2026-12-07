@@ -58,3 +58,11 @@ container's cgroup (`memory.current`, `memory.peak`). The router's exporter
 moves to a loopback port; the chart's arguments and scrape target stay the
 same. confidential-inference's validation reads the router's peak memory from
 it (its `load/not-automated` check had no series for it).
+
+## Build: WASM middleware compiled out
+
+`wasmtime` and `smg-wasm` are optional behind a non-default `wasm` feature
+(`sgl-model-gateway/Cargo.toml`), and the image does not enable it: the chart
+never passes `--enable-wasm`. A router built without the feature refuses
+`--enable-wasm` at startup and has no `/wasm` admin routes. `Cargo.lock` still
+lists the optional crates; the wheel does not link them.
