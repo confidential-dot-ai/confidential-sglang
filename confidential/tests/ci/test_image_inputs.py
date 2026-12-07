@@ -148,3 +148,63 @@ def test_no_input_commit_is_an_error(repo):
     _commit(repo, "README.md", "1", "not an input")
     with pytest.raises(ValueError):
         image_inputs.input_commit(repo=repo, rev="HEAD", paths=PATHS)
+
+
+def test_inputs_hash_is_graph_independent_across_a_merge(repo):
+    """The wheel pin is a content hash of the inputs, not a commit SHA. A PR that
+    changes a wheel input records the hash at its branch tip; after a --no-ff
+    merge the input commit is the merge commit (which the PR could never record),
+    but the content hash is unchanged, so the pin still validates on main."""
+    paths = ["sgl-model-gateway", "confidential/base/router-wheel.Dockerfile"]
+    _commit(repo, "sgl-model-gateway/src/lib.rs", "fn a() {}", "wheel source")
+    _commit(repo, "confidential/base/router-wheel.Dockerfile", "FROM scratch", "wheel recipe")
+    base_hash = image_inputs.inputs_hash(repo=repo, rev="HEAD", paths=paths)
+    _git(repo, "checkout", "-q", "-b", "feature")
+    _commit(repo, "sgl-model-gateway/src/lib.rs", "fn a() { b(); }", "change the wheel source")
+    feature_hash = image_inputs.inputs_hash(repo=repo, rev="HEAD", paths=paths)
+    assert feature_hash != base_hash
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, "README.md", "main", "not an input")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "feature")
+    merge = _git(repo, "rev-parse", "HEAD")
+    # The input commit is the merge commit (the PR can never record its own future
+    # merge SHA), but the content hash the PR recorded on its branch is unchanged.
+    assert image_inputs.input_commit(repo=repo, rev=merge, paths=paths) == merge
+    assert image_inputs.inputs_hash(repo=repo, rev=merge, paths=paths) == feature_hash
+
+
+ROUTER_WHEEL_DOCKERFILE = REPO / "confidential/base/router-wheel.Dockerfile"
+ROUTER_WHEEL_INPUTS_FILE = REPO / "confidential/base/router-wheel-inputs.txt"
+ROUTER_WHEEL_INPUTS = image_inputs.read_inputs(ROUTER_WHEEL_INPUTS_FILE)
+
+
+def _covered_by(path, inputs):
+    return any(path == p or path.startswith(p + "/") for p in inputs)
+
+
+def test_router_wheel_build_context_sources_are_wheel_inputs():
+    sources = _build_context_sources(ROUTER_WHEEL_DOCKERFILE.read_text())
+    assert sources
+    missing = [s for s in sources if not _covered_by(s, ROUTER_WHEEL_INPUTS)]
+    assert not missing, f"add to confidential/base/router-wheel-inputs.txt: {missing}"
+
+
+def test_router_wheel_dockerfile_and_inputs_list_themselves():
+    for path in (
+        "confidential/base/router-wheel.Dockerfile",
+        "confidential/base/router-wheel.Dockerfile.dockerignore",
+        "confidential/base/router-wheel-inputs.txt",
+    ):
+        assert path in ROUTER_WHEEL_INPUTS
+
+
+def test_every_router_wheel_input_exists():
+    missing = [p for p in ROUTER_WHEEL_INPUTS if not (REPO / p).exists()]
+    assert not missing, f"stale entries in confidential/base/router-wheel-inputs.txt: {missing}"
+
+
+def test_router_wheel_inputs_are_image_inputs():
+    # A change that rebuilds the wheel must also move the engine/router input
+    # commit, so both images are rebuilt against the new wheel.
+    missing = [p for p in ROUTER_WHEEL_INPUTS if not _covered(p)]
+    assert not missing, f"not covered by confidential/ci/image-inputs.txt: {missing}"

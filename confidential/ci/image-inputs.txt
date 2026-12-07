@@ -9,6 +9,9 @@
 .github/workflows/images.yml
 confidential/ci/image-inputs.txt
 
+# The prebuilt router wheel both images install (confidential/base).
+confidential/base
+
 confidential/engine/Dockerfile
 confidential/engine/Dockerfile.dockerignore
 confidential/engine/requirements.lock

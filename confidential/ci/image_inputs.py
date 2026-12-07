@@ -6,12 +6,14 @@ that changed an image input (image-inputs.txt). Every input is byte-identical
 at the revision and at its input commit, so the images built from both are
 identical; the images workflow builds, tags and records the input commit.
 
-  image_inputs.py commit [--repo DIR] [REV]   print the input commit of REV
-  image_inputs.py paths                       print the input paths
+  image_inputs.py commit [--repo DIR] [--inputs FILE] [REV]   input commit of REV
+  image_inputs.py inputs-hash [--repo DIR] [--inputs FILE] [REV]  content hash of the inputs
+  image_inputs.py paths [--inputs FILE]                      print the input paths
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import subprocess
 import sys
@@ -47,17 +49,44 @@ def input_commit(*, repo: Path, rev: str, paths: list[str]) -> str:
     return out
 
 
+def inputs_hash(*, repo: Path, rev: str, paths: list[str]) -> str:
+    # A commit-graph-independent digest of the input content: the git object ids
+    # of every input blob at REV (git ls-tree -r). Identical bytes give identical
+    # object ids, so the hash is the same at a branch tip and at its --no-ff merge
+    # commit, and it changes iff an input's content changes. This is what the
+    # images workflow pins the wheel against (SOURCE_DATE_EPOCH is pinned
+    # separately, not derived from the commit), so the pin validates identically
+    # on the PR branch and after the PR merges to main.
+    # ":(literal)": a path is never read as a glob.
+    out = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--end-of-options", rev, "--",
+         *(f":(literal){p}" for p in paths)],
+        check=True, capture_output=True,
+    ).stdout
+    if not out.strip():
+        raise ValueError(f"no input blobs reachable from {rev}")
+    return hashlib.sha256(out).hexdigest()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     commit = sub.add_parser("commit")
     commit.add_argument("--repo", type=Path, default=Path("."))
+    commit.add_argument("--inputs", type=Path, default=INPUTS_FILE)
     commit.add_argument("rev", nargs="?", default="HEAD")
-    sub.add_parser("paths")
+    inputs_hash_parser = sub.add_parser("inputs-hash")
+    inputs_hash_parser.add_argument("--repo", type=Path, default=Path("."))
+    inputs_hash_parser.add_argument("--inputs", type=Path, default=INPUTS_FILE)
+    inputs_hash_parser.add_argument("rev", nargs="?", default="HEAD")
+    paths_parser = sub.add_parser("paths")
+    paths_parser.add_argument("--inputs", type=Path, default=INPUTS_FILE)
     args = parser.parse_args(argv)
-    paths = read_inputs()
+    paths = read_inputs(args.inputs)
     if args.command == "paths":
         print("\n".join(paths))
+    elif args.command == "inputs-hash":
+        print(inputs_hash(repo=args.repo, rev=args.rev, paths=paths))
     else:
         print(input_commit(repo=args.repo, rev=args.rev, paths=paths))
     return 0
