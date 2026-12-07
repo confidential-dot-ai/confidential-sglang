@@ -148,3 +148,40 @@ def test_no_input_commit_is_an_error(repo):
     _commit(repo, "README.md", "1", "not an input")
     with pytest.raises(ValueError):
         image_inputs.input_commit(repo=repo, rev="HEAD", paths=PATHS)
+
+
+ROUTER_WHEEL_DOCKERFILE = REPO / "confidential/base/router-wheel.Dockerfile"
+ROUTER_WHEEL_INPUTS_FILE = REPO / "confidential/base/router-wheel-inputs.txt"
+ROUTER_WHEEL_INPUTS = image_inputs.read_inputs(ROUTER_WHEEL_INPUTS_FILE)
+
+
+def _covered_by(path, inputs):
+    return any(path == p or path.startswith(p + "/") for p in inputs)
+
+
+def test_router_wheel_build_context_sources_are_wheel_inputs():
+    sources = _build_context_sources(ROUTER_WHEEL_DOCKERFILE.read_text())
+    assert sources
+    missing = [s for s in sources if not _covered_by(s, ROUTER_WHEEL_INPUTS)]
+    assert not missing, f"add to confidential/base/router-wheel-inputs.txt: {missing}"
+
+
+def test_router_wheel_dockerfile_and_inputs_list_themselves():
+    for path in (
+        "confidential/base/router-wheel.Dockerfile",
+        "confidential/base/router-wheel.Dockerfile.dockerignore",
+        "confidential/base/router-wheel-inputs.txt",
+    ):
+        assert path in ROUTER_WHEEL_INPUTS
+
+
+def test_every_router_wheel_input_exists():
+    missing = [p for p in ROUTER_WHEEL_INPUTS if not (REPO / p).exists()]
+    assert not missing, f"stale entries in confidential/base/router-wheel-inputs.txt: {missing}"
+
+
+def test_router_wheel_inputs_are_image_inputs():
+    # A change that rebuilds the wheel must also move the engine/router input
+    # commit, so both images are rebuilt against the new wheel.
+    missing = [p for p in ROUTER_WHEEL_INPUTS if not _covered(p)]
+    assert not missing, f"not covered by confidential/ci/image-inputs.txt: {missing}"

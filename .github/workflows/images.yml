@@ -138,6 +138,156 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The prebuilt router wheel (sglang_router), shared by the engine and the
+  # router image. Its Rust compile is the single most expensive build step, yet
+  # it depends only on sgl-model-gateway/ (confidential/base/router-wheel-inputs.txt),
+  # never on python/. So it is built once into a content-addressed image
+  # (router-wheel, tagged base-<its input commit>) and reused by digest; a push
+  # that touches only python/ skips the compile entirely. Both clean engine and
+  # router builds pull the same wheel digest, so their two-build compare holds.
+  base:
+    name: router wheel
+    needs: source
+    if: needs.source.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      router_wheel: ${{ steps.ref.outputs.ref }}
+    env:
+      TMPDIR: /mnt/tmp
+    steps:
+      # ci/: the pushed commit, for the CI scripts. src/: the input commit, the build context.
+      - name: checkout the pushed commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.source.outputs.head }}
+          path: ci
+          persist-credentials: false
+      - name: checkout the input commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.source.outputs.commit }}
+          fetch-depth: 0
+          filter: blob:none
+          path: src
+          persist-credentials: false
+
+      - name: resolve the router-wheel input commit
+        id: wheel
+        run: |
+          set -euo pipefail
+          commit="$(python3 -I ci/confidential/ci/image_inputs.py commit \
+            --repo src --inputs ci/confidential/base/router-wheel-inputs.txt \
+            "${{ needs.source.outputs.commit }}")"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          git -C src merge-base --is-ancestor "$commit" "${{ needs.source.outputs.commit }}"
+          {
+            echo "commit=$commit"
+            echo "short=${commit:0:12}"
+            echo "epoch=$(git -C src show -s --format=%ct "$commit")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/crane.tar.gz "$CRANE_URL"
+          echo "$CRANE_SHA256  /tmp/crane.tar.gz" | sha256sum --check --strict
+          tar -xzf /tmp/crane.tar.gz -C /tmp crane
+          sudo install -m 0755 /tmp/crane /usr/local/bin/crane
+      - name: login ghcr
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Reuse the wheel if it already exists for this input commit.
+      - name: look up the existing wheel
+        id: lookup
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+          TAG: base-${{ steps.wheel.outputs.short }}
+        run: |
+          set -euo pipefail
+          if digest="$(crane digest "$IMAGE:$TAG" 2>/dev/null)"; then
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "wheel $IMAGE:$TAG exists ($digest); reusing" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "digest=" >> "$GITHUB_OUTPUT"
+            echo "wheel $IMAGE:$TAG missing; building" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: prepare disk
+        if: steps.lookup.outputs.digest == ''
+        run: |
+          sudo mkdir -p /mnt/tmp /mnt/oci /mnt/layout
+          sudo chown "$(id -u):$(id -g)" /mnt/tmp /mnt/oci /mnt/layout
+      - name: setup buildx
+        id: builder
+        if: steps.lookup.outputs.digest == ''
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          name: images-${{ github.run_id }}-router-wheel
+          driver: docker-container
+          version: ${{ env.BUILDX_VERSION }}
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - name: build the wheel image
+        id: build
+        if: steps.lookup.outputs.digest == ''
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          builder: ${{ steps.builder.outputs.name }}
+          context: src
+          file: src/confidential/base/router-wheel.Dockerfile
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ steps.wheel.outputs.epoch }}
+          platforms: linux/amd64
+          no-cache: true
+          pull: true
+          push: false
+          outputs: type=oci,dest=/mnt/oci/router-wheel.tar,rewrite-timestamp=true,compression=zstd
+          provenance: false
+          sbom: false
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.wheel.outputs.epoch }}
+      - name: push the wheel image by digest, tagged base-<input commit>
+        id: push
+        if: steps.lookup.outputs.digest == ''
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+          TAG: base-${{ steps.wheel.outputs.short }}
+        run: |
+          set -euo pipefail
+          tar -xf /mnt/oci/router-wheel.tar -C /mnt/layout
+          test "$(jq '.manifests | length' /mnt/layout/index.json)" = 1
+          built="$(jq -r '.manifests[0].digest' /mnt/layout/index.json)"
+          test "$built" = "${{ steps.build.outputs.digest }}"
+          crane push /mnt/layout "$IMAGE:$TAG" --image-refs /tmp/refs.txt
+          reference="$(tr -d '\n' < /tmp/refs.txt)"
+          test "${reference%@*}" = "$IMAGE"
+          digest="${reference#*@}"
+          test "$digest" = "$built"
+          test "$(crane digest "$IMAGE@$digest")" = "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: the wheel reference
+        id: ref
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+        run: |
+          set -euo pipefail
+          digest="${{ steps.lookup.outputs.digest || steps.push.outputs.digest }}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+          printf '### router wheel\n\n`%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+
   tests:
     name: python tests
     needs: source
@@ -177,10 +327,14 @@ jobs:
   # archive, which the publish job uses; nothing is built a third time.
   build:
     name: 'build ${{ matrix.image }} #${{ matrix.pass }}'
-    needs: source
+    needs: [source, base]
     if: needs.source.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    permissions:
+      contents: read
+      # Pull the prebuilt router wheel from ghcr.
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -226,6 +380,14 @@ jobs:
           # Build #1 removes the builder itself before its check, to free disk.
           cleanup: false
 
+      # The prebuilt router wheel lives in this repository's private ghcr.
+      - name: login ghcr
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: watch disk usage
         id: disk-watch
         run: |
@@ -243,6 +405,7 @@ jobs:
           build-args: |
             SOURCE_REVISION=${{ needs.source.outputs.commit }}
             SOURCE_DATE_EPOCH=${{ needs.source.outputs.epoch }}
+            ROUTER_WHEEL=${{ needs.base.outputs.router_wheel }}
           platforms: linux/amd64
           no-cache: true
           pull: true

@@ -1,0 +1,10 @@
+# Allowlist: only what confidential/base/router-wheel.Dockerfile reads.
+*
+!sgl-model-gateway
+!confidential/router/canonicalize_wheel.py
+sgl-model-gateway/target
+sgl-model-gateway/bindings/python/dist
+sgl-model-gateway/bindings/golang
+sgl-model-gateway/e2e_test
+**/__pycache__
+**/*.pyc
