@@ -9,6 +9,10 @@ ROOT = Path(__file__).resolve().parents[3]
 RECIPE = ROOT / "confidential" / "router"
 GATEWAY = ROOT / "sgl-model-gateway"
 DOCKERFILE = (RECIPE / "Dockerfile").read_text()
+# The Rust wheel both images install is built once by the shared prebuilt image
+# (confidential/base/router-wheel.Dockerfile); the router image pins it by
+# digest through the ROUTER_WHEEL build arg.
+WHEEL_DOCKERFILE = (ROOT / "confidential" / "base" / "router-wheel.Dockerfile").read_text()
 
 spec = importlib.util.spec_from_file_location("private_router", RECIPE / "private_router.py")
 private_router = importlib.util.module_from_spec(spec)
@@ -26,22 +30,33 @@ class RouterRecipeTests(unittest.TestCase):
         froms = re.findall(r"^FROM\s+(\S+)", DOCKERFILE, re.M)
         self.assertEqual(len(froms), 2)
         for image in froms:
+            # The router wheel is pinned by digest through the ROUTER_WHEEL
+            # build arg (the images workflow passes <image>@sha256:...).
+            if image == "${ROUTER_WHEEL}":
+                continue
+            self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
+        wheel_froms = re.findall(r"^FROM\s+(\S+)", WHEEL_DOCKERFILE, re.M)
+        self.assertTrue(wheel_froms)
+        for image in wheel_froms:
+            if image == "scratch":
+                continue
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
     def test_the_wheel_stage_is_named_for_the_engine_image(self):
         self.assertRegex(DOCKERFILE, r"(?m)^FROM \S+ AS router-wheel$")
-        self.assertIn("--out /out", DOCKERFILE)
+        self.assertIn("--out /out", WHEEL_DOCKERFILE)
 
     def test_apt_reads_one_snapshot(self):
-        self.assertRegex(DOCKERFILE, r"(?m)^ARG DEBIAN_SNAPSHOT=\d{8}T\d{6}Z$")
-        self.assertIn("rm -f /etc/apt/sources.list.d/*", DOCKERFILE)
+        self.assertRegex(WHEEL_DOCKERFILE, r"(?m)^ARG DEBIAN_SNAPSHOT=\d{8}T\d{6}Z$")
+        self.assertIn("rm -f /etc/apt/sources.list.d/*", WHEEL_DOCKERFILE)
+        self.assertNotIn("deb.debian.org", WHEEL_DOCKERFILE)
         self.assertNotIn("deb.debian.org", DOCKERFILE)
 
     def test_inputs_are_locked(self):
-        self.assertIn("maturin build --locked", DOCKERFILE)
+        self.assertIn("maturin build --locked", WHEEL_DOCKERFILE)
+        self.assertRegex(WHEEL_DOCKERFILE, r"maturin==[\d.]+ --hash=sha256:%s")
+        self.assertRegex(WHEEL_DOCKERFILE, r"\b[0-9a-f]{64}\b > /tmp/maturin.lock")
         self.assertIn("--require-hashes -r /inputs/requirements.lock", DOCKERFILE)
-        self.assertRegex(DOCKERFILE, r"maturin==[\d.]+ --hash=sha256:%s")
-        self.assertRegex(DOCKERFILE, r"\b[0-9a-f]{64}\b > /tmp/maturin.lock")
         lock = (RECIPE / "requirements.lock").read_text()
         for line in lock.splitlines():
             if re.match(r"^[A-Za-z0-9]", line):
