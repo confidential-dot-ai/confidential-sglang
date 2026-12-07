@@ -820,7 +820,7 @@ class RouterArgs:
             f"--{prefix}enable-wasm",
             action="store_true",
             default=RouterArgs.enable_wasm,
-            help="Enable WebAssembly support",
+            help="Enable WebAssembly support (needs a router built with the `wasm` feature)",
         )
 
         # Oracle configuration
