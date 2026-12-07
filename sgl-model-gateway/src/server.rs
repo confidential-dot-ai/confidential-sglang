@@ -1461,7 +1461,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                     });
                 }
                 Err(e) => {
-                    error!("Failed to start service discovery: {e}");
+                    error!("Failed to start service discovery: {e:#}");
                     warn!("Continuing without service discovery");
                 }
             }
