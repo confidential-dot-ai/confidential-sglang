@@ -29,7 +29,7 @@
 # the chart (or `docker run --entrypoint`) names every command.
 
 FROM ghcr.io/astral-sh/uv@sha256:265d074d08ed8080bc578087ca68a8e94611f9c7be671d40e18b3d3b1ad0dad4 AS uv
-FROM nvcr.io/nvidia/k8s/dcgm-exporter@sha256:148b0c025e5f2850256816fa33754fbf4733b7a086697a95613fc0ba3db5b003 AS dcgm-exporter
+FROM nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85cec88759cd5c71565db2dc9b77588ab3a43981bdc87ac5258589bdee1ed AS dcgm-exporter
 
 # The router wheel of this checkout's sgl-model-gateway: the same stage as
 # confidential/router/Dockerfile (keep the two identical).
@@ -141,12 +141,16 @@ RUN --mount=type=bind,from=router-wheel,source=/out,target=/run-router,readonly 
     && python -I -B -c 'import sglang_router.sglang_router_rs'
 
 # DCGM exporter with its embedded host engine, as confidential-inference's
-# images installed it.
+# images installed it. libdcgm finds its modules next to itself ($ORIGIN) and
+# error_thresholds.yaml under ../share; its host engine does not start without
+# that file.
 RUN --mount=type=bind,from=dcgm-exporter,source=/,target=/run-dcgm,readonly \
     --mount=type=bind,source=confidential/helpers/dcgm-counters.csv,target=/run-src/dcgm-counters.csv,readonly \
     install -D -m 0555 /run-dcgm/usr/bin/dcgm-exporter /usr/local/bin/dcgm-exporter \
-    && install -d -m 0755 /opt/dcgm/lib \
-    && cp -a /run-dcgm/usr/lib/x86_64-linux-gnu/libdcgm* /run-dcgm/usr/lib/x86_64-linux-gnu/libnvperf_* /opt/dcgm/lib/ \
+    && install -d -m 0755 /opt/dcgm/lib /opt/dcgm/share \
+    && cp -a /run-dcgm/usr/lib/x86_64-linux-gnu/libdcgm* /run-dcgm/usr/lib/x86_64-linux-gnu/libnvperf_* \
+        /run-dcgm/usr/libexec/datacenter-gpu-manager-4/libdcgmmodule* /opt/dcgm/lib/ \
+    && cp -a /run-dcgm/usr/share/datacenter-gpu-manager-4 /opt/dcgm/share/ \
     && cp -a /run-dcgm/licenses /opt/dcgm/licenses \
     && install -D -m 0644 /run-src/dcgm-counters.csv /etc/dcgm-exporter/counters.csv
 

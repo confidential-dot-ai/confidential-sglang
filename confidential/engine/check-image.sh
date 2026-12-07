@@ -48,6 +48,18 @@ for f in /opt/sglang/recipes/deepseek-v41/launcher/launch.py \
   test -r "$f" || { echo "missing recipe file $f" >&2; exit 1; }
 done
 
+# DCGM: the host engine stops at init without error_thresholds.yaml (a regular
+# file), and loads its modules by soname from /opt/dcgm/lib.
+f=/opt/dcgm/share/datacenter-gpu-manager-4/error_thresholds.yaml
+{ test -f "$f" && test ! -L "$f"; } || { echo "missing DCGM file $f" >&2; exit 1; }
+LD_LIBRARY_PATH=/opt/dcgm/lib python3 -I -B -c "
+import ctypes, glob, os
+names = sorted(os.path.basename(p) for p in glob.glob(\"/opt/dcgm/lib/libdcgmmodule*.so.4\"))
+assert len(names) >= 8, names
+for name in [\"libdcgm.so.4\", *names]: ctypes.CDLL(name)
+print(\"dcgm modules:\", *names)
+"
+
 /usr/local/bin/wait-for-model --help >/dev/null
 /usr/local/bin/fetch-model --help >/dev/null
 python3 /usr/local/bin/sglang-pair --help >/dev/null
