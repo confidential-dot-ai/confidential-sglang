@@ -20,6 +20,21 @@ spec.loader.exec_module(private_router)
 # prefill's status, where that failure is logged.
 NOT_FORWARDED = {"client_disconnected", "decode_stream_held_prefill_failed"}
 
+KUBECONFIG_LOADERS = re.compile(
+    r"try_default|\binfer\(|from_kubeconfig|from_custom_kubeconfig|incluster"
+    r"|apply_debug_overrides|KubeConfigOptions|ConfigLoader|\bKubeconfig\b"
+)
+
+
+def kubeconfig_loader_calls():
+    """`file:line` of each kube-client kubeconfig or default loader in the router source."""
+    calls = []
+    for path in (GATEWAY / "src").rglob("*.rs"):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if KUBECONFIG_LOADERS.search(line):
+                calls.append(f"{path.relative_to(ROOT)}:{number}")
+    return calls
+
 
 class RouterRecipeTests(unittest.TestCase):
     def test_every_base_image_is_pinned_by_digest(self):
@@ -66,6 +81,9 @@ class RouterRecipeTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertEqual(events - NOT_FORWARDED, set(private_router.EVENTS))
 
+    def test_the_router_loads_no_kubeconfig(self):
+        self.assertEqual(kubeconfig_loader_calls(), [],
+                         "build the Kubernetes client from CI_ROUTER_KUBE_* (confidential/router/README.md)")
 
 if __name__ == "__main__":
     unittest.main()
