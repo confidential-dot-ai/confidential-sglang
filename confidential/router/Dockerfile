@@ -65,13 +65,20 @@ ENV CI_DIAGNOSTIC_SOURCE_REVISION=${SOURCE_REVISION} \
     HOME=/tmp
 # The base image's Debian packages, upgraded from one snapshot.debian.org
 # timestamp (bookworm and bookworm-security); its own apt sources are not read.
+# An upgrade with no package lists succeeds, so the build checks the versions
+# it must deliver.
 ARG RUNTIME_DEBIAN_SNAPSHOT=20261201T000000Z
 RUN printf 'deb http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
         "${RUNTIME_DEBIAN_SNAPSHOT}" "${RUNTIME_DEBIAN_SNAPSHOT}" > /tmp/snapshot.list \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
-        -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update \
+        -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list \
         -o Dir::Etc::SourceParts=/dev/null upgrade -y --no-install-recommends \
+    && for floor in apt=2.6.2 libapt-pkg6.0=2.6.2 libpam0g=1.5.2-6+deb12u3 libpam-modules=1.5.2-6+deb12u3 \
+            libpam-modules-bin=1.5.2-6+deb12u3 libpam-runtime=1.5.2-6+deb12u3 zlib1g=1:1.2.13.dfsg-1+deb12u1; do \
+        dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "${floor%%=*}")" ge "${floor#*=}" \
+            || { echo "${floor%%=*} is older than ${floor#*=}" >&2; exit 1; }; \
+    done \
     && rm -rf /tmp/snapshot.list /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb \
         /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache
 # No pip cache: with one, pip writes its self-check state with the wall-clock

@@ -1,8 +1,11 @@
 """Static checks of the router image recipe (confidential/router)."""
 import importlib.util
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -45,6 +48,31 @@ class RouterRecipeTests(unittest.TestCase):
         self.assertIn("-o Dir::Etc::SourceParts=/dev/null upgrade -y", runtime)
         for path in ("/var/lib/apt/lists/*", "/var/log/dpkg.log", "/var/cache/ldconfig/aux-cache"):
             self.assertIn(path, runtime)
+        self.assertIn("-o APT::Update::Error-Mode=any update", runtime)
+
+    @unittest.skipUnless(shutil.which("dpkg"), "needs dpkg --compare-versions")
+    def test_runtime_stage_fails_without_the_fixed_versions(self):
+        loop = re.search(r"for floor in .*?done", DOCKERFILE, re.S).group(0).replace("\\\n", "")
+        floors = dict(f.split("=", 1) for f in re.search(r"for floor in (.*?);", loop).group(1).split())
+        self.assertEqual(floors["libpam0g"], "1.5.2-6+deb12u3")
+        self.assertEqual(floors["zlib1g"], "1:1.2.13.dfsg-1+deb12u1")
+        self.assertEqual(floors["apt"], "2.6.2")
+        with tempfile.TemporaryDirectory() as tmp:
+            dpkg_query = Path(tmp) / "dpkg-query"
+            dpkg_query.write_text('#!/bin/sh\nsed -n "s/^$3=//p" "$VERSIONS"\n')
+            dpkg_query.chmod(0o755)
+            versions = Path(tmp) / "versions"
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "VERSIONS": str(versions)}
+
+            def check(installed):
+                versions.write_text("".join(f"{name}={v}\n" for name, v in installed.items()))
+                return subprocess.run(["sh", "-ec", loop], env=env, capture_output=True, text=True)
+
+            fixed = check(floors)
+            self.assertEqual(fixed.returncode, 0, fixed.stderr)
+            stale = check({**floors, "libpam0g": "1.5.2-6+deb12u2"})
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("libpam0g is older than 1.5.2-6+deb12u3", stale.stderr)
 
     def test_inputs_are_locked(self):
         self.assertIn("maturin build --locked", DOCKERFILE)
