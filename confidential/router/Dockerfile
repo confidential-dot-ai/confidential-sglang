@@ -1,10 +1,11 @@
 # The SGLang router (sgl-model-gateway) of this checkout, built into a small
 # Python image: no CUDA, no engine. Build context: the repository root
-# (Dockerfile.dockerignore keeps only sgl-model-gateway/ and this directory).
+# (Dockerfile.dockerignore keeps only confidential/router).
 #
 #   docker buildx build -f confidential/router/Dockerfile \
 #     --build-arg SOURCE_REVISION=$(git rev-parse HEAD) \
 #     --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+#     --build-arg ROUTER_WHEEL=<router-wheel image built from router-wheel.Dockerfile> \
 #     --output type=oci,dest=router.tar,rewrite-timestamp=true .
 #
 # Every input is pinned: the base image by digest, its Debian packages upgraded

@@ -138,13 +138,24 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The prebuilt router wheel (sglang_router), shared by the engine and the
-  # router image. Its Rust compile is the single most expensive build step, yet
-  # it depends only on sgl-model-gateway/ (confidential/base/router-wheel-inputs.txt),
-  # never on python/. So it is built once into a content-addressed image
-  # (router-wheel, tagged base-<its input commit>) and reused by digest; a push
-  # that touches only python/ skips the compile entirely. Both clean engine and
-  # router builds pull the same wheel digest, so their two-build compare holds.
+  # The prebuilt router wheel (sglang_router), shared by the engine and router
+  # images. Its Rust compile is the single most expensive build step, yet it
+  # depends only on sgl-model-gateway/ (confidential/base/router-wheel-inputs.txt),
+  # never on python/. It is pinned by immutable digest in git
+  # (confidential/base/router-wheel.digest, an image input: the wheel image by
+  # digest plus the wheel input commit it was built from, updated by a reviewed PR
+  # whenever sgl-model-gateway changes), exactly like the CUDA/Python/Rust base
+  # images. This job resolves that pin and fails if the wheel's inputs have moved
+  # past the pinned commit (a stale digest), then verifies the image is present; a
+  # push that touches only python/ reuses it with no compile. Both clean engine and
+  # router builds pull the same pinned digest, so their two-build compare holds.
+  #
+  # On a miss (the pinned wheel is not yet in the registry, e.g. the PR that bumps
+  # sgl-model-gateway and the digest has not been published on main), the wheel is
+  # built twice on no-cache builders and the two digests are compared and checked
+  # against the pin, and it is pushed only on a publishing (main) run. A
+  # publish=false / branch run never pushes: it verifies the wheel reproduces to
+  # the pin, then stops (the wheel is published when the bump merges to main).
   base:
     name: router wheel
     needs: source
@@ -153,9 +164,16 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      # Read to verify/pull the pinned wheel; write is used only by the push
+      # step, which runs on publishing (main) runs (GitHub permissions are static).
       packages: write
     outputs:
-      router_wheel: ${{ steps.ref.outputs.ref }}
+      # What the build jobs pass as ROUTER_WHEEL: the pinned digest ref (hit, or a
+      # publishing run that pushed it), or an oci-layout build-context reference
+      # (publish=false miss, served from the run artifact below).
+      router_wheel: ${{ steps.handoff.outputs.from_ref }}
+      # Non-empty only on a publish=false miss: the run artifact the build jobs load.
+      wheel_oci_artifact: ${{ steps.handoff.outputs.artifact }}
     env:
       TMPDIR: /mnt/tmp
     steps:
@@ -177,16 +195,35 @@ jobs:
           path: src
           persist-credentials: false
 
-      - name: resolve the router-wheel input commit
-        id: wheel
+      - name: resolve the pinned wheel and its input commit
+        id: pin
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
         run: |
           set -euo pipefail
+          # The pin (confidential/base/router-wheel.digest) is two lines: the wheel
+          # image by immutable digest, and the 40-hex wheel input commit it was
+          # built from. The pin is itself an image input, so src and ci agree on it.
+          ref="$(sed -n 1p src/confidential/base/router-wheel.digest | tr -d '[:space:]')"
+          pinned="$(sed -n 2p src/confidential/base/router-wheel.digest | tr -d '[:space:]')"
+          [[ "$ref" == "$IMAGE@sha256:"[0-9a-f]* ]] \
+            && [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::router-wheel.digest line 1 is not $IMAGE@sha256:<64 hex>: $ref"; exit 1; }
+          [[ "$pinned" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::router-wheel.digest line 2 is not a 40-hex commit: $pinned"; exit 1; }
           commit="$(python3 -I ci/confidential/ci/image_inputs.py commit \
             --repo src --inputs ci/confidential/base/router-wheel-inputs.txt \
             "${{ needs.source.outputs.commit }}")"
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
           git -C src merge-base --is-ancestor "$commit" "${{ needs.source.outputs.commit }}"
+          # The wheel inputs must be exactly the pinned commit: if sgl-model-gateway
+          # (or any wheel input) changed since the pin, the pinned digest is stale.
+          # Rebuild the wheel and update router-wheel.digest in the same PR.
+          [[ "$pinned" == "$commit" ]] \
+            || { echo "::error::router-wheel.digest pins input commit $pinned but the wheel's inputs are at $commit; rebuild the wheel and update confidential/base/router-wheel.digest"; exit 1; }
           {
+            echo "ref=$ref"
+            echo "digest=${ref#*@}"
             echo "commit=$commit"
             echo "short=${commit:0:12}"
             echo "epoch=$(git -C src show -s --format=%ct "$commit")"
@@ -206,87 +243,148 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Reuse the wheel if it already exists for this input commit.
-      - name: look up the existing wheel
-        id: lookup
-        env:
-          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
-          TAG: base-${{ steps.wheel.outputs.short }}
+      # Resolve the pinned digest. A definite 404 is a miss; any other registry or
+      # auth error fails the run (never silently falls into a 13-minute rebuild).
+      - name: verify the pinned wheel is present
+        id: present
         run: |
           set -euo pipefail
-          if digest="$(crane digest "$IMAGE:$TAG" 2>/dev/null)"; then
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            echo "digest=$digest" >> "$GITHUB_OUTPUT"
-            echo "wheel $IMAGE:$TAG exists ($digest); reusing" >> "$GITHUB_STEP_SUMMARY"
+          if err="$(crane manifest "${{ steps.pin.outputs.ref }}" 2>&1 >/dev/null)"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "pinned wheel ${{ steps.pin.outputs.ref }} is present" >> "$GITHUB_STEP_SUMMARY"
+          elif printf '%s' "$err" | grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404'; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "pinned wheel ${{ steps.pin.outputs.ref }} is missing; building twice to verify" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "digest=" >> "$GITHUB_OUTPUT"
-            echo "wheel $IMAGE:$TAG missing; building" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::cannot resolve ${{ steps.pin.outputs.ref }}: $err"; exit 1
           fi
 
+      # Miss: build the wheel on two no-cache builders, compare the digests, and
+      # check them against the pin, before (on a publishing run) pushing it.
+      - name: the exact wheel commit
+        if: steps.present.outputs.present == 'false'
+        run: git -C src checkout --detach "${{ steps.pin.outputs.commit }}"
       - name: prepare disk
-        if: steps.lookup.outputs.digest == ''
+        if: steps.present.outputs.present == 'false'
         run: |
           sudo mkdir -p /mnt/tmp /mnt/oci /mnt/layout
           sudo chown "$(id -u):$(id -g)" /mnt/tmp /mnt/oci /mnt/layout
-      - name: setup buildx
-        id: builder
-        if: steps.lookup.outputs.digest == ''
+      - name: setup buildx (pass 1)
+        id: b1
+        if: steps.present.outputs.present == 'false'
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
-          name: images-${{ github.run_id }}-router-wheel
+          name: images-${{ github.run_id }}-router-wheel-1
           driver: docker-container
           version: ${{ env.BUILDX_VERSION }}
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
-      - name: build the wheel image
-        id: build
-        if: steps.lookup.outputs.digest == ''
+      - name: build pass 1
+        id: build1
+        if: steps.present.outputs.present == 'false'
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
-          builder: ${{ steps.builder.outputs.name }}
+          builder: ${{ steps.b1.outputs.name }}
           context: src
           file: src/confidential/base/router-wheel.Dockerfile
           build-args: |
-            SOURCE_DATE_EPOCH=${{ steps.wheel.outputs.epoch }}
+            SOURCE_DATE_EPOCH=${{ steps.pin.outputs.epoch }}
           platforms: linux/amd64
           no-cache: true
           pull: true
           push: false
-          outputs: type=oci,dest=/mnt/oci/router-wheel.tar,rewrite-timestamp=true,compression=zstd
+          outputs: type=oci,dest=/mnt/oci/router-wheel-1.tar,rewrite-timestamp=true,compression=zstd
           provenance: false
           sbom: false
         env:
-          SOURCE_DATE_EPOCH: ${{ steps.wheel.outputs.epoch }}
-      - name: push the wheel image by digest, tagged base-<input commit>
-        id: push
-        if: steps.lookup.outputs.digest == ''
+          SOURCE_DATE_EPOCH: ${{ steps.pin.outputs.epoch }}
+      - name: setup buildx (pass 2)
+        id: b2
+        if: steps.present.outputs.present == 'false'
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          name: images-${{ github.run_id }}-router-wheel-2
+          driver: docker-container
+          version: ${{ env.BUILDX_VERSION }}
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - name: build pass 2
+        id: build2
+        if: steps.present.outputs.present == 'false'
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          builder: ${{ steps.b2.outputs.name }}
+          context: src
+          file: src/confidential/base/router-wheel.Dockerfile
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ steps.pin.outputs.epoch }}
+          platforms: linux/amd64
+          no-cache: true
+          pull: true
+          push: false
+          outputs: type=oci,dest=/mnt/oci/router-wheel-2.tar,rewrite-timestamp=true,compression=zstd
+          provenance: false
+          sbom: false
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.pin.outputs.epoch }}
+      - name: compare the two wheels and check the pin
+        if: steps.present.outputs.present == 'false'
         env:
           IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
-          TAG: base-${{ steps.wheel.outputs.short }}
         run: |
           set -euo pipefail
-          tar -xf /mnt/oci/router-wheel.tar -C /mnt/layout
-          test "$(jq '.manifests | length' /mnt/layout/index.json)" = 1
+          d1="${{ steps.build1.outputs.digest }}"
+          d2="${{ steps.build2.outputs.digest }}"
+          [[ "$d1" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [ "$d1" != "$d2" ]; then
+            echo "::error::the two clean router-wheel builds differ: $d1 vs $d2"; exit 1
+          fi
+          if [ "$d1" != "${{ steps.pin.outputs.digest }}" ]; then
+            echo "::error::router-wheel.digest is stale: pinned ${{ steps.pin.outputs.digest }}, built $d1. Update confidential/base/router-wheel.digest to $IMAGE@$d1 and input commit ${{ steps.pin.outputs.commit }}"; exit 1
+          fi
+      # Push only on a publishing (main) run; never from publish=false / branches.
+      - name: push the pinned wheel
+        if: steps.present.outputs.present == 'false' && needs.source.outputs.publish == 'true'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+        run: |
+          set -euo pipefail
+          tar -xf /mnt/oci/router-wheel-1.tar -C /mnt/layout
           built="$(jq -r '.manifests[0].digest' /mnt/layout/index.json)"
-          test "$built" = "${{ steps.build.outputs.digest }}"
-          crane push /mnt/layout "$IMAGE:$TAG" --image-refs /tmp/refs.txt
-          reference="$(tr -d '\n' < /tmp/refs.txt)"
-          test "${reference%@*}" = "$IMAGE"
-          digest="${reference#*@}"
-          test "$digest" = "$built"
-          test "$(crane digest "$IMAGE@$digest")" = "$digest"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-
-      - name: the wheel reference
-        id: ref
-        env:
-          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+          test "$built" = "${{ steps.pin.outputs.digest }}"
+          crane push /mnt/layout "$IMAGE:sha-${{ steps.pin.outputs.short }}" --image-refs /tmp/refs.txt
+          test "$(crane digest "${{ steps.pin.outputs.ref }}")" = "${{ steps.pin.outputs.digest }}"
+          echo "pushed ${{ steps.pin.outputs.ref }} (tag sha-${{ steps.pin.outputs.short }})" >> "$GITHUB_STEP_SUMMARY"
+      # publish=false miss: hand the verified wheel to the build jobs as a
+      # run-scoped artifact (never pushed to ghcr), so they build the images from
+      # the exact pinned wheel and their two-build compare still runs.
+      - name: stage the wheel for the run
+        if: steps.present.outputs.present == 'false' && needs.source.outputs.publish != 'true'
         run: |
           set -euo pipefail
-          digest="${{ steps.lookup.outputs.digest || steps.push.outputs.digest }}"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
-          printf '### router wheel\n\n`%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          tar -xf /mnt/oci/router-wheel-1.tar -C /mnt/layout
+          test "$(jq -r '.manifests[0].digest' /mnt/layout/index.json)" = "${{ steps.pin.outputs.digest }}"
+      - name: upload the run-scoped wheel
+        if: steps.present.outputs.present == 'false' && needs.source.outputs.publish != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: router-wheel-oci
+          path: /mnt/layout
+          if-no-files-found: error
+          retention-days: 1
 
+      # Tell the build jobs how to get the wheel: by registry digest (hit, or a
+      # publishing run that just pushed it), or from the run artifact (publish=false
+      # miss) injected as an oci-layout build-context.
+      - name: the wheel the build jobs will use
+        id: handoff
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.present.outputs.present }}" = "false" ] && [ "${{ needs.source.outputs.publish }}" != "true" ]; then
+            echo "from_ref=router-wheel-pinned@${{ steps.pin.outputs.digest }}" >> "$GITHUB_OUTPUT"
+            echo "artifact=router-wheel-oci" >> "$GITHUB_OUTPUT"
+          else
+            echo "from_ref=${{ steps.pin.outputs.ref }}" >> "$GITHUB_OUTPUT"
+            echo "artifact=" >> "$GITHUB_OUTPUT"
+          fi
 
   tests:
     name: python tests
@@ -388,6 +486,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # publish=false miss: the wheel is not in ghcr; load it from the run artifact
+      # and inject it as the router-wheel build-context (an oci-layout). On a hit or
+      # a publishing run, ROUTER_WHEEL is the registry digest and there is no artifact.
+      - name: make room for the run-scoped wheel
+        if: needs.base.outputs.wheel_oci_artifact != ''
+        run: |
+          sudo mkdir -p /mnt/wheel-oci
+          sudo chown "$(id -u):$(id -g)" /mnt/wheel-oci
+      - name: download the run-scoped wheel
+        if: needs.base.outputs.wheel_oci_artifact != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.base.outputs.wheel_oci_artifact }}
+          path: /mnt/wheel-oci
+
       - name: watch disk usage
         id: disk-watch
         run: |
@@ -402,6 +515,7 @@ jobs:
           builder: ${{ steps.builder.outputs.name }}
           context: src
           file: src/confidential/${{ matrix.image }}/Dockerfile
+          build-contexts: ${{ needs.base.outputs.wheel_oci_artifact != '' && 'router-wheel-pinned=oci-layout:///mnt/wheel-oci' || '' }}
           build-args: |
             SOURCE_REVISION=${{ needs.source.outputs.commit }}
             SOURCE_DATE_EPOCH=${{ needs.source.outputs.epoch }}
