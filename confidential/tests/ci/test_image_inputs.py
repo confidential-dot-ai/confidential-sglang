@@ -71,8 +71,10 @@ def test_every_build_context_source_is_an_input(dockerfile):
 def test_the_parser_sees_copies_and_bind_mounts():
     sources = _build_context_sources((REPO / "confidential/engine/Dockerfile").read_text())
     assert "python" in sources
-    assert "confidential/engine/requirements.lock" in sources
     assert "confidential/helpers/dcgm-counters.csv" in sources
+    # The requirements.lock install moved to the prebuilt engine base.
+    base_sources = _build_context_sources((REPO / "confidential/base/engine-base.Dockerfile").read_text())
+    assert "confidential/engine/requirements.lock" in base_sources
 
 
 @pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.parent.name)
@@ -184,4 +186,37 @@ def test_router_wheel_inputs_are_image_inputs():
     # A change that rebuilds the wheel must also move the engine/router input
     # commit, so both images are rebuilt against the new wheel.
     missing = [p for p in ROUTER_WHEEL_INPUTS if not _covered(p)]
+    assert not missing, f"not covered by confidential/ci/image-inputs.txt: {missing}"
+
+
+ENGINE_BASE_DOCKERFILE = REPO / "confidential/base/engine-base.Dockerfile"
+ENGINE_BASE_INPUTS_FILE = REPO / "confidential/base/engine-base-inputs.txt"
+ENGINE_BASE_INPUTS = image_inputs.read_inputs(ENGINE_BASE_INPUTS_FILE)
+
+
+def test_engine_base_build_context_sources_are_engine_base_inputs():
+    sources = _build_context_sources(ENGINE_BASE_DOCKERFILE.read_text())
+    assert sources
+    missing = [s for s in sources if not _covered_by(s, ENGINE_BASE_INPUTS)]
+    assert not missing, f"add to confidential/base/engine-base-inputs.txt: {missing}"
+
+
+def test_engine_base_dockerfile_and_inputs_list_themselves():
+    for path in (
+        "confidential/base/engine-base.Dockerfile",
+        "confidential/base/engine-base.Dockerfile.dockerignore",
+        "confidential/base/engine-base-inputs.txt",
+    ):
+        assert path in ENGINE_BASE_INPUTS
+
+
+def test_every_engine_base_input_exists():
+    missing = [p for p in ENGINE_BASE_INPUTS if not (REPO / p).exists()]
+    assert not missing, f"stale entries in confidential/base/engine-base-inputs.txt: {missing}"
+
+
+def test_engine_base_inputs_are_image_inputs():
+    # A change that rebuilds the engine base must also move the engine input
+    # commit, so the engine is rebuilt against the new base.
+    missing = [p for p in ENGINE_BASE_INPUTS if not _covered(p)]
     assert not missing, f"not covered by confidential/ci/image-inputs.txt: {missing}"

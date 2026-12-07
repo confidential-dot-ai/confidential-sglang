@@ -1,0 +1,3 @@
+# Allowlist: only what confidential/base/engine-base.Dockerfile reads.
+*
+!confidential/engine/requirements.lock

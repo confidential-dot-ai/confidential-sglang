@@ -354,6 +354,229 @@ jobs:
           echo "::error::the pinned router wheel is not in the registry; a publishing (main) run must build and push it first (verified reproducible above). A publish=false / branch run does not push." >&2
           exit 1
 
+  # The prebuilt engine base (CUDA toolkit + Ubuntu snapshot packages + the whole
+  # requirements.lock Python environment, ~15 GB). Like the router wheel, it
+  # depends only on its own inputs (confidential/base/engine-base-inputs.txt),
+  # never on python/ or the recipes. It is pinned by immutable digest in git
+  # (confidential/base/engine-base.digest, an image input: the engine-base image
+  # by digest plus the engine-base input commit it was built from, updated by a
+  # reviewed PR whenever those inputs change), exactly like the CUDA/Python/Rust
+  # base images and the router wheel. This job resolves that pin and fails if the
+  # inputs have moved past the pinned commit (a stale digest), then verifies the
+  # image is present; a push that touches only python/ reuses it with no rebuild.
+  # Both clean engine builds pull the same pinned digest, so their two-build
+  # compare holds.
+  #
+  # On a miss (the pinned engine base is not yet in the registry, e.g. the PR that
+  # bumps the inputs and the digest has not been published on main), it is built
+  # twice on no-cache builders and the two digests are compared and checked against
+  # the pin, and it is pushed only on a publishing (main) run. A publish=false /
+  # branch run never pushes: it verifies the engine base reproduces to the pin,
+  # then stops (it is published when the bump merges to main).
+  engine-base:
+    name: engine base
+    needs: source
+    if: needs.source.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Read to verify/pull the pinned engine base; write is used only by the push
+      # step, which runs on publishing (main) runs (GitHub permissions are static).
+      packages: write
+    outputs:
+      engine_base: ${{ steps.pin.outputs.ref }}
+    env:
+      TMPDIR: /mnt/tmp
+    steps:
+      # ci/: the pushed commit, for the CI scripts. src/: the input commit, the build context.
+      - name: checkout the pushed commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.source.outputs.head }}
+          path: ci
+          persist-credentials: false
+      - name: checkout the input commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.source.outputs.commit }}
+          fetch-depth: 0
+          filter: blob:none
+          path: src
+          persist-credentials: false
+
+      - name: resolve the pinned engine base and its input commit
+        id: pin
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/engine-base
+        run: |
+          set -euo pipefail
+          # The pin (confidential/base/engine-base.digest) is two lines: the engine
+          # base image by immutable digest, and the 40-hex engine-base input commit
+          # it was built from. The pin is itself an image input, so src and ci agree.
+          ref="$(sed -n 1p src/confidential/base/engine-base.digest | tr -d '[:space:]')"
+          pinned="$(sed -n 2p src/confidential/base/engine-base.digest | tr -d '[:space:]')"
+          [[ "$ref" == "$IMAGE@sha256:"[0-9a-f]* ]] \
+            && [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::engine-base.digest line 1 is not $IMAGE@sha256:<64 hex>: $ref"; exit 1; }
+          [[ "$pinned" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::engine-base.digest line 2 is not a 40-hex commit: $pinned"; exit 1; }
+          commit="$(python3 -I ci/confidential/ci/image_inputs.py commit \
+            --repo src --inputs ci/confidential/base/engine-base-inputs.txt \
+            "${{ needs.source.outputs.commit }}")"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          git -C src merge-base --is-ancestor "$commit" "${{ needs.source.outputs.commit }}"
+          # The engine-base inputs must be exactly the pinned commit: if they changed
+          # since the pin, the pinned digest is stale. Rebuild and update the pin in
+          # the same PR.
+          [[ "$pinned" == "$commit" ]] \
+            || { echo "::error::engine-base.digest pins input commit $pinned but the engine base inputs are at $commit; rebuild and update confidential/base/engine-base.digest"; exit 1; }
+          {
+            echo "ref=$ref"
+            echo "digest=${ref#*@}"
+            echo "commit=$commit"
+            echo "short=${commit:0:12}"
+            echo "epoch=$(git -C src show -s --format=%ct "$commit")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/crane.tar.gz "$CRANE_URL"
+          echo "$CRANE_SHA256  /tmp/crane.tar.gz" | sha256sum --check --strict
+          tar -xzf /tmp/crane.tar.gz -C /tmp crane
+          sudo install -m 0755 /tmp/crane /usr/local/bin/crane
+      - name: login ghcr
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Resolve the pinned digest. A definite 404 is a miss; any other registry or
+      # auth error fails the run (never silently falls into a long rebuild).
+      - name: verify the pinned engine base is present
+        id: present
+        run: |
+          set -euo pipefail
+          if err="$(crane manifest "${{ steps.pin.outputs.ref }}" 2>&1 >/dev/null)"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "pinned engine base ${{ steps.pin.outputs.ref }} is present" >> "$GITHUB_STEP_SUMMARY"
+          elif printf '%s' "$err" | grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404'; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "pinned engine base ${{ steps.pin.outputs.ref }} is missing; building twice to verify" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::cannot resolve ${{ steps.pin.outputs.ref }}: $err"; exit 1
+          fi
+
+      # Miss: build the engine base on two no-cache builders, compare the digests,
+      # and check them against the pin, before (on a publishing run) pushing it.
+      - name: the exact engine-base commit
+        if: steps.present.outputs.present == 'false'
+        run: git -C src checkout --detach "${{ steps.pin.outputs.commit }}"
+      # The engine base is ~15 GB; make room as the engine build does.
+      - name: free disk space
+        if: steps.present.outputs.present == 'false'
+        run: ci/confidential/ci/free-disk.sh
+      - name: prepare disk
+        if: steps.present.outputs.present == 'false'
+        run: |
+          sudo mkdir -p /mnt/tmp /mnt/oci /mnt/layout
+          sudo chown "$(id -u):$(id -g)" /mnt/tmp /mnt/oci /mnt/layout
+      - name: setup buildx (pass 1)
+        id: b1
+        if: steps.present.outputs.present == 'false'
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          name: images-${{ github.run_id }}-engine-base-1
+          driver: docker-container
+          version: ${{ env.BUILDX_VERSION }}
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - name: build pass 1
+        id: build1
+        if: steps.present.outputs.present == 'false'
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          builder: ${{ steps.b1.outputs.name }}
+          context: src
+          file: src/confidential/base/engine-base.Dockerfile
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ steps.pin.outputs.epoch }}
+          platforms: linux/amd64
+          no-cache: true
+          pull: true
+          push: false
+          outputs: type=oci,dest=/mnt/oci/engine-base-1.tar,rewrite-timestamp=true,compression=zstd
+          provenance: false
+          sbom: false
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.pin.outputs.epoch }}
+      - name: setup buildx (pass 2)
+        id: b2
+        if: steps.present.outputs.present == 'false'
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+        with:
+          name: images-${{ github.run_id }}-engine-base-2
+          driver: docker-container
+          version: ${{ env.BUILDX_VERSION }}
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - name: build pass 2
+        id: build2
+        if: steps.present.outputs.present == 'false'
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          builder: ${{ steps.b2.outputs.name }}
+          context: src
+          file: src/confidential/base/engine-base.Dockerfile
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ steps.pin.outputs.epoch }}
+          platforms: linux/amd64
+          no-cache: true
+          pull: true
+          push: false
+          outputs: type=oci,dest=/mnt/oci/engine-base-2.tar,rewrite-timestamp=true,compression=zstd
+          provenance: false
+          sbom: false
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.pin.outputs.epoch }}
+      - name: compare the two engine bases and check the pin
+        if: steps.present.outputs.present == 'false'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/engine-base
+        run: |
+          set -euo pipefail
+          d1="${{ steps.build1.outputs.digest }}"
+          d2="${{ steps.build2.outputs.digest }}"
+          [[ "$d1" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [ "$d1" != "$d2" ]; then
+            echo "::error::the two clean engine-base builds differ: $d1 vs $d2"; exit 1
+          fi
+          if [ "$d1" != "${{ steps.pin.outputs.digest }}" ]; then
+            echo "::error::engine-base.digest is stale: pinned ${{ steps.pin.outputs.digest }}, built $d1. Update confidential/base/engine-base.digest to $IMAGE@$d1 and input commit ${{ steps.pin.outputs.commit }}"; exit 1
+          fi
+          rm -f /mnt/oci/engine-base-2.tar
+      # Push only on a publishing (main) run; never from publish=false / branches.
+      - name: push the pinned engine base
+        if: steps.present.outputs.present == 'false' && needs.source.outputs.publish == 'true'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/engine-base
+        run: |
+          set -euo pipefail
+          tar -xf /mnt/oci/engine-base-1.tar -C /mnt/layout
+          built="$(jq -r '.manifests[0].digest' /mnt/layout/index.json)"
+          test "$built" = "${{ steps.pin.outputs.digest }}"
+          crane push /mnt/layout "$IMAGE:sha-${{ steps.pin.outputs.short }}" --image-refs /tmp/refs.txt
+          test "$(crane digest "${{ steps.pin.outputs.ref }}")" = "${{ steps.pin.outputs.digest }}"
+          echo "pushed ${{ steps.pin.outputs.ref }} (tag sha-${{ steps.pin.outputs.short }})" >> "$GITHUB_STEP_SUMMARY"
+      - name: a verification run cannot publish a new engine base
+        if: steps.present.outputs.present == 'false' && needs.source.outputs.publish != 'true'
+        run: |
+          echo "::error::the pinned engine base is not in the registry; a publishing (main) run must build and push it first (verified reproducible above). A publish=false / branch run does not push." >&2
+          exit 1
+
+
   tests:
     name: python tests
     needs: source
@@ -393,7 +616,7 @@ jobs:
   # archive, which the publish job uses; nothing is built a third time.
   build:
     name: 'build ${{ matrix.image }} #${{ matrix.pass }}'
-    needs: [source, base]
+    needs: [source, base, engine-base]
     if: needs.source.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -472,6 +695,7 @@ jobs:
             SOURCE_REVISION=${{ needs.source.outputs.commit }}
             SOURCE_DATE_EPOCH=${{ needs.source.outputs.epoch }}
             ROUTER_WHEEL=${{ needs.base.outputs.router_wheel }}
+            ENGINE_BASE=${{ needs.engine-base.outputs.engine_base }}
           platforms: linux/amd64
           no-cache: true
           pull: true

@@ -1,0 +1,10 @@
+# Inputs of the prebuilt engine base (confidential/base/engine-base.Dockerfile).
+# The images workflow's `base` job builds and records the newest first-parent
+# commit that changed one of these (confidential/ci/image_inputs.py --inputs);
+# a push that touches none of them reuses the existing engine-base by digest.
+# Keep this in sync with engine-base.Dockerfile.dockerignore.
+
+confidential/base/engine-base.Dockerfile
+confidential/base/engine-base.Dockerfile.dockerignore
+confidential/base/engine-base-inputs.txt
+confidential/engine/requirements.lock
