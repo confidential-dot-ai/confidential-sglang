@@ -57,7 +57,7 @@ features = [
 version = "6.1.0"
 
 [dependencies.lru]
-version = "0.16.2"
+version = "0.18.2"
 
 [dependencies.openai-protocol]
 version = "1.0.0"

@@ -53,7 +53,7 @@ version = "0.4"
 features = ["serde"]
 
 [dependencies.lru]
-version = "0.16.2"
+version = "0.18.2"
 
 [dependencies.serde]
 version = "1.0"
