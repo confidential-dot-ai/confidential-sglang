@@ -44,4 +44,5 @@ docker run --rm \
     apt-get install -y -qq --no-install-recommends protobuf-compiler libprotobuf-dev redis-server >/dev/null
     cargo test --locked --features vendored-openssl --lib
     cargo test --locked --features vendored-openssl --test reliability_tests
+    cargo test --locked --features vendored-openssl,mcp --test reliability_tests -- tool_interception mock_mcp_server
   '

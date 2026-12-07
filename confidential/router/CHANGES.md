@@ -68,4 +68,6 @@ The chart passes no `--mcp-config-path` and routes HTTP workers, whose
 `/v1/responses` never calls MCP. Without the feature, `--mcp-config-path`
 fails the router's start, and gRPC and OpenAI-backend requests with MCP tools
 get no MCP tools. Upgrading needs smg-mcp 2.3.7 (rmcp 3.9, reqwest 0.13), a
-major API change.
+major API change. `Cargo.lock` still lists rmcp as an optional dependency;
+`cargo tree -i rmcp` on the router wheel's build finds no package.
+`run_router_tests.sh` also runs the MCP reliability tests with `--features mcp`.
