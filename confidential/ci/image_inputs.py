@@ -6,8 +6,8 @@ that changed an image input (image-inputs.txt). Every input is byte-identical
 at the revision and at its input commit, so the images built from both are
 identical; the images workflow builds, tags and records the input commit.
 
-  image_inputs.py commit [--repo DIR] [--inputs FILE] [REV]   input commit of REV
-  image_inputs.py paths [--inputs FILE]                      print the input paths
+  image_inputs.py commit [--repo DIR] [REV]   print the input commit of REV
+  image_inputs.py paths                       print the input paths
 """
 from __future__ import annotations
 
@@ -52,12 +52,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     commit = sub.add_parser("commit")
     commit.add_argument("--repo", type=Path, default=Path("."))
-    commit.add_argument("--inputs", type=Path, default=INPUTS_FILE)
     commit.add_argument("rev", nargs="?", default="HEAD")
-    paths_parser = sub.add_parser("paths")
-    paths_parser.add_argument("--inputs", type=Path, default=INPUTS_FILE)
+    sub.add_parser("paths")
     args = parser.parse_args(argv)
-    paths = read_inputs(args.inputs)
+    paths = read_inputs()
     if args.command == "paths":
         print("\n".join(paths))
     else:

@@ -2,29 +2,25 @@
 
 `ghcr.io/confidential-dot-ai/confidential-sglang/router`: this checkout's
 SGLang router (`sgl-model-gateway/`, Python package `sglang_router`) in a
-slim Python image. It holds no CUDA and no engine. The `sglang_router` wheel
-is not built here: it is pulled by digest through the `ROUTER_WHEEL` build arg
-from the shared wheel image (`confidential/base/router-wheel.Dockerfile`), the
-same wheel the engine image installs, where the DeepSeek-V4.1 launcher runs the
-router inside the pair pod.
+slim Python image. It holds no CUDA and no engine. The same wheel (the
+`router-wheel` stage) is installed in the engine image, where the
+DeepSeek-V4.1 launcher runs the router inside the pair pod.
 
 | File | What it is |
 | --- | --- |
-| `Dockerfile` | The image. Context: the repository root. Build args `SOURCE_REVISION` (40-hex commit), `SOURCE_DATE_EPOCH` (commit time) and `ROUTER_WHEEL` (the shared wheel image by digest) |
-| `Dockerfile.dockerignore` | Keeps only `confidential/router` in the context |
+| `Dockerfile` | The image. Context: the repository root. Build args `SOURCE_REVISION` (40-hex commit) and `SOURCE_DATE_EPOCH` (commit time) |
+| `Dockerfile.dockerignore` | Keeps only `sgl-model-gateway/` and this directory in the context |
 | `requirements.lock` | The runtime Python dependencies of `sglang_router`, every file by SHA-256 (from `requirements.in`) |
 | `canonicalize_wheel.py` | Sorts the wheel's entries so two builds give the same wheel |
 | `private_router.py` | `/usr/local/bin/ci-sglang-router`, the entrypoint (below) |
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
-| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the shared wheel image's pinned build image (`confidential/base/router-wheel.Dockerfile`) |
+| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the pinned build image |
 
-Pins: the Python runtime image by digest, its Debian packages upgraded from one
-`snapshot.debian.org` timestamp (`RUNTIME_DEBIAN_SNAPSHOT`), Python wheels by
-SHA-256, and the `sglang_router` wheel by digest (`ROUTER_WHEEL`). The wheel's
-own pins (the Rust 1.90.0 build image by digest, Debian packages by one
-`snapshot.debian.org` timestamp `DEBIAN_SNAPSHOT`, crates by
-`sgl-model-gateway/Cargo.lock` with `--locked`, maturin by version and SHA-256)
-live in the shared wheel image (`confidential/base/router-wheel.Dockerfile`).
+Pins: the Rust 1.90.0 build image and the Python runtime image by digest,
+Debian packages by `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT` for
+the build stage; `RUNTIME_DEBIAN_SNAPSHOT` for the runtime image, whose
+packages are upgraded from it), crates by `sgl-model-gateway/Cargo.lock` (committed; the build uses
+`--locked`), maturin by version and SHA-256, Python wheels by SHA-256.
 `SOURCE_DATE_EPOCH` sets the router's build time. Build with BuildKit
 `rewrite-timestamp=true`; two clean builds give the same digest.
 
