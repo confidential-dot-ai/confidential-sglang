@@ -14,7 +14,7 @@ import math
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image, ImageOps
+from PIL import Image
 
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
@@ -97,20 +97,29 @@ def to_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
+def resize_bicubic(image: Image.Image, width: int, height: int) -> Image.Image:
+    """Bicubic resize in Pillow 12.3's pass order, whatever Pillow is installed.
+
+    Pillow 12.3 resizes width first, like the Rust and GPU backends, unless the image is over 100
+    times taller than wide and loses height. Pillow 13 also goes height first whenever the height
+    shrinks more than twice as much as the width.
+    """
+    bicubic = Image.Resampling.BICUBIC
+    if image.height > image.width * 100 and height < image.height:
+        first = (image.width, height)
+    else:
+        first = (width, image.height)
+    return image.resize(first, bicubic).resize((width, height), bicubic)
+
+
 def patchify_image(image, args):
     p = args.vision_patch_size
     image = to_rgb(image)
-    n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(
-        image.width, image.height, args
-    )
-    n_vit_h, n_vit_w = best_height // p, best_width // p
-    if (
-        args.vision_max_wh_ratio is not None
-        and image.width >= args.vision_max_wh_ratio * image.height
-    ):
-        image = image.resize((best_width, best_height))
-    else:
-        image = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
+    plan, n_llm_h, n_llm_w = resize_plan(image, args)
+    resized = resize_bicubic(image, plan["resize_w"], plan["resize_h"])
+    image = Image.new("RGB", (plan["width"], plan["height"]), (127, 127, 127))
+    image.paste(resized, (plan["left"], plan["top"]))
+    n_vit_h, n_vit_w = plan["height"] // p, plan["width"] // p
     x = torch.from_numpy(np.asarray(image, dtype=np.float32)).permute(2, 0, 1) / 255
     x = ((x - 0.5) / 0.5).to(torch.bfloat16)
     patches = (
@@ -128,8 +137,8 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     return torch.tensor(types, dtype=torch.int64)
 
 
-def prepare_image(image, args):
-    image = to_rgb(image)
+def resize_plan(image: Image.Image, args):
+    """The resize and centered pad that ImageOps.pad would apply, and the token grid."""
     lh, lw, height, width = plan_image_grid(image.width, image.height, args)
     stretch = (
         args.vision_max_wh_ratio is not None
@@ -150,6 +159,12 @@ def prepare_image(image, args):
         "left": round((width - resize_w) / 2),
         "patch_size": args.vision_patch_size,
     }
+    return plan, lh, lw
+
+
+def prepare_image(image, args):
+    image = to_rgb(image)
+    plan, lh, lw = resize_plan(image, args)
     return np.array(image, dtype=np.uint8), plan, lh, lw
 
 
