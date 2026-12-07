@@ -67,6 +67,19 @@ moves to a loopback port; the chart's arguments and scrape target stay the
 same. confidential-inference's validation reads the router's peak memory from
 it (its `load/not-automated` check had no series for it).
 
+## MCP client compiled out
+
+The MCP client (`smg-mcp`, `rmcp`) is behind the cargo feature `mcp`, off by
+default, so the router image does not contain rmcp 0.8.5
+([vulnwatch#850](https://github.com/confidential-dot-ai/vulnwatch/issues/850)).
+The chart passes no `--mcp-config-path` and routes HTTP workers, whose
+`/v1/responses` never calls MCP. Without the feature, `--mcp-config-path`
+fails the router's start, and gRPC and OpenAI-backend requests with MCP tools
+get no MCP tools. Upgrading needs smg-mcp 2.3.7 (rmcp 3.9, reqwest 0.13), a
+major API change. `Cargo.lock` still lists rmcp as an optional dependency;
+`cargo tree -i rmcp` on the router wheel's build finds no package.
+`run_router_tests.sh` also runs the MCP reliability tests with `--features mcp`.
+
 ## Build: WASM middleware compiled out
 
 `wasmtime` and `smg-wasm` are optional behind a non-default `wasm` feature

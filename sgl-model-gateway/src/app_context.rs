@@ -8,7 +8,6 @@ use data_connector::{
     StorageFactoryConfig,
 };
 use reqwest::Client;
-use smg_mcp::McpManager;
 use tracing::debug;
 
 #[cfg(feature = "wasm")]
@@ -16,6 +15,7 @@ use crate::wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager};
 use crate::{
     config::RouterConfig,
     core::{steps::WorkflowEngines, JobQueue, LoadMonitor, WorkerRegistry, WorkerService},
+    mcp::McpManager,
     middleware::TokenBucket,
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
@@ -500,7 +500,7 @@ impl AppContextBuilder {
         // Always create with empty config and defaults
         debug!("Initializing MCP manager with empty config and default settings (5 min TTL, 100 max connections)");
 
-        let empty_config = smg_mcp::McpConfig {
+        let empty_config = crate::mcp::McpConfig {
             servers: Vec::new(),
             pool: Default::default(),
             proxy: None,
