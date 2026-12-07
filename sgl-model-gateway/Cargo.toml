@@ -207,8 +207,11 @@ codegen-units = 1
 inherits = "dev"
 opt-level = 1
 
+[patch.crates-io]
 # openai-protocol 1.0.0 plus `forced_text` on ChatCompletionRequest, so the
 # router forwards Oracle-decoding requests (recipes/deepseek-v41/loadtest).
 # The crate's chat request has no catch-all field; unknown fields are dropped.
-[patch.crates-io]
 openai-protocol = { path = "vendor/openai-protocol" }
+smg-auth = { path = "vendor/smg-auth" }
+smg-mcp = { path = "vendor/smg-mcp" }
+smg-wasm = { path = "vendor/smg-wasm" }

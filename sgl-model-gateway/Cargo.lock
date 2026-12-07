@@ -6443,8 +6443,6 @@ dependencies = [
 [[package]]
 name = "smg-auth"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbad75b157c8330e79cddff933e54f475f84b776eb9999aec0a8ff733c3d71c4"
 dependencies = [
  "axum 0.8.9",
  "chrono",
@@ -6485,8 +6483,6 @@ dependencies = [
 [[package]]
 name = "smg-mcp"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bb5e9f034b4c01eb6a9fc3b2b7a3fe7fdf309f5ce3cd5a2db722db36a4651a2"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -6545,8 +6541,6 @@ dependencies = [
 [[package]]
 name = "smg-wasm"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56d2c969913f26ac4de277c7605172d9637907c5bbe38f228e26edbc65f996e1"
 dependencies = [
  "async-channel",
  "axum 0.8.9",
