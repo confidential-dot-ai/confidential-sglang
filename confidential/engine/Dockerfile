@@ -74,7 +74,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # ibverbs/mlx5, libnl, numa and curl even for intra-node NVLink; FFmpeg 6.1
 # keeps torchcodec's import quiet; the OpenSSL headers serve the HiCache hash
 # extension's JIT build; git serves setuptools-scm.
-RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261104T000000Z %s main universe\n' \
+RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261206T000000Z %s main universe\n' \
         noble noble-updates noble-security > /tmp/snapshot.list \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
         -o Acquire::Check-Valid-Until=false update \
@@ -232,7 +232,7 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.base.name="docker.io/nvidia/cuda"
 LABEL org.opencontainers.image.base.digest="sha256:7d56ebe2b7cd864a60dca3c8b2d0a39f8fc110417e8253e32505c3387f59119c"
 LABEL ai.confidential.build.source-date-epoch="${SOURCE_DATE_EPOCH}"
-LABEL ai.confidential.ubuntu.snapshot="20261104T000000Z"
+LABEL ai.confidential.ubuntu.snapshot="20261206T000000Z"
 ENV CI_DIAGNOSTIC_SOURCE_REVISION=${SOURCE_REVISION} \
     HOME=/tmp
 USER 1001:1001

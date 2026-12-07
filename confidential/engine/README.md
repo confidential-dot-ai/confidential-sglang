@@ -36,7 +36,7 @@ uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no
 | Input | Pin |
 | --- | --- |
 | CUDA base | `docker.io/nvidia/cuda@sha256:7d56eb...` (13.0.3-devel-ubuntu24.04, amd64) |
-| Ubuntu packages | `snapshot.ubuntu.com` `20261104T000000Z` |
+| Ubuntu packages | `snapshot.ubuntu.com` `20261206T000000Z` |
 | uv | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
 | DCGM exporter | `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:148b0c...` (4.8.4) |
 | Python | `requirements.lock`: every PyPI file hash; FlashInfer kernels by URL and SHA-256 (`flashinfer-wheels.txt`) |
