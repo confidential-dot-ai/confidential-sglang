@@ -2454,9 +2454,10 @@ class AbortReq(BaseReq, kw_only=True):
         return self.abort_all or rid.startswith(self.rid)
 
 
-class PrefillAdmittedReq(BaseReq, kw_only=True):
-    """confidential-sglang: scheduler-to-tokenizer, a PD prefill admitted request
-    `rid` (see Scheduler._prefill_admit_aborts); its stream may now answer 200."""
+class PrefillStartedReq(BaseReq, kw_only=True):
+    """confidential-sglang: scheduler-to-tokenizer, an admitted PD prefill request
+    `rid` entered its first prefill step (Scheduler._prefill_start_mark); its
+    stream may now answer 200. Before that it can still be refused with 429."""
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

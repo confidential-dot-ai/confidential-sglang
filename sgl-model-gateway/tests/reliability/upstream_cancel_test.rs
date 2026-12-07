@@ -971,6 +971,7 @@ mod upstream_cancel_tests {
     /// silent regression — the inner `select! { ... _ = tx.closed() }`
     /// in `handle_streaming_with_tool_interception` is the load-bearing
     /// piece.
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_tool_interception_streaming_cancel_on_client_disconnect() {
         use smg::routers::{RouterFactory, RouterTrait};
@@ -1108,6 +1109,7 @@ mod upstream_cancel_tests {
     /// `request_builder.send().await`, the mock would complete its sleep,
     /// initialise the tracker, and `get_stream_tracking_state` would
     /// return `Some(...)`.
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_tool_interception_cancel_during_send() {
         use smg::routers::{RouterFactory, RouterTrait};
@@ -1220,6 +1222,7 @@ mod upstream_cancel_tests {
     /// upstream errors mid-stream, the gateway must NOT persist a torn
     /// response. Mirrors `test_responses_simple_streaming_error_skips_persistence`
     /// for the MCP-interception branch (streaming.rs:1023-1033).
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_tool_interception_streaming_error_skips_persistence() {
         use data_connector::ResponseId;

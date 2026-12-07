@@ -1,11 +1,9 @@
-use smg_mcp::McpConfig;
-
 use super::{
     CircuitBreakerConfig, ConfigError, ConfigResult, DiscoveryConfig, HealthCheckConfig,
     HistoryBackend, MetricsConfig, OracleConfig, PolicyConfig, PostgresConfig, RedisConfig,
     RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig, TraceConfig,
 };
-use crate::core::ConnectionMode;
+use crate::{core::ConnectionMode, mcp::McpConfig};
 
 /// Builder for RouterConfig that wraps the config itself
 /// This eliminates field duplication and stays in sync automatically
@@ -803,6 +801,12 @@ impl RouterConfigBuilder {
 
     /// Internal method to read MCP config from path
     fn read_mcp_config(mut self) -> ConfigResult<Self> {
+        #[cfg(not(feature = "mcp"))]
+        if let Some(mcp_config_path) = &self.mcp_config_path {
+            return Err(ConfigError::ValidationFailed {
+                reason: format!("MCP config {}: {}", mcp_config_path, crate::mcp::DISABLED),
+            });
+        }
         if let Some(mcp_config_path) = &self.mcp_config_path {
             let contents = std::fs::read_to_string(mcp_config_path).map_err(|e| {
                 ConfigError::ValidationFailed {
@@ -896,6 +900,22 @@ mod tests {
                 assert!((cache_threshold - 0.8).abs() < 0.0001);
             }
             _ => panic!("Expected CacheAware policy"),
+        }
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    #[test]
+    fn test_builder_rejects_mcp_config_without_mcp_feature() {
+        let result = RouterConfigBuilder::new()
+            .regular_mode(vec!["http://worker1:8000".to_string()])
+            .mcp_config_path("/nonexistent/mcp.yaml")
+            .build();
+
+        match result {
+            Err(ConfigError::ValidationFailed { reason }) => {
+                assert!(reason.contains(crate::mcp::DISABLED), "reason = {reason}");
+            }
+            other => panic!("build() = {other:?}, want ValidationFailed"),
         }
     }
 }
