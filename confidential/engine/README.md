@@ -37,7 +37,7 @@ uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no
 | --- | --- |
 | CUDA base | `docker.io/nvidia/cuda@sha256:7d56eb...` (13.0.3-devel-ubuntu24.04, amd64) |
 | Ubuntu packages | `snapshot.ubuntu.com` `20261206T000000Z` |
-| uv | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
+| uv (build time only, bind-mounted) | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
 | DCGM exporter | `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85c...` (4.10.0, DCGM 4.8.0) |
 | Python | `requirements.lock`: every PyPI file hash; FlashInfer kernels by URL and SHA-256 (`flashinfer-wheels.txt`) |
 | Router wheel | Rust base by digest, `cargo --locked` (`sgl-model-gateway/Cargo.lock`) |

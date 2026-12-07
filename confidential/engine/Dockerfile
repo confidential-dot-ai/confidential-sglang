@@ -90,7 +90,7 @@ RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261206T000000Z %s main univ
         /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache \
         /var/cache/fontconfig
 
-COPY --from=uv /uv /usr/local/bin/uv
+# uv installs at build time only: every RUN that calls it bind-mounts it.
 # No bytecode from installs: a .pyc records its source's mtime, and the runtime
 # user cannot write the root-owned environment.
 ENV VIRTUAL_ENV=/opt/dsv41 \
@@ -110,6 +110,7 @@ ENV PATH=/opt/dsv41/bin:${PATH}
 # on B200, enough for a liveness probe or a 90 s watchdog to kill the worker).
 # The build fails unless both providers ship sampling.so.
 RUN --mount=type=bind,source=confidential/engine/requirements.lock,target=/inputs/requirements.lock,readonly \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
     uv venv --python /usr/bin/python3.12 /opt/dsv41 \
     && uv pip install --no-deps --require-hashes -r /inputs/requirements.lock \
     && site=/opt/dsv41/lib/python3.12/site-packages \
@@ -133,6 +134,7 @@ ARG SOURCE_DATE_EPOCH
 # The router this checkout builds (sglang_router): the DeepSeek-V4.1 launcher
 # runs it inside the pod for a PD pair, and its preflight imports it.
 RUN --mount=type=bind,from=router-wheel,source=/out,target=/run-router,readonly \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
     uv pip install --no-deps /run-router/sglang_router-*.whl \
     && dist=$(echo /opt/dsv41/lib/python3.12/site-packages/sglang_router-*.dist-info) \
     && rm "$dist/uv_cache.json" \
@@ -162,6 +164,7 @@ RUN --mount=type=bind,from=dcgm-exporter,source=/,target=/run-dcgm,readonly \
 WORKDIR /opt/sglang
 COPY python /opt/sglang/python
 RUN --mount=type=bind,source=confidential/helpers,target=/run-src/helpers,readonly \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
     SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 SGLANG_BUILD_RUST_EXTS=none \
         uv pip install --no-deps --no-build-isolation -e /opt/sglang/python \
     && dist=/opt/dsv41/lib/python3.12/site-packages/sglang-0.0.0.dev0.dist-info \

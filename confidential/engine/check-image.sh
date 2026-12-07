@@ -36,6 +36,7 @@ for f in /usr/local/bin/pair_diagnostics.py /usr/local/bin/private_log_sink.py \
 done
 command -v curl >/dev/null
 command -v python3 >/dev/null
+if command -v uv >/dev/null; then echo "uv is in the image (build time only)" >&2; exit 1; fi
 test "$(readlink -f "$(command -v python3)")" = "$(readlink -f /opt/dsv41/bin/python)" \
   || { echo "python3 on PATH is not /opt/dsv41/bin/python" >&2; exit 1; }
 
