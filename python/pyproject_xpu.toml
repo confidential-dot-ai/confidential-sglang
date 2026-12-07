@@ -45,9 +45,10 @@ dependencies = [
   "outlines_core==0.1.26",
   "packaging",
   "partial_json_parser",
-  # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic;
-  # Pillow 13's PIL-backend resize differs (mm_parity known gaps).
-  "pillow<14",
+  # dynamo-multimodal, sglang-mm and the GPU and Triton resizers reproduce
+  # Pillow 12.x resampling; Pillow 13 changes its pass order. The engine image
+  # installs Pillow 13 with --no-deps (confidential/engine/requirements.in).
+  "pillow<13",
   "prometheus-client>=0.20.0",
   "psutil",
   "py-spy",
