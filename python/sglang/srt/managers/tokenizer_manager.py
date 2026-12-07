@@ -115,7 +115,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
-    PrefillAdmittedReq,
+    PrefillStartedReq,
     RequestOutputStats,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
@@ -984,7 +984,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
-                (PrefillAdmittedReq, self._handle_prefill_admitted),
+                (PrefillStartedReq, self._handle_prefill_started),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
@@ -1061,7 +1061,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Tokenize the request and send it to the scheduler
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
-                    if not self._waits_for_admission(obj):
+                    if not self._waits_for_prefill_start(obj):
                         _mark_validated(obj)
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
@@ -3934,10 +3934,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         exit_process(ced_pair_stop.EXIT_PAIR_LOST)
         return True
 
-    def _waits_for_admission(self, obj) -> bool:
+    def _waits_for_prefill_start(self, obj) -> bool:
         """confidential-sglang: whether `obj`'s stream may answer 200 only once
-        the scheduler admitted it (PrefillAdmittedReq), on a PD prefill that
-        refuses requests (429). The server's own warmup is never judged."""
+        the scheduler started its prefill (PrefillStartedReq), on a PD prefill
+        that refuses requests (429). The server's own warmup is never judged."""
         return (
             self.disaggregation_mode == DisaggregationMode.PREFILL
             and envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get() > 0
@@ -3945,7 +3945,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and obj.bootstrap_host != FAKE_BOOTSTRAP_HOST
         )
 
-    def _handle_prefill_admitted(self, recv_obj: PrefillAdmittedReq):
+    def _handle_prefill_started(self, recv_obj: PrefillStartedReq):
         state = self.rid_to_state.get(recv_obj.rid)
         if state is not None:
             _mark_validated(state.obj)

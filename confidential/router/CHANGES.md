@@ -50,6 +50,14 @@ Build inputs:
   `CI_ROUTER_PD_PAIRS`, which no longer exists) and the public `test_recipe.py`
   (checks patch files, replaced by the new `test_recipe.py`).
 
+## Service discovery without a kubeconfig
+
+New: `service_discovery.rs` builds its client from four `CI_ROUTER_KUBE_*`
+values instead of `Client::try_default()`, as confidential-inference's
+`explicit-kube-config.patch` does. See `README.md`, "Kubernetes client".
+Upstream's `sgl-model-gateway/e2e_test/k8s_integration` manifests do not set
+the values, so their discovery tests fail; this fork does not run them.
+
 ## Launcher: router memory gauges
 
 `private_router.py` serves the router's metrics endpoint itself and adds
@@ -71,3 +79,14 @@ get no MCP tools. Upgrading needs smg-mcp 2.3.7 (rmcp 3.9, reqwest 0.13), a
 major API change. `Cargo.lock` still lists rmcp as an optional dependency;
 `cargo tree -i rmcp` on the router wheel's build finds no package.
 `run_router_tests.sh` also runs the MCP reliability tests with `--features mcp`.
+
+## Build: WASM middleware compiled out
+
+`wasmtime` and `smg-wasm` are optional behind a non-default `wasm` feature
+(`sgl-model-gateway/Cargo.toml`, forwarded by `bindings/python/Cargo.toml`),
+and the image does not enable it: the chart never passes `--enable-wasm`. A
+router built without the feature refuses `--enable-wasm` at startup and has no
+`/wasm` admin routes. Other build recipes (`docker/Dockerfile*`, the Makefile)
+also build without it; WASM needs `--features wasm`. `Cargo.lock` still lists
+the optional crates; the wheel does not link them. `run_router_tests.sh`
+compiles and tests the feature-on build.

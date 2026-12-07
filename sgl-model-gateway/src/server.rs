@@ -23,6 +23,8 @@ use tokio::{signal, spawn};
 use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
+#[cfg(feature = "wasm")]
+use crate::wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module};
 use crate::{
     app_context::AppContext,
     config::{RouterConfig, RoutingMode},
@@ -66,7 +68,6 @@ use crate::{
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
     tokenizer::TokenizerRegistry,
-    wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
 };
 #[derive(Clone)]
 pub struct AppState {
@@ -992,11 +993,12 @@ pub fn build_app(
         .route_layer(axum::middleware::from_fn_with_state(
             auth_config.clone(),
             middleware::auth_middleware,
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            middleware::wasm_middleware,
         ));
+    #[cfg(feature = "wasm")]
+    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
+        app_state.clone(),
+        middleware::wasm_middleware,
+    ));
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
@@ -1021,9 +1023,6 @@ pub fn build_app(
         .route("/get_loads", get(get_loads))
         .route("/parse/function_call", post(parse_function_call))
         .route("/parse/reasoning", post(parse_reasoning))
-        .route("/wasm", post(add_wasm_module))
-        .route("/wasm/{module_uuid}", delete(remove_wasm_module))
-        .route("/wasm", get(list_wasm_modules))
         // Tokenizer management endpoints
         .route(
             "/v1/tokenizers",
@@ -1037,6 +1036,11 @@ pub fn build_app(
             "/v1/tokenizers/{tokenizer_id}/status",
             get(v1_tokenizers_status),
         );
+    #[cfg(feature = "wasm")]
+    let admin_routes = admin_routes
+        .route("/wasm", post(add_wasm_module))
+        .route("/wasm/{module_uuid}", delete(remove_wasm_module))
+        .route("/wasm", get(list_wasm_modules));
 
     // Build worker routes
     let worker_routes = Router::new()
@@ -1461,7 +1465,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                     });
                 }
                 Err(e) => {
-                    error!("Failed to start service discovery: {e}");
+                    error!("Failed to start service discovery: {e:#}");
                     warn!("Continuing without service discovery");
                 }
             }

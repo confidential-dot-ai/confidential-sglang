@@ -15,4 +15,5 @@ pub mod service_discovery;
 pub use llm_tokenizer as tokenizer;
 pub use tool_parser;
 pub mod version;
+#[cfg(feature = "wasm")]
 pub mod wasm;
