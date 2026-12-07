@@ -60,6 +60,8 @@ assert len(names) >= 8, names
 for name in [\"libdcgm.so.4\", *names]: ctypes.CDLL(name)
 print(\"dcgm modules:\", *names)
 "
+# The exporter refuses to start on a field it will not export.
+/usr/local/bin/dcgm-exporter config validate -- --collectors=/etc/dcgm-exporter/counters.csv >/dev/null
 
 /usr/local/bin/wait-for-model --help >/dev/null
 /usr/local/bin/fetch-model --help >/dev/null

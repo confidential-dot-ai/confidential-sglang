@@ -14,7 +14,7 @@ repository's own `recipes/deepseek-v41/chart/vendor/`.
 | --- | --- | --- | --- |
 | `wait_for_model.py` -> `/usr/local/bin/wait-for-model` | public `0d27717` | `45efebc0…ccc37a6c` | unchanged (has the `jit_compile` watcher) |
 | `fetch_model.py` -> `/usr/local/bin/fetch-model` | public `0d27717` | `84d2144c…3f002b23e` | unchanged |
-| `dcgm-counters.csv` -> `/etc/dcgm-exporter/counters.csv` | public `0d27717` | `adf12881…d8329aef` | unchanged |
+| `dcgm-counters.csv` -> `/etc/dcgm-exporter/counters.csv` | public `0d27717` | `2bf06792…1ccbec7` | `DCGM_FI_DEV_CLOCKS_EVENT_REASONS` and `DCGM_FI_DEV_CC_MODE` commented out: dcgm-exporter 4.10.0 refuses them |
 | `harden_http.py` (build time, `--variant pd`) | public `0d27717` (`6796a87c…`) | `19eff6b4…31955ee` | `pd` hashes re-pinned to this fork's files; the unused `ordinary` variant (upstream 71de97b) removed |
 | `harden_media.py` (build time) | public `0d27717` (`22e161e7…`) | `ea18f7a0…bfb357d` | ported to upstream's split of `srt/utils/common.py` (#48781); hashes re-pinned |
 | `harden_dist.py` (build time) | public `0d27717` (`a119ff2f…`) | `925bc1db…a7bade49b` | hashes re-pinned to this fork's files; the old `release`/`diagnostic-fork` sets removed |
