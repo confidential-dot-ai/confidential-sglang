@@ -1,0 +1,11 @@
+# Inputs of the prebuilt router wheel (confidential/base/router-wheel.Dockerfile).
+# The images workflow's `base` job builds and records the newest first-parent
+# commit that changed one of these (confidential/ci/image_inputs.py --inputs);
+# a push that touches none of them reuses the existing wheel image by digest.
+# Keep this in sync with router-wheel.Dockerfile.dockerignore.
+
+confidential/base/router-wheel.Dockerfile
+confidential/base/router-wheel.Dockerfile.dockerignore
+confidential/base/router-wheel-inputs.txt
+confidential/router/canonicalize_wheel.py
+sgl-model-gateway
