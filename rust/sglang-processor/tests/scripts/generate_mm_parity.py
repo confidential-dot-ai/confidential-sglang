@@ -136,16 +136,9 @@ CORPUS = {
 }
 
 
-# Divergences inside Dynamo, by image or case name; tests/mm_parity.rs fails
-# once one is fixed.
-PILLOW13_PASS_ORDER = (
-    "Pillow 13 resizes vertically first when it removes more than twice as many "
-    "rows as columns; Dynamo (<= 0.2.32) keeps Pillow 12.3's pass order"
-)
+# Divergences inside Dynamo; tests/mm_parity.rs fails once one is fixed.
 KNOWN_GAPS = {
     "gray16_40x30.png": "Dynamo rejects 16-bit samples, which PIL's convert('RGB') clips",
-    "rgba_80x60.png pil": PILLOW13_PASS_ORDER,
-    "large_800x600.jpg pil": PILLOW13_PASS_ORDER,
 }
 
 
@@ -352,8 +345,7 @@ def main():
             "input_ids": input_ids,
             **record(path, input_ids, images),
         }
-        keys = dict.fromkeys([name, *image_names])
-        gaps = [KNOWN_GAPS[key] for key in keys if key in KNOWN_GAPS]
+        gaps = [KNOWN_GAPS[image] for image in image_names if image in KNOWN_GAPS]
         if gaps:
             case["known_gap"] = "; ".join(gaps)
         fixture["cases"].append(case)
