@@ -70,8 +70,7 @@ it (its `load/not-automated` check had no series for it).
 ## MCP client compiled out
 
 The MCP client (`smg-mcp`, `rmcp`) is behind the cargo feature `mcp`, off by
-default, so the router image does not contain rmcp 0.8.5
-([vulnwatch#850](https://github.com/confidential-dot-ai/vulnwatch/issues/850)).
+default, so the router image does not contain rmcp 0.8.5.
 The chart passes no `--mcp-config-path` and routes HTTP workers, whose
 `/v1/responses` never calls MCP. Without the feature, `--mcp-config-path`
 fails the router's start, and gRPC and OpenAI-backend requests with MCP tools
