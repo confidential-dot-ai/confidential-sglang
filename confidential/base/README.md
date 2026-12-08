@@ -82,6 +82,10 @@ To bump the pin:
    are still absent from ghcr, so it is again a miss and both clean builds run
    and confirm against line 1 before you merge.
 
+A `publish=false` bump run does more than the `base` job: because `confidential/base` is covered by `confidential/ci/image-inputs.txt`, changing a wheel input also moves the engine and router input commit, so the engine and router build pairs run too (without pushing) and prove both images still build byte-identical against the bumped wheel.
+
+To avoid two ~25-minute CI wheel compiles, you can learn line 1 locally instead of from the step-2 failure: build the wheel once with "Building the engine/router images locally against an unpublished wheel" below (same pinned `SOURCE_DATE_EPOCH` and reproducible output settings), read its digest, record it on line 1, then run a single `publish=false` dispatch for the two-build CI verification.
+
 A publishing (main) run with a missing wheel builds it twice, checks the pin, and
 pushes it by digest with the content-hash tag.
 
