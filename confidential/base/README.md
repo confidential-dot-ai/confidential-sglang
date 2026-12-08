@@ -92,7 +92,18 @@ The engine and router Dockerfiles take `--build-arg ROUTER_WHEEL=$(head -n1 conf
 
 Build the wheel to an OCI layout: `docker buildx build -f confidential/base/router-wheel.Dockerfile --build-arg SOURCE_DATE_EPOCH=$(sed -n 3p confidential/base/router-wheel.digest) --output type=oci,tar=false,dest=/tmp/wheel-oci,rewrite-timestamp=true --provenance=false --sbom=false .` and read its digest: `digest=$(jq -r '.manifests[0].digest' /tmp/wheel-oci/index.json)`.
 
-Then build the engine/router image with the wheel as a named build context (the same form the workflow's `publish=false` handoff uses): `--build-context router-wheel-pinned=oci-layout:///tmp/wheel-oci@$digest --build-arg ROUTER_WHEEL=router-wheel-pinned`. `ROUTER_WHEEL` is the context name here, not an image ref; the Dockerfile's `FROM ${ROUTER_WHEEL}` resolves to the OCI layout by digest. (Alternatively, load the wheel into the local registry/daemon as a tagged image and pass `--build-arg ROUTER_WHEEL=<image>@$digest`.)
+Then run the engine/router `docker buildx build` command from the Dockerfile header (`confidential/engine/Dockerfile` / `confidential/router/Dockerfile`), but replace its `--build-arg ROUTER_WHEEL=$(head -n1 ...)` line with the two flags below (keep the header's `--build-arg SOURCE_REVISION=...` and `--build-arg SOURCE_DATE_EPOCH=...`, which both Dockerfiles require), e.g. for the engine:
+
+```
+docker buildx build -f confidential/engine/Dockerfile \
+  --build-arg SOURCE_REVISION=$(git rev-parse HEAD) \
+  --build-arg SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD) \
+  --build-arg ROUTER_WHEEL=router-wheel-pinned \
+  --build-context router-wheel-pinned=oci-layout:///tmp/wheel-oci@$digest \
+  --output type=oci,dest=engine.tar,rewrite-timestamp=true --provenance=false .
+```
+
+`ROUTER_WHEEL` is the context name here, not an image ref; the Dockerfile's `FROM ${ROUTER_WHEEL}` resolves to the OCI layout by digest. (Alternatively, load the wheel into the local registry/daemon as a tagged image and pass `--build-arg ROUTER_WHEEL=<image>@$digest`.)
 
 ## What exercises the run-scoped artifact handoff
 
