@@ -24,6 +24,8 @@ ghcr.io/confidential-dot-ai/confidential-sglang/router-wheel@sha256:<64 hex>
 Line 1 is the wheel image by digest, line 2 the content hash of the inputs, and
 line 3 the `SOURCE_DATE_EPOCH`.
 
+Line 1's repository must be exactly `${REGISTRY_PREFIX}/router-wheel` from `.github/workflows/images.yml`; the `base` job rejects a mismatched prefix with the `router-wheel.digest line 1 is not <image>@sha256:<64 hex>` error, so a registry rename means editing both the workflow's `REGISTRY_PREFIX` and the pin.
+
 The content hash is a commit-graph-independent digest of the input files
 (`image_inputs.py inputs-hash`, a SHA-256 over the git object ids of the paths in
 `router-wheel-inputs.txt`). The `base` job fails unless the inputs still hash to

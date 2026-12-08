@@ -13,7 +13,7 @@ router inside the pair pod.
 | `Dockerfile` | The image. Context: the repository root. Build args `SOURCE_REVISION` (40-hex commit), `SOURCE_DATE_EPOCH` (commit time) and `ROUTER_WHEEL` (the shared wheel image by digest) |
 | `Dockerfile.dockerignore` | Keeps only `confidential/router` in the context |
 | `requirements.lock` | The runtime Python dependencies of `sglang_router`, every file by SHA-256 (from `requirements.in`) |
-| `canonicalize_wheel.py` | Sorts the wheel's entries so two builds give the same wheel |
+| `canonicalize_wheel.py` | A wheel input of the shared wheel image (`confidential/base/router-wheel.Dockerfile`), not part of the router image build: it sorts the wheel's entries there so two wheel builds match. The router image only pulls the finished wheel by digest. |
 | `private_router.py` | `/usr/local/bin/ci-sglang-router`, the entrypoint (below) |
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
 | `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the shared wheel image's pinned build image (`confidential/base/router-wheel.Dockerfile`) |
