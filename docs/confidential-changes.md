@@ -67,9 +67,12 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   `flashinfer-jit-cache`, `-sm100a`, `-sm103a`; GitHub release assets, hashes
   from flashinfer.ai's index). The build asserts both providers have
   `jit_cache/sampling/sampling.so`. Why: the 67 s JIT compile above.
-- The PyPI `sglang-router` 0.3.2 is no longer in the environment: the image
-  builds this checkout's router wheel (the router image's `router-wheel`
-  stage, pasted verbatim) because the DeepSeek-V4.1 launcher runs the router
+- The PyPI `sglang-router` 0.3.2 is no longer in the environment: the router
+  wheel is built once by the images workflow's `base` job from
+  `confidential/base/router-wheel.Dockerfile`, pinned by digest in
+  `confidential/base/router-wheel.digest` (with its own `SOURCE_DATE_EPOCH`),
+  and pulled into both the engine and router images by digest via the
+  `ROUTER_WHEEL` build arg, because the DeepSeek-V4.1 launcher runs the router
   inside the pod.
 - This checkout's SGLang (`python/`), editable at `/opt/sglang/python`,
   hardened at build time with `harden_http.py --variant pd`, `harden_media.py`

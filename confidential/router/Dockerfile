@@ -5,7 +5,7 @@
 #   docker buildx build -f confidential/router/Dockerfile \
 #     --build-arg SOURCE_REVISION=$(git rev-parse HEAD) \
 #     --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
-#     --build-arg ROUTER_WHEEL=<router-wheel image built from router-wheel.Dockerfile> \
+#     --build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest) \
 #     --output type=oci,dest=router.tar,rewrite-timestamp=true .
 #
 # Every input is pinned: the base image by digest, its Debian packages upgraded

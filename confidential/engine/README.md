@@ -40,7 +40,7 @@ uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no
 | uv | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
 | DCGM exporter | `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:148b0c...` (4.8.4) |
 | Python | `requirements.lock`: every PyPI file hash; FlashInfer kernels by URL and SHA-256 (`flashinfer-wheels.txt`) |
-| Router wheel | Prebuilt `sglang_router` wheel image, pinned by digest (`ROUTER_WHEEL`, built from `confidential/base/router-wheel.Dockerfile` where the Rust base-by-digest and `cargo --locked` (`sgl-model-gateway/Cargo.lock`) pins live). The engine image no longer compiles Rust. |
+| Router wheel | Prebuilt `sglang_router` wheel image, pinned by digest (`ROUTER_WHEEL`, built from `confidential/base/router-wheel.Dockerfile` where the Rust base-by-digest and `cargo --locked` (`sgl-model-gateway/Cargo.lock`) pins live). The engine image no longer compiles Rust. CI resolves `ROUTER_WHEEL` from `confidential/base/router-wheel.digest`; changing any wheel input (Rust base, `DEBIAN_SNAPSHOT`, `maturin`, `sgl-model-gateway/`) means bumping that pin, not editing this Dockerfile — see `confidential/base/README.md`. |
 | Build | BuildKit by digest, `SOURCE_DATE_EPOCH` = commit time (the prebuilt router wheel is built with its own pinned epoch from `router-wheel.digest`), `rewrite-timestamp=true`, no provenance or SBOM |
 
 Change a Python pin in `requirements.in`, then run `lock.sh`.

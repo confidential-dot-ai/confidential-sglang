@@ -8,7 +8,7 @@
 #   docker buildx build -f confidential/engine/Dockerfile \
 #     --build-arg SOURCE_REVISION=$(git rev-parse HEAD) \
 #     --build-arg SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD) \
-#     --build-arg ROUTER_WHEEL=<router-wheel image built from router-wheel.Dockerfile> \
+#     --build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest) \
 #     --output type=oci,dest=engine.tar,rewrite-timestamp=true --provenance=false .
 #
 # Every input is pinned: base images by linux/amd64 digest, Ubuntu packages by

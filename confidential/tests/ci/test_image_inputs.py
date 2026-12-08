@@ -4,6 +4,7 @@ Dockerfiles, and the input commit skips commits that change no input
 
 import importlib.util
 import os
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -208,3 +209,45 @@ def test_router_wheel_inputs_are_image_inputs():
     # commit, so both images are rebuilt against the new wheel.
     missing = [p for p in ROUTER_WHEEL_INPUTS if not _covered(p)]
     assert not missing, f"not covered by confidential/ci/image-inputs.txt: {missing}"
+
+
+ROUTER_WHEEL_DOCKERIGNORE = REPO / "confidential/base/router-wheel.Dockerfile.dockerignore"
+ROUTER_WHEEL_DIGEST = REPO / "confidential/base/router-wheel.digest"
+
+
+def _dockerignore_allowlist(text):
+    """The negated (allowlisted) paths of an allowlist dockerignore (lines !path)."""
+    allowed = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("!"):
+            allowed.append(line[1:].strip().strip("/"))
+    return allowed
+
+
+def test_router_wheel_dockerignore_allowlist_matches_the_inputs():
+    # The dockerignore allowlist (what enters the build context) and the content
+    # hash inputs must cover each other: an allowed path that is not an input
+    # would change the build without changing the pin, and a build-context source
+    # that the allowlist drops would be silently missing from the build.
+    allowed = _dockerignore_allowlist(ROUTER_WHEEL_DOCKERIGNORE.read_text())
+    assert allowed, "no allowlist entries parsed from the dockerignore"
+    uncovered = [p for p in allowed if not _covered_by(p, ROUTER_WHEEL_INPUTS)]
+    assert not uncovered, f"allowed by the dockerignore but not a wheel input: {uncovered}"
+    sources = _build_context_sources(ROUTER_WHEEL_DOCKERFILE.read_text())
+    dropped = [s for s in sources if not any(s == a or s.startswith(a + "/") for a in allowed)]
+    assert not dropped, f"read by the Dockerfile but dropped by the dockerignore allowlist: {dropped}"
+
+
+def test_router_wheel_digest_pin_contract():
+    lines = ROUTER_WHEEL_DIGEST.read_text().splitlines()
+    assert len(lines) == 3, f"router-wheel.digest must be three bare lines, got {len(lines)}"
+    image, content_hash, epoch = lines
+    assert re.fullmatch(
+        r"ghcr\.io/confidential-dot-ai/confidential-sglang/router-wheel@sha256:[0-9a-f]{64}", image
+    ), f"line 1 is not the wheel image by digest: {image!r}"
+    assert re.fullmatch(r"[0-9a-f]{64}", content_hash), f"line 2 is not a 64-hex content hash: {content_hash!r}"
+    assert re.fullmatch(r"[0-9]+", epoch), f"line 3 is not an integer SOURCE_DATE_EPOCH: {epoch!r}"
+    assert content_hash == image_inputs.inputs_hash(repo=REPO, rev="HEAD", paths=ROUTER_WHEEL_INPUTS), (
+        "router-wheel.digest line 2 does not match the inputs hash at HEAD; bump the pin"
+    )

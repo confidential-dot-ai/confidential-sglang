@@ -3,10 +3,12 @@
 # expensive step of either image build (~13 min of Rust), yet it depends only
 # on sgl-model-gateway/ (and this file, canonicalize_wheel.py, the pinned rust
 # base, the Debian snapshot and the maturin pin) - never on python/. So it is
-# built once, by the images workflow's `base` job, into a content-addressed
-# image (ghcr.io/confidential-dot-ai/confidential-sglang/router-wheel, tagged by
-# its input commit) and reused by digest; a change that touches only python/
-# never rebuilds it.
+# built once, by the images workflow's `base` job, which hashes these inputs
+# (confidential/ci/image_inputs.py inputs-hash --inputs router-wheel-inputs.txt),
+# gates reuse on that content hash, and publishes the image
+# (ghcr.io/confidential-dot-ai/confidential-sglang/router-wheel) pinned by digest
+# and tagged sha-<first 12 hex of the content hash>; it is reused by digest, so a
+# change that touches only python/ never rebuilds it.
 #
 # Build context: the repository root (router-wheel.Dockerfile.dockerignore keeps
 # only sgl-model-gateway/ and confidential/router/canonicalize_wheel.py).

@@ -9,7 +9,11 @@
 # snapshot.debian.org timestamp as the image's build stage.
 # The image builds without the `wasm` feature; the last run keeps that code
 # compiled and tested.
-# SOURCE_DATE_EPOCH is the commit time, as in the image build.
+# The pinned Rust image and Debian snapshot come from the shared prebuilt wheel
+# (confidential/base/router-wheel.Dockerfile), whose wheel build uses its own
+# pinned SOURCE_DATE_EPOCH from confidential/base/router-wheel.digest; this
+# script's SOURCE_DATE_EPOCH default (the commit time) is only for running the
+# tests, not for building that wheel.
 # WORK_DIR (default: a new temporary directory) holds the Cargo registry and
 # target directory; reuse it to make a second run fast.
 # Env: CARGO_JOBS (default: all cores).
