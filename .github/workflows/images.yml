@@ -21,8 +21,9 @@ name: images
 # digest (confidential/base/router-wheel.digest; its Rust crates are pinned by
 # Cargo.lock --locked), a pinned BuildKit, SOURCE_DATE_EPOCH = the input
 # commit's time (the router wheel uses its own pinned epoch),
-# rewrite-timestamp=true, no provenance or SBOM attestations. The release record
-# names the pinned router-wheel ref each image was built from.
+# rewrite-timestamp=true, no provenance or SBOM attestations. The GitHub release
+# body names the pinned router-wheel ref each image was built from (not the
+# images-<short>.json release record, whose schema is fixed).
 #
 # It runs only in this repository, on push to main or by hand (workflow_dispatch
 # builds the dispatched ref), and writes the release here with GITHUB_TOKEN.
@@ -179,7 +180,8 @@ jobs:
       packages: write
     outputs:
       # The pinned router-wheel ref (image@digest) this run resolved; the release
-      # job records it so each published image traces to its exact wheel.
+      # job writes it into the GitHub release body so each published image traces
+      # to its exact wheel.
       wheel_ref: ${{ steps.pin.outputs.ref }}
       # What the build jobs pass as ROUTER_WHEEL: the pinned digest ref (hit, or a
       # publishing run that pushed it), or an oci-layout build-context reference
