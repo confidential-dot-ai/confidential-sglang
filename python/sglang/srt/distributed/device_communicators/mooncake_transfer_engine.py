@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -19,9 +19,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.common import run_with_deadline
 from sglang.srt.utils.network import NetworkAddress, get_free_port, get_local_ip_auto
 from sglang.srt.utils.pair_progress import error_event
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 

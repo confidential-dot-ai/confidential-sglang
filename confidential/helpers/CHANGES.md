@@ -261,3 +261,20 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   `srt/entrypoints/engine.py`. No listener or network change; the decode
   bootstrap edit and the engine guard still apply once. Pins moved for engine
   `7862f8de…2f6d7305` and decode `8fef751a…f5c0e5e4`.
+
+## Upstream merge to 83f2bd6a54 (2026-12-08)
+
+- `harden_dist.py`: upstream #53950 (versioned Mooncake control-plane wire
+  format) and #50958 (PP prefill early send) changed
+  `srt/disaggregation/common/conn.py`; #52417 (DeepSeek-V4 decode row state
+  reset after the previous forward, replacing the fork's own ordering) changed
+  `srt/disaggregation/decode.py`; #51605 (attention-TP push all-gather) added
+  a symmetric-memory init to `srt/distributed/bootstrap.py`. No new listener,
+  bind or network argument; the conn and decode bootstrap edits still apply
+  once. Pins moved for bootstrap `268ed969…70912ab7`, decode
+  `6836cf6e…45dab458` and conn `195105c0…9a1460f0`.
+- `harden_http.py`: #51364 (Nemotron Decision) changed the `/v1/decisions` and
+  `/v1/systemone` handlers and added an OpenAPI hook in the lifespan; both
+  routes are still removed by the allowlist, the hook only edits the schema.
+  `http` pin moved to `0a19460c…d5f12fac`.
+- `harden_media.py`: no pinned media file changed.
