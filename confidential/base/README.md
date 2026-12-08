@@ -36,8 +36,9 @@ The published wheel is tagged `sha-<first 12 of the content hash>` as well as
 pushed by digest, so the `base` job treats the wheel as present only when the
 pinned digest (line 1) and that content-hash tag (line 2) both resolve and the
 tag resolves to the pinned digest. A bump that updates one line but not the
-other is a miss, not a stale-wheel hit. A registry or auth error that is not a
-definite 404 fails the run rather than falling back to a rebuild.
+other is a miss, not a stale-wheel hit. A `MANIFEST_UNKNOWN`, `NAME_UNKNOWN`,
+`not found`, or `404` response is a miss; any other registry or auth error fails
+the run rather than falling back to a rebuild.
 
 ## Where the wheel comes from
 
@@ -62,11 +63,15 @@ To bump the pin:
    (`confidential/ci/image_inputs.py inputs-hash --inputs
    confidential/base/router-wheel-inputs.txt <input commit>`; pass `HEAD`
    locally). This is what actually changed.
-2. Run the images workflow with `publish=false`. The new content-hash tag does
-   not exist yet, so the `base` job treats the pin as a miss, builds the wheel
-   twice from the input commit with line 3's `SOURCE_DATE_EPOCH`, confirms the
-   two builds match, and fails at the compare step naming the built digest to
-   record. It never pushes to ghcr.
+2. Trigger the images workflow by hand (`workflow_dispatch` of
+   `.github/workflows/images.yml` on the PR branch with the `publish` input set
+   to `false`). The new content-hash tag does not exist yet, so the `base` job
+   treats the pin as a miss, builds the wheel twice from the input commit with
+   line 3's `SOURCE_DATE_EPOCH`, and confirms the two builds match. If the change
+   altered the wheel bytes it then fails at the compare step naming the built
+   digest to record; if the change left the wheel byte-identical (e.g. a
+   comment-only edit) the built digest already equals line 1, so the step passes
+   and line 1 stays as is. It never pushes to ghcr.
 3. Record that digest on line 1 (`router-wheel@sha256:<that digest>`) and leave
    line 3 (`SOURCE_DATE_EPOCH`) unchanged unless a build genuinely requires a new
    timestamp; if you do change it, re-derive line 1 with the new epoch (the
