@@ -156,10 +156,13 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
 - A `base` job first resolves the content-hash router-wheel pin
   (`confidential/base/router-wheel.digest`): on a hit it reuses the wheel; on a
   miss it builds the wheel twice and compares, pushes it only on a publishing
-  main run, and otherwise hands it to the build jobs as a run-scoped artifact
-  (so a PR can validate a wheel bump without pushing). The engine/router builds
-  pull the wheel by digest (`ROUTER_WHEEL`), and `router-tests` runs only when
-  images are built (`build == 'true'`). See `confidential/base/README.md`.
+  main run, and otherwise hands it to the build jobs as a run-scoped OCI-layout
+  artifact (so a PR can validate a wheel bump without pushing). On a hit or a
+  publishing run the engine/router builds pull `ROUTER_WHEEL` by digest from
+  ghcr; on a `publish=false` miss they load that artifact and `ROUTER_WHEEL` is
+  the named context `router-wheel-pinned`. See `confidential/base/README.md`.
+- `router-tests` needs only the `source` job and runs when it reports
+  `build == 'true'`.
 - Each build also uploads a per-file listing of its image
   (`confidential/ci/oci_listing.py`: path, mode, owner, mtime, SHA-256), so a
   digest mismatch can be diffed. The first engine builds differed only in

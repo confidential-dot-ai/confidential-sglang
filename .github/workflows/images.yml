@@ -273,13 +273,14 @@ jobs:
       # Resolve the pin. The wheel is a hit only when both the pinned digest
       # (line 1) and the content-hash tag sha-<short> (line 2) resolve, and the
       # tag resolves to the pinned digest: that proves the published wheel was
-      # built from these inputs. A MANIFEST_UNKNOWN/NAME_UNKNOWN/not found/404
-      # on either, or a tag that resolves to a different digest (line 1 and line 2
-      # disagree, e.g. a bump that updated the content hash but not the digest),
-      # is a miss, so the workflow rebuilds twice and fails at the compare step
-      # with the digest to record, rather than shipping the stale wheel. Any other
-      # registry or auth error fails the run (never silently falls into a
-      # 13-minute rebuild).
+      # built from these inputs. A lookup error whose message matches
+      # MANIFEST_UNKNOWN/NAME_UNKNOWN/not found/404 on either, or a tag that
+      # resolves to a different digest (line 1 and line 2 disagree, e.g. a bump
+      # that updated the content hash but not the digest), is treated as a miss,
+      # so the workflow rebuilds twice and fails at the compare step with the
+      # digest to record, rather than shipping the stale wheel. Any other registry
+      # or auth error fails the run (never silently falls into a 13-minute
+      # rebuild).
       - name: verify the pinned wheel is present
         id: present
         env:

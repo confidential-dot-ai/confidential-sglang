@@ -38,9 +38,10 @@ The published wheel is tagged `sha-<first 12 of the content hash>` as well as
 pushed by digest, so the `base` job treats the wheel as present only when the
 pinned digest (line 1) and that content-hash tag (line 2) both resolve and the
 tag resolves to the pinned digest. A bump that updates one line but not the
-other is a miss, not a stale-wheel hit. A `MANIFEST_UNKNOWN`, `NAME_UNKNOWN`,
-`not found`, or `404` response is a miss; any other registry or auth error fails
-the run rather than falling back to a rebuild.
+other is a miss, not a stale-wheel hit. A lookup error whose message matches
+`MANIFEST_UNKNOWN`, `NAME_UNKNOWN`, `not found`, or `404` is treated as a miss;
+any other registry or auth error fails the run rather than falling back to a
+rebuild.
 
 ## Where the wheel comes from
 
@@ -87,10 +88,12 @@ pushes it by digest with the content-hash tag.
 
 ## Building the engine/router images locally against an unpublished wheel
 
-The engine and router Dockerfiles take `--build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest)`. That ref resolves from ghcr only after a publishing main run has pushed the wheel, so the one-liner works only on a hit. On a PR branch that bumps a wheel input, the wheel is not in ghcr yet; build it locally first and feed it to the image build one of two ways:
+The engine and router Dockerfiles take `--build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest)`. That ref resolves from ghcr only after a publishing main run has pushed the wheel, so the one-liner works only on a hit. On a PR branch that bumps a wheel input, the wheel is not in ghcr yet; build it locally first, with line 3's pinned epoch (the wheel Dockerfile requires `SOURCE_DATE_EPOCH`, and the digest depends on it), then feed it to the image build one of two ways:
 
-- Build `router-wheel.Dockerfile` to a local image and pass its digest: `--build-arg ROUTER_WHEEL=<local-image>@sha256:<digest>`.
-- Or pass the wheel as a named build context: `--build-context router-wheel=<local-image>@sha256:<digest>` together with `--build-arg ROUTER_WHEEL=router-wheel` (the Dockerfile's `FROM ${ROUTER_WHEEL}` then resolves to the context).
+Build the wheel: `docker buildx build -f confidential/base/router-wheel.Dockerfile --build-arg SOURCE_DATE_EPOCH=$(sed -n 3p confidential/base/router-wheel.digest) --output type=oci,dest=/tmp/wheel.tar,rewrite-timestamp=true --provenance=false --sbom=false .` (load it into a local image and read its digest).
+
+- Pass the wheel digest: `--build-arg ROUTER_WHEEL=<local-image>@sha256:<digest>`.
+- Or pass the wheel as a named build context: `--build-context router-wheel-pinned=<local-image>@sha256:<digest>` together with `--build-arg ROUTER_WHEEL=router-wheel-pinned` (`ROUTER_WHEEL` is the context name here, not an image ref; the Dockerfile's `FROM ${ROUTER_WHEEL}` then resolves to the context, matching the workflow's handoff).
 
 ## What exercises the run-scoped artifact handoff
 

@@ -16,7 +16,7 @@ router inside the pair pod.
 | `canonicalize_wheel.py` | A wheel input of the shared wheel image (`confidential/base/router-wheel.Dockerfile`), not part of the router image build: it sorts the wheel's entries there so two wheel builds match. The router image only pulls the finished wheel by digest. |
 | `private_router.py` | `/usr/local/bin/ci-sglang-router`, the entrypoint (below) |
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
-| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the shared wheel image's pinned build image (`confidential/base/router-wheel.Dockerfile`) |
+| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature). It reads only the Rust build image and `DEBIAN_SNAPSHOT` from the shared wheel's `FROM ... AS build` stage (`confidential/base/router-wheel.Dockerfile`); it does not build or use the wheel image. |
 
 Pins: the Python runtime image by digest, its Debian packages upgraded from one
 `snapshot.debian.org` timestamp (`RUNTIME_DEBIAN_SNAPSHOT`), Python wheels by
