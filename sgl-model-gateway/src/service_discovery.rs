@@ -1191,6 +1191,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
             workflow_engines: Arc::new(std::sync::OnceLock::new()),
             mcp_manager: Arc::new(std::sync::OnceLock::new()),
             tokenizer_registry: Arc::new(crate::tokenizer::registry::TokenizerRegistry::new()),
+            #[cfg(feature = "wasm")]
             wasm_manager: None,
             worker_service: Arc::new(WorkerService::new(
                 worker_registry,

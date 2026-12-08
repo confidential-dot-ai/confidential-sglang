@@ -66,3 +66,26 @@ container's cgroup (`memory.current`, `memory.peak`). The router's exporter
 moves to a loopback port; the chart's arguments and scrape target stay the
 same. confidential-inference's validation reads the router's peak memory from
 it (its `load/not-automated` check had no series for it).
+
+## MCP client compiled out
+
+The MCP client (`smg-mcp`, `rmcp`) is behind the cargo feature `mcp`, off by
+default, so the router image does not contain rmcp 0.8.5.
+The chart passes no `--mcp-config-path` and routes HTTP workers, whose
+`/v1/responses` never calls MCP. Without the feature, `--mcp-config-path`
+fails the router's start, and gRPC and OpenAI-backend requests with MCP tools
+get no MCP tools. Upgrading needs smg-mcp 2.3.7 (rmcp 3.9, reqwest 0.13), a
+major API change. `Cargo.lock` still lists rmcp as an optional dependency;
+`cargo tree -i rmcp` on the router wheel's build finds no package.
+`run_router_tests.sh` also runs the MCP reliability tests with `--features mcp`.
+
+## Build: WASM middleware compiled out
+
+`wasmtime` and `smg-wasm` are optional behind a non-default `wasm` feature
+(`sgl-model-gateway/Cargo.toml`, forwarded by `bindings/python/Cargo.toml`),
+and the image does not enable it: the chart never passes `--enable-wasm`. A
+router built without the feature refuses `--enable-wasm` at startup and has no
+`/wasm` admin routes. Other build recipes (`docker/Dockerfile*`, the Makefile)
+also build without it; WASM needs `--features wasm`. `Cargo.lock` still lists
+the optional crates; the wheel does not link them. `run_router_tests.sh`
+compiles and tests the feature-on build.

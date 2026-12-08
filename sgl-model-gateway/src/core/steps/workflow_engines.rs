@@ -10,10 +10,14 @@ use wfaas::{EventSubscriber, InMemoryStore, WorkflowEngine};
 use super::{
     create_external_worker_workflow, create_local_worker_workflow,
     create_mcp_registration_workflow, create_tokenizer_registration_workflow,
-    create_wasm_module_registration_workflow, create_wasm_module_removal_workflow,
     create_worker_removal_workflow, create_worker_update_workflow, ExternalWorkerWorkflowData,
-    LocalWorkerWorkflowData, McpWorkflowData, TokenizerWorkflowData, WasmRegistrationWorkflowData,
-    WasmRemovalWorkflowData, WorkerRemovalWorkflowData, WorkerUpdateWorkflowData,
+    LocalWorkerWorkflowData, McpWorkflowData, TokenizerWorkflowData, WorkerRemovalWorkflowData,
+    WorkerUpdateWorkflowData,
+};
+#[cfg(feature = "wasm")]
+use super::{
+    create_wasm_module_registration_workflow, create_wasm_module_removal_workflow,
+    WasmRegistrationWorkflowData, WasmRemovalWorkflowData,
 };
 use crate::config::RouterConfig;
 
@@ -41,10 +45,12 @@ pub type TokenizerEngine =
     WorkflowEngine<TokenizerWorkflowData, InMemoryStore<TokenizerWorkflowData>>;
 
 /// Type alias for WASM registration workflow engine
+#[cfg(feature = "wasm")]
 pub type WasmRegistrationEngine =
     WorkflowEngine<WasmRegistrationWorkflowData, InMemoryStore<WasmRegistrationWorkflowData>>;
 
 /// Type alias for WASM removal workflow engine
+#[cfg(feature = "wasm")]
 pub type WasmRemovalEngine =
     WorkflowEngine<WasmRemovalWorkflowData, InMemoryStore<WasmRemovalWorkflowData>>;
 
@@ -67,8 +73,10 @@ pub struct WorkflowEngines {
     /// Engine for tokenizer registration workflows
     pub tokenizer: Arc<TokenizerEngine>,
     /// Engine for WASM module registration workflows
+    #[cfg(feature = "wasm")]
     pub wasm_registration: Arc<WasmRegistrationEngine>,
     /// Engine for WASM module removal workflows
+    #[cfg(feature = "wasm")]
     pub wasm_removal: Arc<WasmRemovalEngine>,
 }
 
@@ -111,13 +119,17 @@ impl WorkflowEngines {
             .expect("tokenizer_registration workflow should be valid");
 
         // Create WASM registration engine
+        #[cfg(feature = "wasm")]
         let wasm_registration = WorkflowEngine::new();
+        #[cfg(feature = "wasm")]
         wasm_registration
             .register_workflow(create_wasm_module_registration_workflow())
             .expect("wasm_module_registration workflow should be valid");
 
         // Create WASM removal engine
+        #[cfg(feature = "wasm")]
         let wasm_removal = WorkflowEngine::new();
+        #[cfg(feature = "wasm")]
         wasm_removal
             .register_workflow(create_wasm_module_removal_workflow())
             .expect("wasm_module_removal workflow should be valid");
@@ -129,7 +141,9 @@ impl WorkflowEngines {
             worker_update: Arc::new(worker_update),
             mcp: Arc::new(mcp),
             tokenizer: Arc::new(tokenizer),
+            #[cfg(feature = "wasm")]
             wasm_registration: Arc::new(wasm_registration),
+            #[cfg(feature = "wasm")]
             wasm_removal: Arc::new(wasm_removal),
         }
     }
@@ -157,10 +171,13 @@ impl WorkflowEngines {
             .event_bus()
             .subscribe(subscriber.clone())
             .await;
-        self.wasm_registration
-            .event_bus()
-            .subscribe(subscriber.clone())
-            .await;
-        self.wasm_removal.event_bus().subscribe(subscriber).await;
+        #[cfg(feature = "wasm")]
+        {
+            self.wasm_registration
+                .event_bus()
+                .subscribe(subscriber.clone())
+                .await;
+            self.wasm_removal.event_bus().subscribe(subscriber).await;
+        }
     }
 }

@@ -14,11 +14,12 @@ DeepSeek-V4.1 launcher runs the router inside the pair pod.
 | `canonicalize_wheel.py` | Sorts the wheel's entries so two builds give the same wheel |
 | `private_router.py` | `/usr/local/bin/ci-sglang-router`, the entrypoint (below) |
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
-| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`) in the pinned build image |
+| `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the pinned build image |
 
 Pins: the Rust 1.90.0 build image and the Python runtime image by digest,
-Debian packages by one `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT`),
-crates by `sgl-model-gateway/Cargo.lock` (committed; the build uses
+Debian packages by `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT` for
+the build stage; `RUNTIME_DEBIAN_SNAPSHOT` for the runtime image, whose
+packages are upgraded from it), crates by `sgl-model-gateway/Cargo.lock` (committed; the build uses
 `--locked`), maturin by version and SHA-256, Python wheels by SHA-256.
 `SOURCE_DATE_EPOCH` sets the router's build time. Build with BuildKit
 `rewrite-timestamp=true`; two clean builds give the same digest.
