@@ -25,7 +25,9 @@ own pins (the Rust 1.90.0 build image by digest, Debian packages by one
 `snapshot.debian.org` timestamp `DEBIAN_SNAPSHOT`, crates by
 `sgl-model-gateway/Cargo.lock` with `--locked`, maturin by version and SHA-256)
 live in the shared wheel image (`confidential/base/router-wheel.Dockerfile`).
-`SOURCE_DATE_EPOCH` sets the router's build time. Build with BuildKit
+`SOURCE_DATE_EPOCH` sets the router image's build time (the commit time); the
+prebuilt wheel inside it was built with its own pinned epoch from
+`confidential/base/router-wheel.digest`. Build with BuildKit
 `rewrite-timestamp=true`; two clean builds give the same digest.
 
 Run:

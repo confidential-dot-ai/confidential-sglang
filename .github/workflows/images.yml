@@ -17,9 +17,12 @@ name: images
 # images-<12 hex of the input commit> as images-<12 hex>.json.
 #
 # Reproducible inputs: base images by digest, Ubuntu/Debian packages by
-# snapshot timestamp, Python wheels by SHA-256, Rust crates by Cargo.lock
-# (--locked), a pinned BuildKit, SOURCE_DATE_EPOCH = the input commit's time,
-# rewrite-timestamp=true, no provenance or SBOM attestations.
+# snapshot timestamp, Python wheels by SHA-256, the prebuilt router wheel by
+# digest (confidential/base/router-wheel.digest; its Rust crates are pinned by
+# Cargo.lock --locked), a pinned BuildKit, SOURCE_DATE_EPOCH = the input
+# commit's time (the router wheel uses its own pinned epoch),
+# rewrite-timestamp=true, no provenance or SBOM attestations. The release record
+# names the pinned router-wheel ref each image was built from.
 #
 # It runs only in this repository, on push to main or by hand (workflow_dispatch
 # builds the dispatched ref), and writes the release here with GITHUB_TOKEN.
@@ -147,8 +150,10 @@ jobs:
   # updated by a reviewed PR whenever a wheel input changes), like the
   # CUDA/Python/Rust base images. This job resolves that pin and fails if the
   # wheel inputs no longer match the pinned content hash (a stale digest), then
-  # verifies the image is present; a push that touches only python/ reuses it with
-  # no compile. Both clean engine and router builds use the same pinned wheel, so
+  # verifies the image is present (both the pinned digest and the content-hash tag
+  # sha-<short> resolve, and the tag resolves to the pinned digest, so a bump that
+  # updated one line but not the other is a miss, not a stale-wheel hit); a push
+  # that touches only python/ reuses it with no compile. Both clean engine and router builds use the same pinned wheel, so
   # their two-build compare holds. The content hash and pinned epoch are
   # commit-graph independent, so the pin validates the same on the PR branch and
   # after the PR merges to main.
@@ -173,6 +178,9 @@ jobs:
       # step, which runs on publishing (main) runs (GitHub permissions are static).
       packages: write
     outputs:
+      # The pinned router-wheel ref (image@digest) this run resolved; the release
+      # job records it so each published image traces to its exact wheel.
+      wheel_ref: ${{ steps.pin.outputs.ref }}
       # What the build jobs pass as ROUTER_WHEEL: the pinned digest ref (hit, or a
       # publishing run that pushed it), or an oci-layout build-context reference
       # (publish=false miss, served from the run artifact below).
@@ -256,21 +264,45 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Resolve the pinned digest. A definite 404 is a miss; any other registry or
-      # auth error fails the run (never silently falls into a 13-minute rebuild).
+      # Resolve the pin. The wheel is a hit only when both the pinned digest
+      # (line 1) and the content-hash tag sha-<short> (line 2) resolve, and the
+      # tag resolves to the pinned digest: that proves the published wheel was
+      # built from these inputs. A definite 404 on either, or a tag that resolves
+      # to a different digest (line 1 and line 2 disagree, e.g. a bump that
+      # updated the content hash but not the digest), is a miss, so the workflow
+      # rebuilds twice and fails at the compare step with the digest to record,
+      # rather than shipping the stale wheel. Any other registry or auth error
+      # fails the run (never silently falls into a 13-minute rebuild).
       - name: verify the pinned wheel is present
         id: present
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
         run: |
           set -euo pipefail
-          if err="$(crane manifest "${{ steps.pin.outputs.ref }}" 2>&1 >/dev/null)"; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-            echo "pinned wheel ${{ steps.pin.outputs.ref }} is present" >> "$GITHUB_STEP_SUMMARY"
-          elif printf '%s' "$err" | grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404'; then
+          miss() {
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "pinned wheel ${{ steps.pin.outputs.ref }} is missing; building twice to verify" >> "$GITHUB_STEP_SUMMARY"
+            echo "$1; building twice to verify" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          if err="$(crane manifest "${{ steps.pin.outputs.ref }}" 2>&1 >/dev/null)"; then
+            :
+          elif printf '%s' "$err" | grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404'; then
+            miss "pinned wheel ${{ steps.pin.outputs.ref }} is missing"
           else
             echo "::error::cannot resolve ${{ steps.pin.outputs.ref }}: $err"; exit 1
           fi
+          tag="$IMAGE:sha-${{ steps.pin.outputs.short }}"
+          if tagged="$(crane digest "$tag" 2>/tmp/tag.err)"; then
+            if [ "$tagged" != "${{ steps.pin.outputs.digest }}" ]; then
+              miss "tag $tag resolves to $tagged, not the pinned ${{ steps.pin.outputs.digest }} (digest and content hash disagree)"
+            fi
+          elif grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404' /tmp/tag.err; then
+            miss "content-hash tag $tag is missing"
+          else
+            echo "::error::cannot resolve $tag: $(cat /tmp/tag.err)"; exit 1
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          echo "pinned wheel ${{ steps.pin.outputs.ref }} (tag sha-${{ steps.pin.outputs.short }}) is present" >> "$GITHUB_STEP_SUMMARY"
 
       # Miss: build the wheel on two no-cache builders from the input commit (src)
       # with the pinned SOURCE_DATE_EPOCH, compare the digests, and check them
@@ -738,7 +770,7 @@ jobs:
 
   release:
     name: release record
-    needs: [source, publish]
+    needs: [source, base, publish]
     if: needs.source.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -787,6 +819,7 @@ jobs:
           RELEASE_REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ needs.source.outputs.commit }}
           SHORT: ${{ needs.source.outputs.short }}
+          WHEEL_REF: ${{ needs.base.outputs.wheel_ref }}
         run: |
           set -euo pipefail
           tag="images-$SHORT"
@@ -799,6 +832,8 @@ jobs:
             echo "Images built from confidential-dot-ai/confidential-sglang@$COMMIT."
             echo
             echo "Run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo
+            echo "Prebuilt router wheel: \`$WHEEL_REF\`"
             echo
             jq -r '.images[] | "- `\(.reference)`"' "dist/images-$SHORT.json"
           } > /tmp/notes.md

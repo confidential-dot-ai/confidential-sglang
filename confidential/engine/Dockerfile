@@ -3,7 +3,7 @@
 # pairs on B200/B300).
 #
 # Build context: the repository root (Dockerfile.dockerignore keeps only
-# python/, recipes/, sgl-model-gateway/ and confidential/). Build it with the
+# python/, recipes/ and confidential/). Build it with the
 # workflow .github/workflows/images.yml, or locally:
 #   docker buildx build -f confidential/engine/Dockerfile \
 #     --build-arg SOURCE_REVISION=$(git rev-parse HEAD) \
@@ -13,8 +13,10 @@
 #
 # Every input is pinned: base images by linux/amd64 digest, Ubuntu packages by
 # one snapshot.ubuntu.com timestamp, Python wheels by SHA-256
-# (requirements.lock, FlashInfer's prebuilt kernels by URL + SHA-256), Rust
-# crates by Cargo.lock (--locked). SGLang is this checkout's python/.
+# (requirements.lock, FlashInfer's prebuilt kernels by URL + SHA-256), and the
+# prebuilt router wheel by digest (ROUTER_WHEEL, built from
+# confidential/base/router-wheel.Dockerfile); the engine image no longer
+# compiles Rust. SGLang is this checkout's python/.
 #
 # What the image holds (confidential/engine/README.md):
 #   /opt/dsv41                     the Python environment; python3 on PATH
