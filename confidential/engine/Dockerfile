@@ -10,6 +10,8 @@
 #     --build-arg SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD) \
 #     --build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest) \
 #     --output type=oci,dest=engine.tar,rewrite-timestamp=true --provenance=false .
+# The head -n1 ROUTER_WHEEL ref resolves only after the wheel is published; to
+# build against an unpublished (branch-bumped) wheel, see confidential/base/README.md.
 #
 # Every input is pinned: base images by linux/amd64 digest, Ubuntu packages by
 # one snapshot.ubuntu.com timestamp, Python wheels by SHA-256

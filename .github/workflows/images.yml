@@ -230,8 +230,12 @@ jobs:
           ref="$(sed -n 1p src/confidential/base/router-wheel.digest | tr -d '[:space:]')"
           pinned_hash="$(sed -n 2p src/confidential/base/router-wheel.digest | tr -d '[:space:]')"
           epoch="$(sed -n 3p src/confidential/base/router-wheel.digest | tr -d '[:space:]')"
-          [[ "$ref" == "$IMAGE@sha256:"[0-9a-f]* ]] \
-            && [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] \
+          # Exact prefix then a fully anchored digest: derive the digest by
+          # stripping the literal "$IMAGE@" and require the remainder to be
+          # exactly sha256:<64 hex>, so a crafted line 1 cannot smuggle shell
+          # into the pin outputs (which downstream run steps consume).
+          digest="${ref#"$IMAGE@"}"
+          [[ "$ref" == "$IMAGE@"* && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
             || { echo "::error::router-wheel.digest line 1 is not $IMAGE@sha256:<64 hex>: $ref"; exit 1; }
           [[ "$pinned_hash" =~ ^[0-9a-f]{64}$ ]] \
             || { echo "::error::router-wheel.digest line 2 is not a 64-hex wheel-inputs hash: $pinned_hash"; exit 1; }
@@ -247,7 +251,7 @@ jobs:
             || { echo "::error::router-wheel.digest pins wheel inputs $pinned_hash but they are now $hash; rebuild the wheel and update confidential/base/router-wheel.digest"; exit 1; }
           {
             echo "ref=$ref"
-            echo "digest=${ref#*@}"
+            echo "digest=$digest"
             echo "short=${pinned_hash:0:12}"
             echo "epoch=$epoch"
           } >> "$GITHUB_OUTPUT"
@@ -280,6 +284,9 @@ jobs:
         id: present
         env:
           IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+          PIN_REF: ${{ steps.pin.outputs.ref }}
+          PIN_DIGEST: ${{ steps.pin.outputs.digest }}
+          PIN_SHORT: ${{ steps.pin.outputs.short }}
         run: |
           set -euo pipefail
           miss() {
@@ -287,17 +294,17 @@ jobs:
             echo "$1; building twice to verify" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           }
-          if err="$(crane manifest "${{ steps.pin.outputs.ref }}" 2>&1 >/dev/null)"; then
+          if err="$(crane manifest "$PIN_REF" 2>&1 >/dev/null)"; then
             :
           elif printf '%s' "$err" | grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404'; then
-            miss "pinned wheel ${{ steps.pin.outputs.ref }} is missing"
+            miss "pinned wheel $PIN_REF is missing"
           else
-            echo "::error::cannot resolve ${{ steps.pin.outputs.ref }}: $err"; exit 1
+            echo "::error::cannot resolve $PIN_REF: $err"; exit 1
           fi
-          tag="$IMAGE:sha-${{ steps.pin.outputs.short }}"
+          tag="$IMAGE:sha-$PIN_SHORT"
           if tagged="$(crane digest "$tag" 2>/tmp/tag.err)"; then
-            if [ "$tagged" != "${{ steps.pin.outputs.digest }}" ]; then
-              miss "tag $tag resolves to $tagged, not the pinned ${{ steps.pin.outputs.digest }} (digest and content hash disagree)"
+            if [ "$tagged" != "$PIN_DIGEST" ]; then
+              miss "tag $tag resolves to $tagged, not the pinned $PIN_DIGEST (digest and content hash disagree)"
             fi
           elif grep -qiE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|not found|404' /tmp/tag.err; then
             miss "content-hash tag $tag is missing"
@@ -305,7 +312,7 @@ jobs:
             echo "::error::cannot resolve $tag: $(cat /tmp/tag.err)"; exit 1
           fi
           echo "present=true" >> "$GITHUB_OUTPUT"
-          echo "pinned wheel ${{ steps.pin.outputs.ref }} (tag sha-${{ steps.pin.outputs.short }}) is present" >> "$GITHUB_STEP_SUMMARY"
+          echo "pinned wheel $PIN_REF (tag sha-$PIN_SHORT) is present" >> "$GITHUB_STEP_SUMMARY"
 
       # Miss: build the wheel on two no-cache builders from the input commit (src)
       # with the pinned SOURCE_DATE_EPOCH, compare the digests, and check them
@@ -377,39 +384,45 @@ jobs:
         if: steps.present.outputs.present == 'false'
         env:
           IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+          PIN_DIGEST: ${{ steps.pin.outputs.digest }}
+          D1: ${{ steps.build1.outputs.digest }}
+          D2: ${{ steps.build2.outputs.digest }}
         run: |
           set -euo pipefail
-          d1="${{ steps.build1.outputs.digest }}"
-          d2="${{ steps.build2.outputs.digest }}"
-          [[ "$d1" =~ ^sha256:[0-9a-f]{64}$ ]]
-          if [ "$d1" != "$d2" ]; then
-            echo "::error::the two clean router-wheel builds differ: $d1 vs $d2"; exit 1
+          [[ "$D1" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [ "$D1" != "$D2" ]; then
+            echo "::error::the two clean router-wheel builds differ: $D1 vs $D2"; exit 1
           fi
-          if [ "$d1" != "${{ steps.pin.outputs.digest }}" ]; then
-            echo "::error::router-wheel.digest is stale: pinned ${{ steps.pin.outputs.digest }}, built $d1. Update confidential/base/router-wheel.digest line 1 to $IMAGE@$d1 (keep the inputs hash and SOURCE_DATE_EPOCH in sync)"; exit 1
+          if [ "$D1" != "$PIN_DIGEST" ]; then
+            echo "::error::router-wheel.digest is stale: pinned $PIN_DIGEST, built $D1. Update confidential/base/router-wheel.digest line 1 to $IMAGE@$D1 (keep the inputs hash and SOURCE_DATE_EPOCH in sync)"; exit 1
           fi
       # Push only on a publishing (main) run; never from publish=false / branches.
       - name: push the pinned wheel
         if: steps.present.outputs.present == 'false' && needs.source.outputs.publish == 'true'
         env:
           IMAGE: ${{ env.REGISTRY_PREFIX }}/router-wheel
+          PIN_REF: ${{ steps.pin.outputs.ref }}
+          PIN_DIGEST: ${{ steps.pin.outputs.digest }}
+          PIN_SHORT: ${{ steps.pin.outputs.short }}
         run: |
           set -euo pipefail
           tar -xf /mnt/oci/router-wheel-1.tar -C /mnt/layout
           built="$(jq -r '.manifests[0].digest' /mnt/layout/index.json)"
-          test "$built" = "${{ steps.pin.outputs.digest }}"
-          crane push /mnt/layout "$IMAGE:sha-${{ steps.pin.outputs.short }}" --image-refs /tmp/refs.txt
-          test "$(crane digest "${{ steps.pin.outputs.ref }}")" = "${{ steps.pin.outputs.digest }}"
-          echo "pushed ${{ steps.pin.outputs.ref }} (tag sha-${{ steps.pin.outputs.short }})" >> "$GITHUB_STEP_SUMMARY"
+          test "$built" = "$PIN_DIGEST"
+          crane push /mnt/layout "$IMAGE:sha-$PIN_SHORT" --image-refs /tmp/refs.txt
+          test "$(crane digest "$PIN_REF")" = "$PIN_DIGEST"
+          echo "pushed $PIN_REF (tag sha-$PIN_SHORT)" >> "$GITHUB_STEP_SUMMARY"
       # publish=false miss: hand the verified wheel to the build jobs as a
       # run-scoped artifact (never pushed to ghcr), so they build the images from
       # the exact pinned wheel and their two-build compare still runs.
       - name: stage the wheel for the run
         if: steps.present.outputs.present == 'false' && needs.source.outputs.publish != 'true'
+        env:
+          PIN_DIGEST: ${{ steps.pin.outputs.digest }}
         run: |
           set -euo pipefail
           tar -xf /mnt/oci/router-wheel-1.tar -C /mnt/layout
-          test "$(jq -r '.manifests[0].digest' /mnt/layout/index.json)" = "${{ steps.pin.outputs.digest }}"
+          test "$(jq -r '.manifests[0].digest' /mnt/layout/index.json)" = "$PIN_DIGEST"
       - name: upload the run-scoped wheel
         if: steps.present.outputs.present == 'false' && needs.source.outputs.publish != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -424,17 +437,22 @@ jobs:
       # miss) injected as an oci-layout build-context.
       - name: the wheel the build jobs will use
         id: handoff
+        env:
+          PRESENT: ${{ steps.present.outputs.present }}
+          PUBLISH: ${{ needs.source.outputs.publish }}
+          PIN_REF: ${{ steps.pin.outputs.ref }}
+          PIN_DIGEST: ${{ steps.pin.outputs.digest }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.present.outputs.present }}" = "false" ] && [ "${{ needs.source.outputs.publish }}" != "true" ]; then
+          if [ "$PRESENT" = "false" ] && [ "$PUBLISH" != "true" ]; then
             # FROM router-wheel-pinned resolves to the oci-layout build-context; the
             # wheel digest goes in the context value, not the FROM reference (a
             # FROM name@digest is read as a registry image, not a named context).
             echo "from_ref=router-wheel-pinned" >> "$GITHUB_OUTPUT"
             echo "artifact=router-wheel-oci" >> "$GITHUB_OUTPUT"
-            echo "build_context=router-wheel-pinned=oci-layout:///mnt/wheel-oci@${{ steps.pin.outputs.digest }}" >> "$GITHUB_OUTPUT"
+            echo "build_context=router-wheel-pinned=oci-layout:///mnt/wheel-oci@$PIN_DIGEST" >> "$GITHUB_OUTPUT"
           else
-            echo "from_ref=${{ steps.pin.outputs.ref }}" >> "$GITHUB_OUTPUT"
+            echo "from_ref=$PIN_REF" >> "$GITHUB_OUTPUT"
             echo "artifact=" >> "$GITHUB_OUTPUT"
             echo "build_context=" >> "$GITHUB_OUTPUT"
           fi

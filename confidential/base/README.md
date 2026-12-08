@@ -83,3 +83,15 @@ To bump the pin:
 
 A publishing (main) run with a missing wheel builds it twice, checks the pin, and
 pushes it by digest with the content-hash tag.
+
+
+## Building the engine/router images locally against an unpublished wheel
+
+The engine and router Dockerfiles take `--build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest)`. That ref resolves from ghcr only after a publishing main run has pushed the wheel, so the one-liner works only on a hit. On a PR branch that bumps a wheel input, the wheel is not in ghcr yet; build it locally first and feed it to the image build one of two ways:
+
+- Build `router-wheel.Dockerfile` to a local image and pass its digest: `--build-arg ROUTER_WHEEL=<local-image>@sha256:<digest>`.
+- Or pass the wheel as a named build context: `--build-context router-wheel=<local-image>@sha256:<digest>` together with `--build-arg ROUTER_WHEEL=router-wheel` (the Dockerfile's `FROM ${ROUTER_WHEEL}` then resolves to the context).
+
+## What exercises the run-scoped artifact handoff
+
+The `publish=false` miss path (a `workflow_dispatch` of `.github/workflows/images.yml` on the branch with `publish` false, when the wheel is not in ghcr) is what exercises the OCI-layout handoff: the `base` job uploads the wheel as the `router-wheel-oci` artifact and sets `build_context=router-wheel-pinned=oci-layout://.../wheel-oci@<digest>`, and the engine and router build jobs resolve `FROM ${ROUTER_WHEEL}` (= `router-wheel-pinned`) from it. A green run builds each image twice and the compare steps report byte-identical digests. Re-run that dispatch on a pin bump to confirm the handoff before merging.

@@ -7,6 +7,8 @@
 #     --build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
 #     --build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest) \
 #     --output type=oci,dest=router.tar,rewrite-timestamp=true .
+# The head -n1 ROUTER_WHEEL ref resolves only after the wheel is published; to
+# build against an unpublished (branch-bumped) wheel, see confidential/base/README.md.
 #
 # Every input is pinned: the base image by digest, its Debian packages upgraded
 # from one snapshot.debian.org timestamp (RUNTIME_DEBIAN_SNAPSHOT), the router
