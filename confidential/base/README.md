@@ -88,12 +88,11 @@ pushes it by digest with the content-hash tag.
 
 ## Building the engine/router images locally against an unpublished wheel
 
-The engine and router Dockerfiles take `--build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest)`. That ref resolves from ghcr only after a publishing main run has pushed the wheel, so the one-liner works only on a hit. On a PR branch that bumps a wheel input, the wheel is not in ghcr yet; build it locally first, with line 3's pinned epoch (the wheel Dockerfile requires `SOURCE_DATE_EPOCH`, and the digest depends on it), then feed it to the image build one of two ways:
+The engine and router Dockerfiles take `--build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest)`. That ref resolves from ghcr only after a publishing main run has pushed the wheel, so the one-liner works only on a hit. On a PR branch that bumps a wheel input, the wheel is not in ghcr yet; build it locally first, with line 3's pinned epoch (the wheel Dockerfile requires `SOURCE_DATE_EPOCH`, and the digest depends on it), into an OCI layout directory, then feed that to the image build.
 
-Build the wheel: `docker buildx build -f confidential/base/router-wheel.Dockerfile --build-arg SOURCE_DATE_EPOCH=$(sed -n 3p confidential/base/router-wheel.digest) --output type=oci,dest=/tmp/wheel.tar,rewrite-timestamp=true --provenance=false --sbom=false .` (load it into a local image and read its digest).
+Build the wheel to an OCI layout: `docker buildx build -f confidential/base/router-wheel.Dockerfile --build-arg SOURCE_DATE_EPOCH=$(sed -n 3p confidential/base/router-wheel.digest) --output type=oci,tar=false,dest=/tmp/wheel-oci,rewrite-timestamp=true --provenance=false --sbom=false .` and read its digest: `digest=$(jq -r '.manifests[0].digest' /tmp/wheel-oci/index.json)`.
 
-- Pass the wheel digest: `--build-arg ROUTER_WHEEL=<local-image>@sha256:<digest>`.
-- Or pass the wheel as a named build context: `--build-context router-wheel-pinned=<local-image>@sha256:<digest>` together with `--build-arg ROUTER_WHEEL=router-wheel-pinned` (`ROUTER_WHEEL` is the context name here, not an image ref; the Dockerfile's `FROM ${ROUTER_WHEEL}` then resolves to the context, matching the workflow's handoff).
+Then build the engine/router image with the wheel as a named build context (the same form the workflow's `publish=false` handoff uses): `--build-context router-wheel-pinned=oci-layout:///tmp/wheel-oci@$digest --build-arg ROUTER_WHEEL=router-wheel-pinned`. `ROUTER_WHEEL` is the context name here, not an image ref; the Dockerfile's `FROM ${ROUTER_WHEEL}` resolves to the OCI layout by digest. (Alternatively, load the wheel into the local registry/daemon as a tagged image and pass `--build-arg ROUTER_WHEEL=<image>@$digest`.)
 
 ## What exercises the run-scoped artifact handoff
 

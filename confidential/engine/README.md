@@ -24,7 +24,7 @@ build is for development, not a release.
 | `/usr/local/bin/fetch-model` | Model download into a plain cache. |
 | `/usr/local/bin/sglang-pair` | Paired PD supervisor, with `pair_diagnostics.py` and `private_log_sink.py`. |
 | `/usr/local/bin/dcgm-exporter` | NVIDIA DCGM exporter, `/etc/dcgm-exporter/counters.csv`. |
-| `sglang_router` | The router wheel built from this checkout's `sgl-model-gateway` (the launcher runs it in the pod). The cluster router is the separate router image. |
+| `sglang_router` | The prebuilt router wheel image, pinned by digest and installed via `ROUTER_WHEEL` (built from this checkout's `sgl-model-gateway` by `confidential/base/router-wheel.Dockerfile`, not compiled in this image; the launcher runs it in the pod). The cluster router is the separate router image. |
 | `/opt/confidential-inference/sglang-simulator` | CPU simulator for `inference.mode: simulator`. |
 
 uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no

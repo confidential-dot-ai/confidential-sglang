@@ -251,3 +251,16 @@ def test_router_wheel_digest_pin_contract():
     assert content_hash == image_inputs.inputs_hash(repo=REPO, rev="HEAD", paths=ROUTER_WHEEL_INPUTS), (
         "router-wheel.digest line 2 does not match the inputs hash at HEAD; bump the pin"
     )
+
+
+def test_the_prebuilt_wheel_is_consumed_by_from_and_its_pin_is_an_input():
+    # The engine and router images consume the prebuilt wheel via
+    # FROM ${ROUTER_WHEEL} AS router-wheel (so _build_context_sources does not see
+    # it); guard against a regression that reintroduces a locally built wheel or
+    # drops coverage of the pin file.
+    for name in ("engine", "router"):
+        text = (REPO / f"confidential/{name}/Dockerfile").read_text()
+        assert "FROM ${ROUTER_WHEEL} AS router-wheel" in text, \
+            f"confidential/{name}/Dockerfile must install the prebuilt wheel via FROM ${{ROUTER_WHEEL}}"
+    assert _covered("confidential/base/router-wheel.digest"), \
+        "confidential/base/router-wheel.digest must be covered by confidential/ci/image-inputs.txt"
