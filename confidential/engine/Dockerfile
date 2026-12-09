@@ -70,11 +70,18 @@ RUN test -f sgl-model-gateway/Cargo.lock \
 FROM docker.io/nvidia/cuda@sha256:7d56ebe2b7cd864a60dca3c8b2d0a39f8fc110417e8253e32505c3387f59119c AS base
 ENV DEBIAN_FRONTEND=noninteractive
 # Ubuntu packages from one snapshot.ubuntu.com timestamp, never the moving
-# archive; the base image's NVIDIA apt source is not read. Mooncake links
-# ibverbs/mlx5, libnl, numa and curl even for intra-node NVLink; FFmpeg 6.1
-# keeps torchcodec's import quiet; the OpenSSL headers serve the HiCache hash
-# extension's JIT build; git serves setuptools-scm.
-RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261104T000000Z %s main universe\n' \
+# archive; the base image's NVIDIA apt source is not read. apt reads that
+# snapshot from our copy of it first (filled by confidential-os-builder's
+# bin/mirror-apt-snapshot, same signed files) and from snapshot.ubuntu.com
+# second, file by file. Mooncake links ibverbs/mlx5, libnl, numa and curl even
+# for intra-node NVLink; FFmpeg 6.1 keeps torchcodec's import quiet; the
+# OpenSSL headers serve the HiCache hash extension's JIT build; git serves
+# setuptools-scm.
+RUN snapshot=20261104T000000Z \
+    && printf '%s\tpriority:%s\n' \
+        "https://confosaptmirrorae526a.blob.core.windows.net/ubuntu/$snapshot" 1 \
+        "https://snapshot.ubuntu.com/ubuntu/$snapshot" 2 > /tmp/ubuntu-mirrors.list \
+    && printf 'deb mirror+file:/tmp/ubuntu-mirrors.list %s main universe\n' \
         noble noble-updates noble-security > /tmp/snapshot.list \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
         -o Acquire::Check-Valid-Until=false update \
@@ -86,7 +93,7 @@ RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261104T000000Z %s main univ
         build-essential ca-certificates curl git procps libssl-dev \
         ibverbs-providers libibverbs1 libnuma1 libcurl4t64 libnl-3-200 libnl-route-3-200 \
         libavcodec60 libavdevice60 libavfilter9 libavformat60 libavutil58 libswresample4 libswscale7 \
-    && rm -rf /tmp/snapshot.list /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb \
+    && rm -rf /tmp/snapshot.list /tmp/ubuntu-mirrors.list /var/lib/apt/lists/* /var/cache/apt/*.bin /var/cache/apt/archives/*.deb \
         /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache \
         /var/cache/fontconfig
 
