@@ -241,6 +241,12 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual((args.known_failures, args.unsupported_params), ("", ""))
         self.assertEqual(args.soak_minutes, 240)
 
+    def test_overload_forwards_unsupported_params(self):
+        args = self.cs.parse_args(self.argv("--unsupported-params", "min_p"))
+        overload = self.cs.phase_argv("overload", args, "/tmp/o.json")
+        self.assertEqual(overload[overload.index("--unsupported-params") + 1], "min_p")
+        self.assertNotIn("--unsupported-params", self.cs.phase_argv("overload", self.cs.parse_args(self.argv()), "/tmp/o.json"))
+
     def test_explicit_options_override_the_profile(self):
         args = self.cs.parse_args(self.argv("--profile", "qwen-short", "--soak-minutes", "1",
                                             "--phases", "func", "--needles-args", "--sizes 2000"))
@@ -297,7 +303,7 @@ class ClusterStressTest(unittest.TestCase):
     def test_overload_passes_when_excess_load_gets_429(self):
         self.fake.capacity = 4
         r = tool("overload.py", "--url", self.url, "--levels", "16", "--step-s", "2", "--burst", "40",
-                 "--recover-s", "10", "--out", self.out("o.json"))
+                 "--recover-s", "10", "--unsupported-params", "min_p", "--out", self.out("o.json"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = self.load("o.json")
         self.assertGreater(sum(s["classes"]["429"] for s in res["steps"]), 0)
@@ -307,14 +313,14 @@ class ClusterStressTest(unittest.TestCase):
 
     def test_overload_can_require_that_the_endpoint_was_saturated(self):
         r = tool("overload.py", "--url", self.url, "--levels", "4", "--step-s", "1", "--burst", "0",
-                 "--recover-s", "10", "--require-shed", "--out", self.out("o.json"))
+                 "--recover-s", "10", "--require-shed", "--unsupported-params", "min_p", "--out", self.out("o.json"))
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertFalse(self.load("o.json")["shed"])
 
     def test_require_shed_counts_only_the_given_capacity_codes(self):
         self.fake.capacity = 4
         argv = ["--url", self.url, "--levels", "16", "--step-s", "2", "--burst", "40", "--recover-s", "10",
-                "--require-shed", "--out", self.out("o.json")]
+                "--require-shed", "--unsupported-params", "min_p", "--out", self.out("o.json")]
         r = tool("overload.py", *argv, "--shed-codes", "inference_capacity")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = self.load("o.json")
@@ -330,7 +336,7 @@ class ClusterStressTest(unittest.TestCase):
 
     def test_a_client_out_of_file_descriptors_is_not_blamed_on_the_server(self):
         r = tool("overload.py", "--url", self.url, "--levels", "200", "--step-s", "2", "--burst", "0",
-                 "--recover-s", "10", "--out", self.out("o.json"), nofile=100)
+                 "--recover-s", "10", "--unsupported-params", "min_p", "--out", self.out("o.json"), nofile=100)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("raise `ulimit -n`", r.stdout)
         res = self.load("o.json")
@@ -342,9 +348,19 @@ class ClusterStressTest(unittest.TestCase):
     def test_overload_fails_on_5xx(self):
         self.fake.capacity, self.fake.over_capacity_status = 4, 500
         r = tool("overload.py", "--url", self.url, "--levels", "16", "--step-s", "2", "--burst", "0",
-                 "--recover-s", "10", "--out", self.out("o.json"))
+                 "--recover-s", "10", "--unsupported-params", "min_p", "--out", self.out("o.json"))
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("5xx", self.load("o.json")["gate_failures"][0])
+
+    def test_overload_leaves_out_parameters_the_deployment_rejects(self):
+        self.fake.capacity = 4
+        r = tool("overload.py", "--url", self.url, "--levels", "16", "--step-s", "2", "--burst", "40",
+                 "--recover-s", "10", "--out", self.out("o.json"))
+        self.assertEqual(r.returncode, 1, r.stdout)  # the mix draws min_p, which the gateway refuses
+        self.assertGreater(sum(s["classes"]["4xx"] for s in self.load("o.json")["steps"]), 0)
+        r = tool("overload.py", "--url", self.url, "--levels", "16", "--step-s", "2", "--burst", "40",
+                 "--recover-s", "10", "--unsupported-params", "min_p", "--out", self.out("o.json"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_soak_reports_per_minute_and_passes_clean_traffic(self):
         r = tool("soak.py", "--url", self.url, "--minutes", "0.05", "--concurrency", "4",
