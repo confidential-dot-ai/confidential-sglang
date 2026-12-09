@@ -278,3 +278,22 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   routes are still removed by the allowlist, the hook only edits the schema.
   `http` pin moved to `0a19460c…d5f12fac`.
 - `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to e27e2328d7 (2026-12-09)
+
+- `harden_dist.py`: upstream #56125 (reclaim evictable radix pages before
+  decode preallocation) changed `srt/disaggregation/decode.py`; a DP prefill
+  rank fix (`CommonKVManager.prefill_dp_rank`) changed
+  `srt/disaggregation/common/conn.py`; the external checkpoint API added
+  `Engine.checkpoint_prepare/restore/state` to `srt/entrypoints/engine.py`
+  (in-process calls only). No new listener, bind or network argument; the
+  edits still apply once. Pins moved for engine `0a1a20bf…dea9442c`, decode
+  `6829d953…0402065a` and conn `029e4a80…9b4b3127`.
+- `harden_http.py`: new `/checkpoint/prepare`, `/checkpoint/restore` and
+  `/checkpoint/status` routes are not serving handlers and are removed by the
+  allowlist (checked in the hardened copy). With the routes gone,
+  `--checkpoint-prepare-on-startup` cannot reach its own route and the worker
+  exits at startup (fails closed). #55774 caps torch intra-op threads in the
+  tokenizer process (no network change). `http` pin moved to
+  `4dfd679e…2803fd67`.
+- `harden_media.py`: no pinned media file changed.

@@ -39,6 +39,7 @@ class FakeReq(SimpleNamespace):
     admit_state = None
     admit_refusal = None
     kv_sent_on_transfer_info = False
+    finished_len = None
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
