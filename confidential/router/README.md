@@ -73,6 +73,12 @@ router commits). In this fork:
 - Discovered prefill/decode pairs (below).
 - Service discovery builds its Kubernetes client from four pinned values,
   without a kubeconfig (below).
+- rustls uses the aws-lc-rs provider, not ring, with X25519MLKEM768 as the
+  first key exchange group: the Kubernetes API client of
+  `--service-discovery`, the TLS listener, and the worker client when a CA or
+  client certificate is set. Without those, the worker client uses
+  native-tls, which in the image is the vendored OpenSSL 3.6 and also prefers
+  X25519MLKEM768.
 
 ## Prefill/decode pairs from discovery
 

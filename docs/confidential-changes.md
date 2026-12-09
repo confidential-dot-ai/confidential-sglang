@@ -696,3 +696,10 @@ name; the DSV4.1 launcher watches its marker path):
   with `--service-discovery` needs all four, so confidential-inference must
   set them in its chart before it pins a record with this router. Details and
   tests: `confidential/router/README.md`, "Kubernetes client".
+
+## Router TLS prefers X25519MLKEM768 (2026-12-03)
+
+- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
+  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
+  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
+  `confidential/router/CHANGES.md`.
