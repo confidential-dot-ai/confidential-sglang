@@ -703,3 +703,14 @@ name; the DSV4.1 launcher watches its marker path):
   ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
   TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
   `confidential/router/CHANGES.md`.
+
+## Engine apt: our copy of the snapshot first (2026-12-09)
+
+- `confidential/engine/Dockerfile`: apt reads the pinned snapshot through a
+  mirror list: our copy of it first (filled by confidential-os-builder's
+  `bin/mirror-apt-snapshot`, the same signed `InRelease`, indices and `.deb`s),
+  `snapshot.ubuntu.com` at the same timestamp second, file by file. A
+  `snapshot.ubuntu.com` outage no longer fails the engine build once our copy
+  holds the engine's packages. apt checks the Ubuntu signature and every hash
+  as before, so the installed files are the same; only the `RUN` line in the
+  image history changes.
