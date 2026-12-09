@@ -332,6 +332,7 @@ def _deferring_queue(decode_reqs):
         translate_kv_indices_for_transfer=lambda indices: indices,
         window_pool_names=lambda: (),
         request_allocators={},
+        get_kvcache=lambda: SimpleNamespace(sliding_window=None),
     )
     queue.kv_manager = SimpleNamespace(
         kv_args=SimpleNamespace(state_types=[], state_sub_pools=[])
@@ -347,6 +348,8 @@ def _deferring_queue(decode_reqs):
         enable_hisparse=False,
         enable_lora=False,
         enable_decode_hicache=False,
+        sliding_window_size=None,
+        max_total_num_tokens=1 << 20,
     )
     queue.scheduler.running_batch.reqs = []
     return queue
