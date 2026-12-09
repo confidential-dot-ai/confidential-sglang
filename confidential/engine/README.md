@@ -49,4 +49,8 @@ Change a Python pin in `requirements.in`, then run `lock.sh`.
 
 `check-image.sh IMAGE` runs the image as the chart does (uid 1001, read-only
 root, no network) and checks the routes, files, helpers, FlashInfer kernels,
-layouts and permissions. CI runs it on build #1 before publishing.
+layouts and permissions. It also checks that uv is not in the image, that the
+DCGM modules in `/opt/dcgm/lib` load and `error_thresholds.yaml` is present,
+that `dcgm-exporter config validate` accepts the shipped counters, and that
+the sglang version is the upstream one, not `0.0.0.dev0`. CI runs it on build
+#1 before publishing.
