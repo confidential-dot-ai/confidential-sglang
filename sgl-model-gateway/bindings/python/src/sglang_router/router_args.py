@@ -90,6 +90,10 @@ class RouterArgs:
     request_timeout_secs: int = 1800
     # Grace period in seconds to wait for in-flight requests during shutdown
     shutdown_grace_period_secs: int = 180
+    # HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS the server advertises. The gateway
+    # reaches the router over one h2c connection; this must be at least the
+    # gateway's inference concurrency or the cluster silently caps there.
+    http2_max_concurrent_streams: int = 1024
     # Max concurrent requests for rate limiting (-1 to disable)
     max_concurrent_requests: int = -1
     # Queue size for pending requests when max concurrent limit reached
@@ -532,6 +536,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.shutdown_grace_period_secs,
             help="Grace period in seconds to wait for in-flight requests during shutdown",
+        )
+        request_group.add_argument(
+            f"--{prefix}http2-max-concurrent-streams",
+            type=int,
+            default=RouterArgs.http2_max_concurrent_streams,
+            help="HTTP/2 max concurrent streams the server advertises (>= the gateway's inference concurrency)",
         )
         request_group.add_argument(
             f"--{prefix}cors-allowed-origins",

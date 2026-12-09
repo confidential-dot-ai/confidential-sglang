@@ -295,6 +295,12 @@ struct CliArgs {
     #[arg(long, default_value_t = 180, help_heading = "Request Handling")]
     shutdown_grace_period_secs: u64,
 
+    /// HTTP/2 max concurrent streams the server advertises (>= the gateway's
+    /// inference concurrency; the gateway uses one h2c connection, so hyper's
+    /// default of 200 would silently cap the whole cluster)
+    #[arg(long, default_value_t = 1024, help_heading = "Request Handling")]
+    http2_max_concurrent_streams: u32,
+
     /// Maximum payload size in bytes
     #[arg(long, default_value_t = 536870912, help_heading = "Request Handling")]
     max_payload_size: usize,
@@ -1238,6 +1244,7 @@ impl CliArgs {
                 Some(self.request_id_headers.clone())
             },
             shutdown_grace_period_secs: self.shutdown_grace_period_secs,
+            http2_max_concurrent_streams: self.http2_max_concurrent_streams,
             control_plane_auth,
             mesh_server_config,
         }

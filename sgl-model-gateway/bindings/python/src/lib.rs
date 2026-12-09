@@ -382,6 +382,7 @@ struct Router {
     prometheus_duration_buckets: Option<Vec<f64>>,
     request_timeout_secs: u64,
     shutdown_grace_period_secs: u64,
+    http2_max_concurrent_streams: u32,
     request_id_headers: Option<Vec<String>>,
     pd_disaggregation: bool,
     bucket_adjust_interval_secs: usize,
@@ -715,6 +716,7 @@ impl Router {
         prometheus_duration_buckets = None,
         request_timeout_secs = 1800,
         shutdown_grace_period_secs = 180,
+        http2_max_concurrent_streams = 1024,
         request_id_headers = None,
         pd_disaggregation = false,
         bucket_adjust_interval_secs = 5,
@@ -813,6 +815,7 @@ impl Router {
         prometheus_duration_buckets: Option<Vec<f64>>,
         request_timeout_secs: u64,
         shutdown_grace_period_secs: u64,
+        http2_max_concurrent_streams: u32,
         request_id_headers: Option<Vec<String>>,
         pd_disaggregation: bool,
         bucket_adjust_interval_secs: usize,
@@ -924,6 +927,7 @@ impl Router {
             prometheus_duration_buckets,
             request_timeout_secs,
             shutdown_grace_period_secs,
+            http2_max_concurrent_streams,
             request_id_headers,
             pd_disaggregation,
             bucket_adjust_interval_secs,
@@ -1053,6 +1057,7 @@ impl Router {
                 request_timeout_secs: self.request_timeout_secs,
                 request_id_headers: self.request_id_headers.clone(),
                 shutdown_grace_period_secs: self.shutdown_grace_period_secs,
+                http2_max_concurrent_streams: self.http2_max_concurrent_streams,
                 control_plane_auth: self
                     .control_plane_auth
                     .as_ref()

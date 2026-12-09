@@ -936,6 +936,11 @@ pub struct ServerConfig {
     pub request_timeout_secs: u64,
     pub request_id_headers: Option<Vec<String>>,
     pub shutdown_grace_period_secs: u64,
+    /// HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS the server advertises. The
+    /// gateway reaches the router over a single h2c connection, so hyper's
+    /// default of 200 silently caps the whole cluster; this must be at least
+    /// the gateway's inference concurrency.
+    pub http2_max_concurrent_streams: u32,
     /// Control plane authentication configuration
     pub control_plane_auth: Option<crate::auth::ControlPlaneAuthConfig>,
     pub mesh_server_config: Option<MeshServerConfig>,
@@ -1533,13 +1538,23 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             .await
             .map_err(|e| format!("Failed to create TLS config: {}", e))?;
 
-        axum_server::bind_rustls(addr, tls_config)
+        let mut server = axum_server::bind_rustls(addr, tls_config);
+        server
+            .http_builder()
+            .http2()
+            .max_concurrent_streams(config.http2_max_concurrent_streams);
+        server
             .handle(handle)
             .serve(app.into_make_service())
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
     } else {
-        axum_server::bind(addr)
+        let mut server = axum_server::bind(addr);
+        server
+            .http_builder()
+            .http2()
+            .max_concurrent_streams(config.http2_max_concurrent_streams);
+        server
             .handle(handle)
             .serve(app.into_make_service())
             .await
