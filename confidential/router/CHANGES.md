@@ -108,7 +108,12 @@ the API server must be built with Go 1.24 or later.
 In the recipes confidential-inference pins (`qwen35-0.8b-1xb200`,
 `deepseek-v41-flash-262k-4xb200`), that Kubernetes API link is the router's
 only TLS link: discovery registers workers as `http://<pod IP>:<port>`, so
-router-to-worker traffic is plain HTTP inside the pod network. The worker
-client and health-check tests cover HTTPS worker setups those recipes do not
-use. ring stays linked through other crates (reqwest, kube-client), but it is
-no longer the installed rustls provider.
+router-to-worker traffic is plain HTTP inside the pod network. The tests
+cover HTTPS worker setups those recipes do not use: `post_quantum_tls` in
+`app_context.rs` (`worker_client_negotiates_x25519mlkem768`) covers the rustls
+worker client, and `plain_worker_client_offers_x25519mlkem768_first` and
+`health_check_client_offers_x25519mlkem768_first` cover the native-tls
+clients. Registration to an `https://` worker URL has no end-to-end test,
+because the pinned recipes register `http://` workers. ring stays linked
+through other crates (reqwest, kube-client), but it is no longer the
+installed rustls provider.
