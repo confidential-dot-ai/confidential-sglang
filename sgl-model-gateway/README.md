@@ -857,7 +857,7 @@ python3 -m sglang_router.launch_router \
 | `--tls-cert-path` | Path to server certificate (PEM format) |
 | `--tls-key-path` | Path to server private key (PEM format) |
 
-Both parameters must be provided together. The gateway uses rustls with the ring crypto provider for TLS termination. If TLS is not configured, the gateway falls back to plain HTTP.
+Both parameters must be provided together. The gateway uses rustls with the aws-lc-rs crypto provider for TLS termination, with the hybrid post-quantum group X25519MLKEM768 preferred. If TLS is not configured, the gateway falls back to plain HTTP.
 
 ### mTLS for Worker Communication
 
@@ -880,7 +880,7 @@ python3 -m sglang_router.launch_router \
 **Key Points:**
 - Client certificate and key must be provided together
 - Multiple CA certificates can be added with multiple `--ca-cert-path` flags
-- Uses rustls backend when TLS is configured
+- Uses rustls backend when TLS is configured, with the aws-lc-rs crypto provider and X25519MLKEM768 preferred; the `--service-discovery` Kubernetes client uses the same provider
 - Single HTTP client is created for all workers (assumes single security domain)
 - TCP keepalive (30 seconds) is enabled for long-lived connections
 

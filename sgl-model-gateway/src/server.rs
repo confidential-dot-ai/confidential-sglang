@@ -13,7 +13,6 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use rustls::crypto::ring;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use smg_mesh::{
@@ -26,7 +25,7 @@ use wfaas::LoggingSubscriber;
 #[cfg(feature = "wasm")]
 use crate::wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module};
 use crate::{
-    app_context::AppContext,
+    app_context::{install_crypto_provider, AppContext},
     config::{RouterConfig, RoutingMode},
     core::{
         job_queue::{JobQueue, JobQueueConfig},
@@ -1144,6 +1143,7 @@ fn apply_http2_limits<A: axum_server::Address, T>(server: &mut axum_server::Serv
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    install_crypto_provider();
 
     if let Some(trace_config) = &config.router_config.trace_config {
         otel_trace::otel_tracing_init(
@@ -1561,13 +1561,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         &config.router_config.server_key,
     ) {
         info!("TLS enabled");
-        ring::default_provider()
-            .install_default()
-            .map_err(|e| format!("Failed to install rustls ring provider: {e:?}"))?;
-
-        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem(cert.clone(), key.clone())
-            .await
-            .map_err(|e| format!("Failed to create TLS config: {}", e))?;
+        let tls_config = tls_config(cert, key).await?;
 
         let mut server = axum_server::bind_rustls(addr, tls_config);
         apply_http2_limits(&mut server, config.http2_max_concurrent_streams);
@@ -1590,6 +1584,16 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     // No need to manually shutdown here
 
     Ok(())
+}
+
+pub(crate) async fn tls_config(
+    cert: &[u8],
+    key: &[u8],
+) -> Result<axum_server::tls_rustls::RustlsConfig, String> {
+    install_crypto_provider();
+    axum_server::tls_rustls::RustlsConfig::from_pem(cert.to_vec(), key.to_vec())
+        .await
+        .map_err(|e| format!("Failed to create TLS config: {}", e))
 }
 
 async fn shutdown_signal() {
