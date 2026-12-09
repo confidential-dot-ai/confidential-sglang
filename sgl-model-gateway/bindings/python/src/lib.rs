@@ -716,7 +716,7 @@ impl Router {
         prometheus_duration_buckets = None,
         request_timeout_secs = 1800,
         shutdown_grace_period_secs = 180,
-        http2_max_concurrent_streams = 1024,
+        http2_max_concurrent_streams = smg::server::DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
         request_id_headers = None,
         pd_disaggregation = false,
         bucket_adjust_interval_secs = 5,

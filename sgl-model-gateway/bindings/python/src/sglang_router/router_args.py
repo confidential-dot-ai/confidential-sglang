@@ -541,7 +541,7 @@ class RouterArgs:
             f"--{prefix}http2-max-concurrent-streams",
             type=int,
             default=RouterArgs.http2_max_concurrent_streams,
-            help="HTTP/2 max concurrent streams the server advertises (>= the gateway's inference concurrency)",
+            help="HTTP/2 max concurrent streams the server advertises; set at or above the gateway's inference concurrency (default 1024 clears observed concurrency with headroom). This does not replace --max-concurrent-requests, which still bounds in-flight requests inside the router. It bounds only HTTP/2 connections; direct HTTP/1.1 clients are unaffected.",
         )
         request_group.add_argument(
             f"--{prefix}cors-allowed-origins",

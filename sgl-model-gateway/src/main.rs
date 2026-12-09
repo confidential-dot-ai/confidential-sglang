@@ -297,8 +297,9 @@ struct CliArgs {
 
     /// HTTP/2 max concurrent streams the server advertises (>= the gateway's
     /// inference concurrency; the gateway uses one h2c connection, so hyper's
-    /// default of 200 would silently cap the whole cluster)
-    #[arg(long, default_value_t = 1024, help_heading = "Request Handling")]
+    /// default of 200 would silently cap the whole cluster). Bounds only HTTP/2
+    /// connections; direct HTTP/1.1 clients are unaffected.
+    #[arg(long, default_value_t = server::DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS, help_heading = "Request Handling")]
     http2_max_concurrent_streams: u32,
 
     /// Maximum payload size in bytes
