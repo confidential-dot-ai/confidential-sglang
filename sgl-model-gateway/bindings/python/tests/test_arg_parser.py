@@ -44,6 +44,10 @@ class TestRouterArgs:
         assert args.disable_retries is False
         assert args.disable_circuit_breaker is False
 
+        # The h2 stream limit the server advertises (uncaps the gateway's
+        # single h2c connection, whose hyper default is 200).
+        assert args.http2_max_concurrent_streams == 1024
+
     def test_parse_selector_valid(self):
         """Test parsing valid selector arguments."""
         # Test single key-value pair
@@ -566,6 +570,11 @@ class TestParseRouterArgs:
         assert router_args.queue_size == 200
         assert router_args.queue_timeout_secs == 120
         assert router_args.rate_limit_tokens_per_second == 100
+
+    def test_parse_http2_max_concurrent_streams(self):
+        """The server's advertised HTTP/2 stream limit is configurable."""
+        router_args = parse_router_args(["--http2-max-concurrent-streams", "2048"])
+        assert router_args.http2_max_concurrent_streams == 2048
 
     def test_parse_health_check_args(self):
         """Test parsing health check arguments."""

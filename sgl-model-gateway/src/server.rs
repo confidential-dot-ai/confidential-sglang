@@ -923,6 +923,11 @@ async fn v1_tokenizers_remove(
     tokenize::remove_tokenizer(&state.context, &tokenizer_id).await
 }
 
+/// Default HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS. Shared by the Rust CLI and
+/// the PyO3 binding so the two entry points cannot drift apart. 1024 clears the
+/// largest gateway inference concurrency seen in practice with headroom.
+pub const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 1024;
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -936,6 +941,18 @@ pub struct ServerConfig {
     pub request_timeout_secs: u64,
     pub request_id_headers: Option<Vec<String>>,
     pub shutdown_grace_period_secs: u64,
+    /// HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS the server advertises. The
+    /// gateway reaches the router over a single h2 connection, so hyper's
+    /// default of 200 silently caps the whole cluster; this must be at least
+    /// the gateway's inference concurrency. The default of 1024 clears the
+    /// largest gateway concurrency seen in practice with headroom; it does not
+    /// replace `max_concurrent_requests`, which still bounds in-flight requests
+    /// inside the router -- raising this only moves queueing off the h2
+    /// connection and onto that admission limit. It bounds only HTTP/2
+    /// connections (h2c or ALPN-negotiated h2); direct HTTP/1.1 clients such as
+    /// curl or Python requests are unaffected. The limit is per h2 connection,
+    /// and 0 is rejected at startup because it would refuse every HTTP/2 stream.
+    pub http2_max_concurrent_streams: u32,
     /// Control plane authentication configuration
     pub control_plane_auth: Option<crate::auth::ControlPlaneAuthConfig>,
     pub mesh_server_config: Option<MeshServerConfig>,
@@ -1112,6 +1129,17 @@ pub fn build_app(
         .layer(create_cors_layer(cors_allowed_origins))
         .fallback(sink_handler)
         .with_state(app_state)
+}
+
+/// Apply the HTTP/2 limits shared by the plaintext and TLS bind paths. One h2
+/// connection carries the whole gateway, so the advertised
+/// SETTINGS_MAX_CONCURRENT_STREAMS caps cluster-wide request concurrency; both
+/// bind paths route through here so the cap can only be set in one place.
+fn apply_http2_limits<A: axum_server::Address, T>(server: &mut axum_server::Server<A, T>, max_concurrent_streams: u32) {
+    server
+        .http_builder()
+        .http2()
+        .max_concurrent_streams(max_concurrent_streams);
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -1520,6 +1548,14 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         handle_clone.graceful_shutdown(Some(grace_period));
     });
 
+    if config.http2_max_concurrent_streams == 0 {
+        return Err("http2_max_concurrent_streams must be greater than 0: 0 advertises SETTINGS_MAX_CONCURRENT_STREAMS=0, which refuses every HTTP/2 stream".into());
+    }
+    info!(
+        "HTTP/2 max_concurrent_streams = {} (per h2 connection); set this at or above the gateway's inference concurrency, or the single h2 connection to the router queues requests above the cap",
+        config.http2_max_concurrent_streams
+    );
+
     if let (Some(cert), Some(key)) = (
         &config.router_config.server_cert,
         &config.router_config.server_key,
@@ -1533,13 +1569,17 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             .await
             .map_err(|e| format!("Failed to create TLS config: {}", e))?;
 
-        axum_server::bind_rustls(addr, tls_config)
+        let mut server = axum_server::bind_rustls(addr, tls_config);
+        apply_http2_limits(&mut server, config.http2_max_concurrent_streams);
+        server
             .handle(handle)
             .serve(app.into_make_service())
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
     } else {
-        axum_server::bind(addr)
+        let mut server = axum_server::bind(addr);
+        apply_http2_limits(&mut server, config.http2_max_concurrent_streams);
+        server
             .handle(handle)
             .serve(app.into_make_service())
             .await
@@ -1743,5 +1783,112 @@ mod image_admission_tests {
         assert_eq!(COUNTER.load(Ordering::Acquire), 2);
         drop(response);
         assert_eq!(COUNTER.load(Ordering::Acquire), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod http2_limit_tests {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use axum::{http::Request, routing::get, Router};
+    use tokio::net::TcpStream;
+
+    // Drives the production `apply_http2_limits` helper (the one both bind
+    // paths call) on a real socket and confirms a single h2 connection runs at
+    // most the configured number of handlers at once. If the helper stopped
+    // calling `max_concurrent_streams`, the server would advertise hyper's
+    // default of 200 and this test would observe 9 concurrent handlers.
+    #[tokio::test]
+    async fn apply_http2_limits_caps_concurrent_streams_on_the_bind_path() {
+        const CAP: u32 = 3;
+        const OFFERED: usize = 9;
+
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let inflight_h = inflight.clone();
+        let peak_h = peak.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let inflight = inflight_h.clone();
+                let peak = peak_h.clone();
+                async move {
+                    let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    "ok"
+                }
+            }),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            let mut server = axum_server::from_tcp(listener).unwrap();
+            super::apply_http2_limits(&mut server, CAP);
+            server.serve(app.into_make_service()).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut send_request, connection) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        // Warm up one request so the client applies the server's SETTINGS
+        // before the concurrency check opens streams.
+        {
+            let sr = send_request.ready().await.unwrap();
+            send_request = sr;
+            let req = Request::builder().uri("/").body(()).unwrap();
+            let (resp, _s) = send_request.send_request(req, true).unwrap();
+            resp.await.unwrap();
+        }
+
+        // ready() gates on the peer's advertised cap, so the client never opens
+        // more than CAP streams at once; responses finish in the background
+        // while each handler holds its stream open.
+        let mut handles = Vec::new();
+        for _ in 0..OFFERED {
+            let sr = send_request.ready().await.unwrap();
+            send_request = sr;
+            let req = Request::builder().uri("/").body(()).unwrap();
+            let (resp, _s) = send_request.send_request(req, true).unwrap();
+            handles.push(tokio::spawn(async move {
+                let _ = resp.await;
+            }));
+        }
+        let joined = tokio::time::timeout(Duration::from_secs(10), async {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+        serve.abort();
+        assert!(joined.is_ok(), "the h2 client interaction did not finish within 10s");
+
+        let observed = peak.load(Ordering::SeqCst);
+        // The cap is the upper bound and is what regresses if the helper stops
+        // setting it: without the cap the client opens all OFFERED streams and
+        // `observed` reaches OFFERED. The lower bound guards against a
+        // trivially-passing run that never exercised concurrency.
+        assert!(
+            observed <= CAP as usize,
+            "the bind-path helper must cap the single h2 connection at {CAP} concurrent handlers, saw {observed}"
+        );
+        assert!(
+            observed >= 2,
+            "expected the test to drive concurrent streams, but only saw {observed}"
+        );
     }
 }
