@@ -13,7 +13,6 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use rustls::crypto::ring;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use smg_mesh::{
@@ -23,8 +22,10 @@ use tokio::{signal, spawn};
 use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
+#[cfg(feature = "wasm")]
+use crate::wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module};
 use crate::{
-    app_context::AppContext,
+    app_context::{install_crypto_provider, AppContext},
     config::{RouterConfig, RoutingMode},
     core::{
         job_queue::{JobQueue, JobQueueConfig},
@@ -66,7 +67,6 @@ use crate::{
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
     tokenizer::TokenizerRegistry,
-    wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
 };
 #[derive(Clone)]
 pub struct AppState {
@@ -992,11 +992,12 @@ pub fn build_app(
         .route_layer(axum::middleware::from_fn_with_state(
             auth_config.clone(),
             middleware::auth_middleware,
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            app_state.clone(),
-            middleware::wasm_middleware,
         ));
+    #[cfg(feature = "wasm")]
+    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
+        app_state.clone(),
+        middleware::wasm_middleware,
+    ));
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
@@ -1021,9 +1022,6 @@ pub fn build_app(
         .route("/get_loads", get(get_loads))
         .route("/parse/function_call", post(parse_function_call))
         .route("/parse/reasoning", post(parse_reasoning))
-        .route("/wasm", post(add_wasm_module))
-        .route("/wasm/{module_uuid}", delete(remove_wasm_module))
-        .route("/wasm", get(list_wasm_modules))
         // Tokenizer management endpoints
         .route(
             "/v1/tokenizers",
@@ -1037,6 +1035,11 @@ pub fn build_app(
             "/v1/tokenizers/{tokenizer_id}/status",
             get(v1_tokenizers_status),
         );
+    #[cfg(feature = "wasm")]
+    let admin_routes = admin_routes
+        .route("/wasm", post(add_wasm_module))
+        .route("/wasm/{module_uuid}", delete(remove_wasm_module))
+        .route("/wasm", get(list_wasm_modules));
 
     // Build worker routes
     let worker_routes = Router::new()
@@ -1112,6 +1115,7 @@ pub fn build_app(
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    install_crypto_provider();
 
     if let Some(trace_config) = &config.router_config.trace_config {
         otel_trace::otel_tracing_init(
@@ -1461,7 +1465,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                     });
                 }
                 Err(e) => {
-                    error!("Failed to start service discovery: {e}");
+                    error!("Failed to start service discovery: {e:#}");
                     warn!("Continuing without service discovery");
                 }
             }
@@ -1521,13 +1525,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         &config.router_config.server_key,
     ) {
         info!("TLS enabled");
-        ring::default_provider()
-            .install_default()
-            .map_err(|e| format!("Failed to install rustls ring provider: {e:?}"))?;
-
-        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem(cert.clone(), key.clone())
-            .await
-            .map_err(|e| format!("Failed to create TLS config: {}", e))?;
+        let tls_config = tls_config(cert, key).await?;
 
         axum_server::bind_rustls(addr, tls_config)
             .handle(handle)
@@ -1546,6 +1544,16 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     // No need to manually shutdown here
 
     Ok(())
+}
+
+pub(crate) async fn tls_config(
+    cert: &[u8],
+    key: &[u8],
+) -> Result<axum_server::tls_rustls::RustlsConfig, String> {
+    install_crypto_provider();
+    axum_server::tls_rustls::RustlsConfig::from_pem(cert.to_vec(), key.to_vec())
+        .await
+        .map_err(|e| format!("Failed to create TLS config: {}", e))
 }
 
 async fn shutdown_signal() {

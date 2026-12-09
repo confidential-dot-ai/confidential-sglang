@@ -56,7 +56,7 @@ All examples require:
 - Rust toolchain (latest stable)
 - `wasm32-wasip2` target: `rustup target add wasm32-wasip2`
 - `wasm-tools`: `cargo install wasm-tools`
-- sgl-model-gateway running with WASM enabled (`--enable-wasm`)
+- sgl-model-gateway built with the `wasm` feature (`--features wasm`) and running with `--enable-wasm`
 
 ## Building All Examples
 

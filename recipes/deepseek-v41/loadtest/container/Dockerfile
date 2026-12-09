@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir --require-hashes -r /opt/cluster-stress/requireme
 COPY tools/ /opt/cluster-stress/
 COPY data/ /opt/cluster-stress/data/
 RUN cd /opt/cluster-stress/data && sha256sum -c SHA256SUMS && cd .. \
-    && python -m unittest -q test_cluster_stress test_oracle_tools test_live_metrics \
+    && python -m unittest -q test_cluster_stress test_oracle_tools test_live_metrics test_long_run test_burst_trials \
     && rm -rf __pycache__
 
 ARG REVISION=unknown

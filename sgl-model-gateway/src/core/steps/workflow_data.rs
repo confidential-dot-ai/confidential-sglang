@@ -17,8 +17,12 @@ use wfaas::{WorkflowData, WorkflowError};
 
 use super::{
     mcp_registration::McpServerConfigRequest, tokenizer_registration::TokenizerConfigRequest,
+    worker::local::WorkerRemovalRequest,
+};
+#[cfg(feature = "wasm")]
+use super::{
     wasm_module_registration::WasmModuleConfigRequest,
-    wasm_module_removal::WasmModuleRemovalRequest, worker::local::WorkerRemovalRequest,
+    wasm_module_removal::WasmModuleRemovalRequest,
 };
 /// Re-export the protocol types for convenience
 pub use crate::protocols::worker_spec::{
@@ -291,7 +295,7 @@ pub struct McpWorkflowData {
     pub app_context: Option<Arc<AppContext>>,
     /// Connected MCP client (transient, not serialized)
     #[serde(skip, default)]
-    pub mcp_client: Option<Arc<rmcp::service::RunningService<rmcp::RoleClient, ()>>>,
+    pub mcp_client: Option<Arc<crate::mcp::McpClient>>,
 }
 
 impl WorkflowData for McpWorkflowData {
@@ -313,6 +317,7 @@ impl McpWorkflowData {
 }
 
 /// Data for WASM module registration workflow
+#[cfg(feature = "wasm")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasmRegistrationWorkflowData {
     pub config: WasmModuleConfigRequest,
@@ -328,12 +333,14 @@ pub struct WasmRegistrationWorkflowData {
     pub app_context: Option<Arc<AppContext>>,
 }
 
+#[cfg(feature = "wasm")]
 impl WorkflowData for WasmRegistrationWorkflowData {
     fn workflow_type() -> &'static str {
         "wasm_module_registration"
     }
 }
 
+#[cfg(feature = "wasm")]
 impl WasmRegistrationWorkflowData {
     /// Validate that all transient fields are properly initialized.
     pub fn validate_initialized(&self) -> Result<(), WorkflowError> {
@@ -347,6 +354,7 @@ impl WasmRegistrationWorkflowData {
 }
 
 /// Data for WASM module removal workflow
+#[cfg(feature = "wasm")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasmRemovalWorkflowData {
     pub config: WasmModuleRemovalRequest,
@@ -356,12 +364,14 @@ pub struct WasmRemovalWorkflowData {
     pub app_context: Option<Arc<AppContext>>,
 }
 
+#[cfg(feature = "wasm")]
 impl WorkflowData for WasmRemovalWorkflowData {
     fn workflow_type() -> &'static str {
         "wasm_module_removal"
     }
 }
 
+#[cfg(feature = "wasm")]
 impl WasmRemovalWorkflowData {
     /// Validate that all transient fields are properly initialized.
     pub fn validate_initialized(&self) -> Result<(), WorkflowError> {

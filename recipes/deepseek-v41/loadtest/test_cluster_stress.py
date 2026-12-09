@@ -36,6 +36,8 @@ class FakeGateway:
     def __init__(self):
         self.capacity, self.inflight = 1000, 0
         self.down_until, self.wrong_needles, self.over_capacity_status = 0.0, False, 429
+        self.no_usage = False  # a stream then ends without its usage chunk
+        self.needle_preamble = ""  # said before a needle's code
         self.refused, self.refuse_status, self.query_times = {"min_p"}, 400, []
         self.prom_methods = []
         self.busy_code = "inference_capacity"
@@ -98,7 +100,7 @@ class FakeGateway:
             return resp
         content = body["messages"][-1]["content"]
         m = re.search(r"access code is (\d{6})", content)
-        text = ("000000" if self.wrong_needles else m.group(1)) if m else "fine, thanks"
+        text = (self.needle_preamble + ("000000" if self.wrong_needles else m.group(1))) if m else "fine, thanks"
         prompt_tokens = max(1, len(content) // 4)
         self.counters["prompt"] += prompt_tokens
         self.counters["cached"] += prompt_tokens // 2
@@ -107,12 +109,16 @@ class FakeGateway:
         if body.get("stream"):
             resp = web.StreamResponse(headers={"content-type": "text/event-stream"})
             await resp.prepare(request)
-            for word in ("one", "two", "three"):
+            await resp.write(f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'role': 'assistant'}}]})}\n\n".encode())
+            if m:  # a needle's first token comes late: the role-only delta before it is not the first token
+                await asyncio.sleep(0.2)
+            for word in ((text[:3], text[3:]) if m else ("one", "two", "three")):  # a needle's answer, in two chunks
                 chunk = {"choices": [{"index": 0, "delta": {"content": word}}]}
                 if body.get("logprobs"):
                     chunk["choices"][0]["logprobs"] = {"content": self._logprobs(body, 1, whole=False)}
                 await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
-            await resp.write(f"data: {json.dumps({'choices': [], 'usage': usage})}\n\ndata: [DONE]\n\n".encode())
+            last = "" if self.no_usage else f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n"
+            await resp.write(f"{last}data: [DONE]\n\n".encode())
             return resp
         msg = {"role": "assistant", "content": text}
         choice = {"index": 0, "message": msg, "finish_reason": "stop"}

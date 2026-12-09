@@ -8,12 +8,14 @@ use data_connector::{
     StorageFactoryConfig,
 };
 use reqwest::Client;
-use smg_mcp::McpManager;
 use tracing::debug;
 
+#[cfg(feature = "wasm")]
+use crate::wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager};
 use crate::{
     config::RouterConfig,
     core::{steps::WorkflowEngines, JobQueue, LoadMonitor, WorkerRegistry, WorkerService},
+    mcp::McpManager,
     middleware::TokenBucket,
     observability::inflight_tracker::InFlightRequestTracker,
     policies::PolicyRegistry,
@@ -21,7 +23,6 @@ use crate::{
     routers::router_manager::RouterManager,
     tokenizer::registry::TokenizerRegistry,
     tool_parser::ParserFactory as ToolParserFactory,
-    wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
 };
 
 /// Error type for AppContext builder
@@ -35,6 +36,15 @@ impl std::fmt::Display for AppContextBuildError {
 }
 
 impl std::error::Error for AppContextBuildError {}
+
+/// Makes aws-lc-rs the process-wide rustls provider, so TLS prefers the hybrid
+/// post-quantum group X25519MLKEM768 (ring has no ML-KEM). Call it before any
+/// TLS client or server config is built: reqwest falls back to ring when no
+/// provider is installed. Later calls do nothing.
+pub(crate) fn install_crypto_provider() {
+    // Err only means a provider is already installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -56,6 +66,7 @@ pub struct AppContext {
     pub worker_job_queue: Arc<OnceLock<Arc<JobQueue>>>,
     pub workflow_engines: Arc<OnceLock<WorkflowEngines>>,
     pub mcp_manager: Arc<OnceLock<Arc<McpManager>>>,
+    #[cfg(feature = "wasm")]
     pub wasm_manager: Option<Arc<WasmModuleManager>>,
     pub worker_service: Arc<WorkerService>,
     pub inflight_tracker: Arc<InFlightRequestTracker>,
@@ -86,6 +97,7 @@ pub struct AppContextBuilder {
     worker_job_queue: Option<Arc<OnceLock<Arc<JobQueue>>>>,
     workflow_engines: Option<Arc<OnceLock<WorkflowEngines>>>,
     mcp_manager: Option<Arc<OnceLock<Arc<McpManager>>>>,
+    #[cfg(feature = "wasm")]
     wasm_manager: Option<Arc<WasmModuleManager>>,
 }
 
@@ -126,6 +138,7 @@ impl AppContextBuilder {
             worker_job_queue: None,
             workflow_engines: None,
             mcp_manager: None,
+            #[cfg(feature = "wasm")]
             wasm_manager: None,
         }
     }
@@ -219,6 +232,7 @@ impl AppContextBuilder {
         self
     }
 
+    #[cfg(feature = "wasm")]
     pub fn wasm_manager(mut self, wasm_manager: Option<Arc<WasmModuleManager>>) -> Self {
         self.wasm_manager = wasm_manager;
         self
@@ -278,6 +292,7 @@ impl AppContextBuilder {
             mcp_manager: self
                 .mcp_manager
                 .ok_or(AppContextBuildError("mcp_manager"))?,
+            #[cfg(feature = "wasm")]
             wasm_manager: self.wasm_manager,
             worker_service,
             inflight_tracker: InFlightRequestTracker::new(),
@@ -338,6 +353,7 @@ impl AppContextBuilder {
 
         // Force rustls backend when TLS is configured
         if has_tls_config {
+            install_crypto_provider();
             client_builder = client_builder.use_rustls_tls();
             debug!("Using rustls TLS backend for TLS/mTLS connections");
         }
@@ -494,7 +510,7 @@ impl AppContextBuilder {
         // Always create with empty config and defaults
         debug!("Initializing MCP manager with empty config and default settings (5 min TTL, 100 max connections)");
 
-        let empty_config = smg_mcp::McpConfig {
+        let empty_config = crate::mcp::McpConfig {
             servers: Vec::new(),
             pool: Default::default(),
             proxy: None,
@@ -516,6 +532,7 @@ impl AppContextBuilder {
     }
 
     /// Create wasm manager if enabled in config
+    #[cfg(feature = "wasm")]
     fn with_wasm_manager(mut self, config: &RouterConfig) -> Result<Self, String> {
         self.wasm_manager = if config.enable_wasm {
             Some(Arc::new(
@@ -527,12 +544,63 @@ impl AppContextBuilder {
         };
         Ok(self)
     }
+
+    /// Refuse `--enable-wasm` instead of ignoring it: this build has no WASM runtime.
+    #[cfg(not(feature = "wasm"))]
+    fn with_wasm_manager(self, config: &RouterConfig) -> Result<Self, String> {
+        if config.enable_wasm {
+            return Err("--enable-wasm needs a router built with the `wasm` feature".to_string());
+        }
+        Ok(self)
+    }
 }
 
 impl Default for AppContextBuilder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The groups of the key shares, in order, in the ClientHello that `client`
+/// sends to an `https://` URL.
+#[cfg(test)]
+pub(crate) async fn client_hello_key_shares(client: &Client) -> Vec<u16> {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("https://localhost:{port}/");
+    let request = tokio::spawn(client.get(url).send());
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(header[0], 22, "a TLS handshake record");
+    let mut hello = vec![0u8; u16::from_be_bytes([header[3], header[4]]) as usize];
+    stream.read_exact(&mut hello).await.unwrap();
+    drop(stream);
+    let _ = request.await;
+
+    let u16_at = |i: usize| u16::from_be_bytes([hello[i], hello[i + 1]]) as usize;
+    // type, length, version and random, then the session ID.
+    let mut i = 4 + 2 + 32;
+    i += 1 + hello[i] as usize;
+    i += 2 + u16_at(i);
+    i += 1 + hello[i] as usize;
+    let end = i + 2 + u16_at(i);
+    i += 2;
+    let mut groups = Vec::new();
+    while i < end {
+        let (kind, len) = (u16_at(i), u16_at(i + 2));
+        if kind == 51 {
+            let mut j = i + 6;
+            while j < i + 4 + len {
+                groups.push(u16_at(j) as u16);
+                j += 4 + u16_at(j + 2);
+            }
+        }
+        i += 4 + len;
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -558,5 +626,185 @@ mod tests {
 
         bucket.return_tokens_sync(1.0);
         assert!(bucket.try_acquire(1.0).await.is_ok());
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    #[test]
+    fn enable_wasm_without_wasm_feature_is_an_error() {
+        let config = RouterConfig {
+            enable_wasm: true,
+            ..RouterConfig::default()
+        };
+        let err = AppContextBuilder::new()
+            .with_wasm_manager(&config)
+            .err()
+            .expect("--enable-wasm must fail without the wasm feature");
+        assert!(
+            err.contains("--enable-wasm"),
+            "with_wasm_manager(enable_wasm) = {err}"
+        );
+        assert!(AppContextBuilder::new()
+            .with_wasm_manager(&RouterConfig::default())
+            .is_ok());
+    }
+
+    mod post_quantum_tls {
+        use rustls::{
+            crypto::{aws_lc_rs, CryptoProvider},
+            pki_types::ServerName,
+            ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConfig,
+            ServerConnection,
+        };
+
+        use super::*;
+
+        fn self_signed_localhost() -> (Vec<u8>, Vec<u8>) {
+            use openssl::{
+                asn1::Asn1Time,
+                bn::BigNum,
+                ec::{EcGroup, EcKey},
+                hash::MessageDigest,
+                nid::Nid,
+                pkey::PKey,
+                x509::{extension::SubjectAlternativeName, X509NameBuilder, X509},
+            };
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", "localhost").unwrap();
+            let name = name.build();
+            let mut cert = X509::builder().unwrap();
+            cert.set_version(2).unwrap();
+            let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+            cert.set_serial_number(&serial).unwrap();
+            cert.set_subject_name(&name).unwrap();
+            cert.set_issuer_name(&name).unwrap();
+            cert.set_pubkey(&key).unwrap();
+            cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            let san = SubjectAlternativeName::new()
+                .dns("localhost")
+                .build(&cert.x509v3_context(None, None))
+                .unwrap();
+            cert.append_extension(san).unwrap();
+            cert.sign(&key, MessageDigest::sha256()).unwrap();
+            (
+                cert.build().to_pem().unwrap(),
+                key.private_key_to_pem_pkcs8().unwrap(),
+            )
+        }
+
+        /// aws-lc-rs with only the hybrid group: a peer that refuses classical
+        /// key exchange.
+        fn hybrid_only() -> Arc<CryptoProvider> {
+            Arc::new(CryptoProvider {
+                kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+                ..aws_lc_rs::default_provider()
+            })
+        }
+
+        #[test]
+        fn installed_provider_offers_x25519mlkem768_first() {
+            install_crypto_provider();
+            let provider = CryptoProvider::get_default().expect("a provider is installed");
+            assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        }
+
+        /// The gateway's TLS listener accepts a client that offers only X25519MLKEM768.
+        #[tokio::test]
+        async fn server_negotiates_x25519mlkem768() {
+            let (cert, key) = self_signed_localhost();
+            let server = crate::server::tls_config(&cert, &key)
+                .await
+                .unwrap()
+                .get_inner();
+
+            let mut roots = RootCertStore::empty();
+            for der in rustls_pemfile::certs(&mut &cert[..]) {
+                roots.add(der.unwrap()).unwrap();
+            }
+            let client = ClientConfig::builder_with_provider(hybrid_only())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = ServerName::try_from("localhost").unwrap();
+            let mut client = ClientConnection::new(Arc::new(client), name).unwrap();
+            let mut server = ServerConnection::new(server).unwrap();
+            while client.is_handshaking() || server.is_handshaking() {
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut &buf[..]).unwrap();
+                server.process_new_packets().unwrap();
+                let mut buf = Vec::new();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut &buf[..]).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            assert_eq!(
+                server.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+        }
+
+        /// A worker client with no CA and no client certificate uses native-tls
+        /// (OpenSSL), which sends an X25519MLKEM768 key share first.
+        #[tokio::test]
+        async fn plain_worker_client_offers_x25519mlkem768_first() {
+            let client = AppContextBuilder::new()
+                .with_client(&RouterConfig::default(), 10)
+                .unwrap()
+                .client
+                .unwrap();
+            let groups = client_hello_key_shares(&client).await;
+            assert_eq!(
+                groups.first().copied(),
+                Some(u16::from(NamedGroup::X25519MLKEM768))
+            );
+        }
+
+        /// The worker client reaches a worker that accepts only X25519MLKEM768.
+        #[tokio::test]
+        async fn worker_client_negotiates_x25519mlkem768() {
+            let (cert, key) = self_signed_localhost();
+            let chain = rustls_pemfile::certs(&mut &cert[..])
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let key = rustls_pemfile::private_key(&mut &key[..]).unwrap().unwrap();
+            let server = ServerConfig::builder_with_provider(hybrid_only())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server));
+            let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+            let server = axum_server::from_tcp_rustls(listener, config)
+                .unwrap()
+                .serve(app.into_make_service());
+            let server = tokio::spawn(server);
+
+            let config = RouterConfig {
+                ca_certificates: vec![cert],
+                ..RouterConfig::default()
+            };
+            let client = AppContextBuilder::new()
+                .with_client(&config, 10)
+                .unwrap()
+                .client
+                .unwrap();
+            let response = client
+                .get(format!("https://localhost:{port}/"))
+                .send()
+                .await
+                .expect("TLS handshake with a hybrid-only worker");
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            server.abort();
+        }
     }
 }

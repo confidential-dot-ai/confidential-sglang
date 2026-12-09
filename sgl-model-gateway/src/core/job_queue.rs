@@ -10,22 +10,25 @@ use std::{
 };
 
 use dashmap::DashMap;
-use smg_mcp::McpConfig;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, error, info, warn};
 use wfaas::WorkflowId;
 
+#[cfg(feature = "wasm")]
+use crate::core::steps::{
+    create_wasm_registration_workflow_data, create_wasm_removal_workflow_data,
+    WasmModuleConfigRequest, WasmModuleRemovalRequest,
+};
 use crate::{
     app_context::AppContext,
     config::{RouterConfig, RoutingMode},
     core::steps::{
         create_external_worker_workflow_data, create_local_worker_workflow_data,
         create_mcp_workflow_data, create_tokenizer_workflow_data,
-        create_wasm_registration_workflow_data, create_wasm_removal_workflow_data,
         create_worker_removal_workflow_data, create_worker_update_workflow_data,
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
-        WasmModuleConfigRequest, WasmModuleRemovalRequest,
     },
+    mcp::McpConfig,
     protocols::worker_spec::{JobStatus, WorkerConfigRequest, WorkerUpdateRequest},
 };
 
@@ -51,9 +54,11 @@ pub enum Job {
     RegisterMcpServer {
         config: Box<McpServerConfigRequest>,
     },
+    #[cfg(feature = "wasm")]
     AddWasmModule {
         config: Box<WasmModuleConfigRequest>,
     },
+    #[cfg(feature = "wasm")]
     RemoveWasmModule {
         request: Box<WasmModuleRemovalRequest>,
     },
@@ -75,7 +80,9 @@ impl Job {
             Job::InitializeWorkersFromConfig { .. } => "InitializeWorkersFromConfig",
             Job::InitializeMcpServers { .. } => "InitializeMcpServers",
             Job::RegisterMcpServer { .. } => "RegisterMcpServer",
+            #[cfg(feature = "wasm")]
             Job::AddWasmModule { .. } => "AddWasmModule",
+            #[cfg(feature = "wasm")]
             Job::RemoveWasmModule { .. } => "RemoveWasmModule",
             Job::AddTokenizer { .. } => "AddTokenizer",
             Job::RemoveTokenizer { .. } => "RemoveTokenizer",
@@ -91,7 +98,9 @@ impl Job {
             Job::InitializeWorkersFromConfig { .. } => "startup",
             Job::InitializeMcpServers { .. } => "startup",
             Job::RegisterMcpServer { config } => &config.name,
+            #[cfg(feature = "wasm")]
             Job::AddWasmModule { config } => &config.descriptor.name,
+            #[cfg(feature = "wasm")]
             Job::RemoveWasmModule { request } => &request.uuid_string,
             Job::AddTokenizer { config } => &config.id,
             Job::RemoveTokenizer { request } => &request.id,
@@ -431,6 +440,7 @@ impl JobQueue {
 
                 result
             }
+            #[cfg(feature = "wasm")]
             Job::AddWasmModule { config } => {
                 let engines = context
                     .workflow_engines
@@ -460,6 +470,7 @@ impl JobQueue {
                     .wait_for_completion(instance_id, &config.descriptor.name, timeout_duration)
                     .await
             }
+            #[cfg(feature = "wasm")]
             Job::RemoveWasmModule { request } => {
                 let engines = context
                     .workflow_engines

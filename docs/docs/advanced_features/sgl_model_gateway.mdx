@@ -1626,6 +1626,8 @@ wasm-tools component new \
 
 ### Deploying Modules
 
+WASM support is a build-time feature. Build the router with `--features wasm` (`maturin build --release --features wasm` in `bindings/python`, or `cargo build --release --features wasm`); other builds refuse `--enable-wasm` at startup.
+
 ```bash Command
 # Enable WASM support
 python -m sglang_router.launch_router \
