@@ -1,7 +1,7 @@
 # Confidential changes to this fork
 
 This file lists every change made to confidential-sglang for the
-confidential-inference images, and why. Newest first. Detailed provenance
+confidential-inference images, and why. Entries are appended, oldest first. Detailed provenance
 (source commits, SHA-256 of each moved file, policy reviews) is in the notes
 it links to.
 
