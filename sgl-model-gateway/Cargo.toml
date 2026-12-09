@@ -53,6 +53,9 @@ bytes = "1.8.0"
 http-body = "1.0"
 http-body-util = "0.1"
 rand = "0.9.2"
+# Clients that call use_rustls_tls() take the installed aws-lc-rs provider; the others
+# (no CA or client certificate) use native-tls, which the vendored-openssl wheel links
+# to OpenSSL 3.6, so they also offer X25519MLKEM768 first (see confidential/router/CHANGES.md).
 reqwest = { version = "0.12.8", features = ["stream", "blocking", "json", "rustls-tls"], default-features = false }
 futures-util = "0.3"
 futures = "0.3"

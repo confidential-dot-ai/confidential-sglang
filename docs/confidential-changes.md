@@ -1,7 +1,7 @@
 # Confidential changes to this fork
 
 This file lists every change made to confidential-sglang for the
-confidential-inference images, and why. Newest first. Detailed provenance
+confidential-inference images, and why. Entries are appended, oldest first. Detailed provenance
 (source commits, SHA-256 of each moved file, policy reviews) is in the notes
 it links to.
 
@@ -688,6 +688,16 @@ name; the DSV4.1 launcher watches its marker path):
   fails the pair), `test_pair_progress.py` (a second prefill's progress file
   follows the first's ranks; fails without the change).
 
+## Router TLS prefers X25519MLKEM768 (2026-12-03)
+
+- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
+  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
+  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
+  `confidential/router/CHANGES.md`.
+- In the pinned recipes only the `--service-discovery` Kubernetes API link
+  uses TLS: discovery registers workers as `http://<pod IP>:<port>`. ring
+  stays linked through other crates but is no longer the installed provider.
+
 ## Router: service discovery without a kubeconfig (2026-12-07)
 
 - `sgl-model-gateway/src/service_discovery.rs`: the discovery client is built
@@ -696,10 +706,3 @@ name; the DSV4.1 launcher watches its marker path):
   with `--service-discovery` needs all four, so confidential-inference must
   set them in its chart before it pins a record with this router. Details and
   tests: `confidential/router/README.md`, "Kubernetes client".
-
-## Router TLS prefers X25519MLKEM768 (2026-12-03)
-
-- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
-  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
-  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
-  `confidential/router/CHANGES.md`.
