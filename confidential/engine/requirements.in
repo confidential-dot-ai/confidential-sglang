@@ -133,7 +133,7 @@ pandas==3.0.6
 parso==0.8.7
 partial-json-parser==0.2.1.1.post7
 pexpect==4.9.0
-pillow==12.3.0
+pillow==13.0.0
 prometheus-client==0.26.0
 prompt-toolkit==3.0.53
 propcache==0.5.4
