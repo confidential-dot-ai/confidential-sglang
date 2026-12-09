@@ -718,3 +718,8 @@ name; the DSV4.1 launcher watches its marker path):
   the Triton Lanczos kernel and dynamo-multimodal reproduce Pillow 12.x.
 - Tests: `test_deepseek_v41_image_processing.py` (fails under Pillow 13
   without the change).
+- The bump is safe because every engine image path resizes in Pillow 12.3's
+  order in code: DSV4.1's PIL path through `resize_bicubic`, the Rust
+  (`resize_passes`) and GPU (`materialize_image_gpu`) paths width first. A
+  new processor that calls PIL's resize directly must be checked against
+  Pillow 13 first.
