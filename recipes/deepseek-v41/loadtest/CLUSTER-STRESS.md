@@ -254,8 +254,12 @@ key's 429s are counted as load.
   t_n2`. DSpark serves `min_p` and logprobs; against an older engine (it
   refused both), or a gateway whose recipe still declares them unsupported,
   pass them in `--unsupported-params`. A listed parameter's case then requires a clean
-  client error, and the soak and fault mixes leave min_p out instead of
-  failing on it.
+  client error, and the func, soak, overload and fault mixes all leave those
+  parameters out of their sampling instead of failing on them. Set
+  `--unsupported-params` for the whole run, not only func: the soak, overload and
+  fault mixes draw from the same sampler set (which includes `min_p`), so without
+  it a load-bearing phase sends a rejected parameter and the clean 4xx is counted
+  as a failed request.
 - **Errors inside a stream.** A streamed request refused after the 200 header
   arrives as an error event in the stream. Every tool here counts that, and a
   stream that ends without `[DONE]`, as a failed request.
