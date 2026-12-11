@@ -184,7 +184,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [engine, router]
+        image: [engine, engine-cpu, router]
         pass: [1, 2]
     env:
       TMPDIR: /mnt/tmp
@@ -343,7 +343,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [engine, router]
+        image: [engine, engine-cpu, router]
     steps:
       - name: download digests
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -375,7 +375,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        image: [engine, router]
+        image: [engine, engine-cpu, router]
     env:
       TMPDIR: /mnt/tmp
     steps:
@@ -476,6 +476,7 @@ jobs:
             --run-repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --workflow "$WORKFLOW" \
             --image "$(cat /tmp/published/engine.published)" \
+            --image "$(cat /tmp/published/engine-cpu.published)" \
             --image "$(cat /tmp/published/router.published)" \
             --output "dist/images-$SHORT.json"
           python3 -I confidential/ci/release_record.py check "dist/images-$SHORT.json" --commit "$COMMIT"

@@ -41,7 +41,7 @@ from pathlib import Path
 SCHEMA = "confidential.ai/confidential-sglang-images/v1"
 REPOSITORY = "https://github.com/confidential-dot-ai/confidential-sglang"
 REGISTRY = "ghcr.io/confidential-dot-ai/confidential-sglang/"
-NAMES = ("engine", "router")
+NAMES = ("engine", "engine-cpu", "router")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -85,7 +85,7 @@ def check(record: dict, commit: str | None = None) -> dict:
 
 
 def parse_image(value: str) -> dict:
-    match = re.fullmatch(r"([a-z]+)=([^@,]+)@(sha256:[0-9a-f]{64}),(sha256:[0-9a-f]{64}),(sha256:[0-9a-f]{64})", value)
+    match = re.fullmatch(r"([a-z][a-z0-9-]*)=([^@,]+)@(sha256:[0-9a-f]{64}),(sha256:[0-9a-f]{64}),(sha256:[0-9a-f]{64})", value)
     if not match:
         raise argparse.ArgumentTypeError(f"--image {value!r}: NAME=IMAGE@DIGEST,BUILD1,BUILD2")
     name, image, digest, one, two = match.groups()
