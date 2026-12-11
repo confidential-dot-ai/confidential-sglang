@@ -2371,9 +2371,6 @@ class SchedulerPPMixin:
                     last_rank_comm_queue.append(
                         (ready_event, PPProxyTensors(tensor_dict))
                     )
-        # Scheduling the next microbatch (a chunked request's next chunk) frees and
-        # remaps pool entries this forward has not read yet; see _apply_war_barrier.
-        self._apply_war_barrier()
         return result, event
 
     def _pp_check_batch_layout(

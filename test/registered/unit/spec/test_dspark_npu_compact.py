@@ -514,6 +514,7 @@ class TestNpuCompactExecution(CustomTestCase):
                 seq_lens_cpu=prefix.clone(),
                 seq_lens_sum=int(prefix.sum()),
                 req_pool_indices=torch.tensor([2, 0]),
+                deferred_resolve_seq_lens_cpu=None,
             )
             original_cpu = batch.seq_lens_cpu
             with (

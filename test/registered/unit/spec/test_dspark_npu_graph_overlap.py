@@ -14,6 +14,7 @@ from sglang.srt.managers.overlap_utils import (
     ConfidenceRelay,
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
@@ -53,9 +54,14 @@ def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader():
         forward_mode=ForwardMode.DECODE,
         seq_lens_cpu=torch.tensor([7]),
         seq_lens_sum=7,
+        deferred_resolve_seq_lens_cpu=None,
+        spec_algorithm=SpeculativeAlgorithm.DSPARK,
     )
+    # DSpark verify builds its batch with init_dspark_target_verify (confidential-sglang).
+    init = Mock(return_value=forward_batch)
     with (
-        patch.object(ForwardBatch, "init_new", return_value=forward_batch) as init,
+        patch.object(ForwardBatch, "init_new", init),
+        patch.object(ForwardBatch, "init_dspark_target_verify", init),
         patch.object(dflash_info, "_is_npu", True),
         patch.object(dspark_verify, "_is_npu", True),
         patch.object(dsv4_common_hooks, "maybe_build_dsv4_verify_bundle"),
@@ -128,7 +134,9 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
     executor.verify_num_draft_tokens = 8
     executor._forward_prepared_verify = Mock(return_value="launched")
     prefix = torch.tensor([7, 15])
-    batch = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)
+    batch = SimpleNamespace(
+        seq_lens_cpu=prefix, seq_lens_sum=22, deferred_resolve_seq_lens_cpu=None
+    )
     layout = RaggedVerifyLayout.from_verify_lens_device(
         verify_lens=torch.tensor([2, 4]), graph_num_tokens=8
     )
