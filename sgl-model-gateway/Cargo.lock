@@ -6206,6 +6206,7 @@ dependencies = [
  "data-connector",
  "futures",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
