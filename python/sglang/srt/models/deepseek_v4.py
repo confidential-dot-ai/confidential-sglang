@@ -221,6 +221,7 @@ from sglang.srt.disaggregation.ced_boundary import (
     CedBoundaryInjection,
     ced_boundary_enabled,
     fill_ced_boundary_for_forward,
+    replays_from_ced_boundary,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -4499,7 +4500,7 @@ class DeepseekV4Model(nn.Module):
         # from prefill's state, so the encoder (and its Engram) does not run.
         boundary = forward_batch.ced_boundary if ced_boundary_enabled() else None
         injection = boundary if isinstance(boundary, CedBoundaryInjection) else None
-        replay_from_boundary = injection is not None and not injection.check
+        replay_from_boundary = replays_from_ced_boundary(boundary)
         hash_ids = deepseek_v4_engram_forward_hash_ids(
             hasher=self.engram_hasher,
             prefetcher=getattr(self, "engram_prefetcher", None),
@@ -5602,6 +5603,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             and not forward_batch.forward_mode.is_target_verify()
             and forward_batch.mm_inputs is not None
             and any(x is not None for x in forward_batch.mm_inputs)
+            # A boundary replay replaces every embedding row with prefill's state,
+            # so the vision encoder's output would be discarded unread.
+            and not replays_from_ced_boundary(forward_batch.ced_boundary)
         ):
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")

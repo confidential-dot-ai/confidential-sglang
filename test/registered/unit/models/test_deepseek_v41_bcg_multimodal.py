@@ -20,6 +20,62 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestDeepseekV41BCGMultimodal(CustomTestCase):
+    def test_ced_boundary_replay_skips_the_vision_encoder(self):
+        """A decode tail replay from prefill's boundary state discards its input
+        embeddings, so it must not rerun the vision encoder on the images; it
+        still maps image hash ids for Engram and routing."""
+        from sglang.srt.disaggregation.ced_boundary import CedBoundaryInjection
+        from sglang.srt.environ import envs
+
+        def prepare(ced_boundary, handoff=True):
+            encoded = []
+            model = SimpleNamespace(
+                vision=object(),
+                has_vision_tokens=True,
+                config=SimpleNamespace(image_token_id=42),
+                _prepare_mm_embeddings=lambda ids, batch: (
+                    encoded.append(ids) or torch.ones(ids.shape[0], 8)
+                ),
+            )
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                mm_inputs=[object()],
+                ced_boundary=ced_boundary,
+            )
+            ids = torch.tensor([7, dsv4.MM_PAD_SHIFT_VALUE + 3, 9])
+            with (
+                envs.SGLANG_OPT_DSV41_CED_SPLIT.override(handoff),
+                envs.SGLANG_OPT_DSV41_CED_BOUNDARY_HANDOFF.override(handoff),
+            ):
+                mapped, embeds = (
+                    dsv4.DeepseekV4ForCausalLM.prepare_language_model_inputs(
+                        model, ids, batch
+                    )
+                )
+            return len(encoded), mapped, embeds
+
+        def injection(check=False):
+            return CedBoundaryInjection(
+                residual=torch.zeros(3, 2, 8, dtype=torch.bfloat16),
+                pre=None,
+                check=check,
+            )
+
+        encoded, mapped, embeds = prepare(injection())
+        self.assertEqual(encoded, 0)
+        self.assertIsNone(embeds)
+        torch.testing.assert_close(mapped, torch.tensor([7, 42, 9]))
+        # The boundary check reruns the encoder to compare; no injection, or the
+        # handoff off, replays the encoder from the embeddings.
+        for boundary, handoff in (
+            (injection(check=True), True),
+            (None, True),
+            (injection(), False),
+        ):
+            encoded, _, embeds = prepare(boundary, handoff)
+            self.assertEqual(encoded, 1)
+            self.assertIsNotNone(embeds)
+
     def test_replay_uses_prepared_image_ids_without_mutating_scheduler_ids(self):
         for keyword in (False, True):
             with self.subTest(keyword=keyword):

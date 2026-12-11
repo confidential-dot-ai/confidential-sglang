@@ -93,3 +93,29 @@ def test_ced_decode_promotes_requests_whose_grammar_compiled():
             s, SimpleNamespace(is_empty=lambda: True)
         )
     assert queued == [req]
+
+
+def test_tail_batches_never_mix_short_and_full_window_prompts():
+    """A late-layer graph holds exactly one SWA window of rows per request: one
+    prompt shorter than the window in a tail batch sends the whole batch eager."""
+    from sglang.srt.disaggregation.decode import ced_tail_pick
+
+    lens = [20, 500, 30, 128, 127, 4000, 64]
+    assert ced_tail_pick(lens, window=128, graph_reqs=4, max_reqs=16) == [0, 2, 4, 6]
+    assert ced_tail_pick(lens[1:], window=128, graph_reqs=4, max_reqs=16) == [0, 2, 4]
+
+
+def test_full_window_tails_keep_the_graph_size_and_short_tails_fill_the_cap():
+    from sglang.srt.disaggregation.decode import ced_tail_pick
+
+    assert ced_tail_pick([200] * 10, window=128, graph_reqs=4, max_reqs=16) == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    assert ced_tail_pick([10] * 20, window=128, graph_reqs=4, max_reqs=16) == list(
+        range(16)
+    )
+    # Free decode slots (max_reqs) bound both kinds.
+    assert ced_tail_pick([200] * 10, window=128, graph_reqs=4, max_reqs=2) == [0, 1]
