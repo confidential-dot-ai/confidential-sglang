@@ -696,3 +696,30 @@ name; the DSV4.1 launcher watches its marker path):
   with `--service-discovery` needs all four, so confidential-inference must
   set them in its chart before it pins a record with this router. Details and
   tests: `confidential/router/README.md`, "Kubernetes client".
+
+## Router TLS prefers X25519MLKEM768 (2026-12-03)
+
+- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
+  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
+  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
+  `confidential/router/CHANGES.md`.
+
+## Pillow 13.0.0 in the engine image (2026-12-07)
+
+- `confidential/engine/requirements.in`: pillow 12.3.0 to 13.0.0
+  ([vulnwatch#892](https://github.com/confidential-dot-ai/vulnwatch/issues/892)).
+  `confidential/ci/test-requirements.in` follows.
+- `python/sglang/srt/multimodal/deepseek_v41_image_processing.py`
+  `patchify_image`: the PIL path resizes in two bicubic passes in Pillow
+  12.3's order (`resize_bicubic`), so its patches match Pillow 12.3 and the
+  Rust and GPU backends. Pillow 13 resizes height first when the height
+  shrinks more than twice as much as the width.
+- `python/pyproject*.toml` keep `pillow<13`: sglang-mm, the DSV4.1 GPU path,
+  the Triton Lanczos kernel and dynamo-multimodal reproduce Pillow 12.x.
+- Tests: `test_deepseek_v41_image_processing.py` (fails under Pillow 13
+  without the change).
+- The bump is safe because every engine image path resizes in Pillow 12.3's
+  order in code: DSV4.1's PIL path through `resize_bicubic`, the Rust
+  (`resize_passes`) and GPU (`materialize_image_gpu`) paths width first. A
+  new processor that calls PIL's resize directly must be checked against
+  Pillow 13 first.

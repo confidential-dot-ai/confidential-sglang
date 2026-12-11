@@ -245,6 +245,9 @@ class PythonPath:
         publish(
             ServerArgs(
                 model_path=str(model_dir),
+                device="cpu",
+                mamba_radix_cache_strategy="no_buffer",
+                disable_overlap_schedule=True,
                 model_impl="sglang",
                 device="cpu",
                 mm_feature_transport="cpu",

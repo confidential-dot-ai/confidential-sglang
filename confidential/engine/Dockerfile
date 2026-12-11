@@ -29,7 +29,7 @@
 # the chart (or `docker run --entrypoint`) names every command.
 
 FROM ghcr.io/astral-sh/uv@sha256:265d074d08ed8080bc578087ca68a8e94611f9c7be671d40e18b3d3b1ad0dad4 AS uv
-FROM nvcr.io/nvidia/k8s/dcgm-exporter@sha256:148b0c025e5f2850256816fa33754fbf4733b7a086697a95613fc0ba3db5b003 AS dcgm-exporter
+FROM nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85cec88759cd5c71565db2dc9b77588ab3a43981bdc87ac5258589bdee1ed AS dcgm-exporter
 
 # The router wheel of this checkout's sgl-model-gateway: the same stage as
 # confidential/router/Dockerfile (keep the two identical).
@@ -74,7 +74,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # ibverbs/mlx5, libnl, numa and curl even for intra-node NVLink; FFmpeg 6.1
 # keeps torchcodec's import quiet; the OpenSSL headers serve the HiCache hash
 # extension's JIT build; git serves setuptools-scm.
-RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261104T000000Z %s main universe\n' \
+RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261206T000000Z %s main universe\n' \
         noble noble-updates noble-security > /tmp/snapshot.list \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
         -o Acquire::Check-Valid-Until=false update \
@@ -90,7 +90,7 @@ RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261104T000000Z %s main univ
         /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache \
         /var/cache/fontconfig
 
-COPY --from=uv /uv /usr/local/bin/uv
+# uv installs at build time only: every RUN that calls it bind-mounts it.
 # No bytecode from installs: a .pyc records its source's mtime, and the runtime
 # user cannot write the root-owned environment.
 ENV VIRTUAL_ENV=/opt/dsv41 \
@@ -110,6 +110,7 @@ ENV PATH=/opt/dsv41/bin:${PATH}
 # on B200, enough for a liveness probe or a 90 s watchdog to kill the worker).
 # The build fails unless both providers ship sampling.so.
 RUN --mount=type=bind,source=confidential/engine/requirements.lock,target=/inputs/requirements.lock,readonly \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
     uv venv --python /usr/bin/python3.12 /opt/dsv41 \
     && uv pip install --no-deps --require-hashes -r /inputs/requirements.lock \
     && site=/opt/dsv41/lib/python3.12/site-packages \
@@ -133,6 +134,7 @@ ARG SOURCE_DATE_EPOCH
 # The router this checkout builds (sglang_router): the DeepSeek-V4.1 launcher
 # runs it inside the pod for a PD pair, and its preflight imports it.
 RUN --mount=type=bind,from=router-wheel,source=/out,target=/run-router,readonly \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
     uv pip install --no-deps /run-router/sglang_router-*.whl \
     && dist=$(echo /opt/dsv41/lib/python3.12/site-packages/sglang_router-*.dist-info) \
     && rm "$dist/uv_cache.json" \
@@ -141,28 +143,34 @@ RUN --mount=type=bind,from=router-wheel,source=/out,target=/run-router,readonly 
     && python -I -B -c 'import sglang_router.sglang_router_rs'
 
 # DCGM exporter with its embedded host engine, as confidential-inference's
-# images installed it.
+# images installed it. libdcgm finds its modules next to itself ($ORIGIN) and
+# error_thresholds.yaml under ../share; its host engine does not start without
+# that file.
 RUN --mount=type=bind,from=dcgm-exporter,source=/,target=/run-dcgm,readonly \
     --mount=type=bind,source=confidential/helpers/dcgm-counters.csv,target=/run-src/dcgm-counters.csv,readonly \
     install -D -m 0555 /run-dcgm/usr/bin/dcgm-exporter /usr/local/bin/dcgm-exporter \
-    && install -d -m 0755 /opt/dcgm/lib \
-    && cp -a /run-dcgm/usr/lib/x86_64-linux-gnu/libdcgm* /run-dcgm/usr/lib/x86_64-linux-gnu/libnvperf_* /opt/dcgm/lib/ \
+    && install -d -m 0755 /opt/dcgm/lib /opt/dcgm/share \
+    && cp -a /run-dcgm/usr/lib/x86_64-linux-gnu/libdcgm* /run-dcgm/usr/lib/x86_64-linux-gnu/libnvperf_* \
+        /run-dcgm/usr/libexec/datacenter-gpu-manager-4/libdcgmmodule* /opt/dcgm/lib/ \
+    && cp -a /run-dcgm/usr/share/datacenter-gpu-manager-4 /opt/dcgm/share/ \
     && cp -a /run-dcgm/licenses /opt/dcgm/licenses \
     && install -D -m 0644 /run-src/dcgm-counters.csv /etc/dcgm-exporter/counters.csv
 
 # This checkout's SGLang, editable at /opt/sglang/python (workers and the
 # launcher import it from there). No .git reaches the build, so the version is
-# fixed. uv_cache.json holds the build-time ctime of pyproject.toml (uv's
-# reinstall check, never used in the image): it leaves the dist-info and its
-# RECORD line.
+# fixed: the 0.5.24.devN that upstream's setuptools-scm gives the merged
+# upstream main (past v0.5.23); an upstream merge may move it. uv_cache.json
+# holds the build-time ctime of pyproject.toml (uv's reinstall check, never
+# used in the image): it leaves the dist-info and its RECORD line.
 WORKDIR /opt/sglang
 COPY python /opt/sglang/python
 RUN --mount=type=bind,source=confidential/helpers,target=/run-src/helpers,readonly \
-    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 SGLANG_BUILD_RUST_EXTS=none \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv,readonly \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.5.24.dev0 SGLANG_BUILD_RUST_EXTS=none \
         uv pip install --no-deps --no-build-isolation -e /opt/sglang/python \
-    && dist=/opt/dsv41/lib/python3.12/site-packages/sglang-0.0.0.dev0.dist-info \
+    && dist=$(echo /opt/dsv41/lib/python3.12/site-packages/sglang-*.dist-info) \
     && rm "$dist/uv_cache.json" \
-    && sed -i '/^sglang-0\.0\.0\.dev0\.dist-info\/uv_cache\.json,/d' "$dist/RECORD" \
+    && sed -i '/^sglang-[^/]*\.dist-info\/uv_cache\.json,/d' "$dist/RECORD" \
     && ! grep -q uv_cache "$dist/RECORD" \
     && python -I -B /run-src/helpers/harden_http.py --root /opt/sglang/python/sglang --variant pd \
     && python -I -B /run-src/helpers/harden_media.py --root /opt/sglang/python/sglang \
@@ -232,7 +240,7 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.base.name="docker.io/nvidia/cuda"
 LABEL org.opencontainers.image.base.digest="sha256:7d56ebe2b7cd864a60dca3c8b2d0a39f8fc110417e8253e32505c3387f59119c"
 LABEL ai.confidential.build.source-date-epoch="${SOURCE_DATE_EPOCH}"
-LABEL ai.confidential.ubuntu.snapshot="20261104T000000Z"
+LABEL ai.confidential.ubuntu.snapshot="20261206T000000Z"
 ENV CI_DIAGNOSTIC_SOURCE_REVISION=${SOURCE_REVISION} \
     HOME=/tmp
 USER 1001:1001

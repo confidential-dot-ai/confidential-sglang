@@ -36,6 +36,7 @@ for f in /usr/local/bin/pair_diagnostics.py /usr/local/bin/private_log_sink.py \
 done
 command -v curl >/dev/null
 command -v python3 >/dev/null
+if command -v uv >/dev/null; then echo "uv is in the image (build time only)" >&2; exit 1; fi
 test "$(readlink -f "$(command -v python3)")" = "$(readlink -f /opt/dsv41/bin/python)" \
   || { echo "python3 on PATH is not /opt/dsv41/bin/python" >&2; exit 1; }
 
@@ -47,6 +48,20 @@ for f in /opt/sglang/recipes/deepseek-v41/launcher/launch.py \
          /opt/sglang/recipes/qwen35-0.8b/container/model-manifest.json; do
   test -r "$f" || { echo "missing recipe file $f" >&2; exit 1; }
 done
+
+# DCGM: the host engine stops at init without error_thresholds.yaml (a regular
+# file), and loads its modules by soname from /opt/dcgm/lib.
+f=/opt/dcgm/share/datacenter-gpu-manager-4/error_thresholds.yaml
+{ test -f "$f" && test ! -L "$f"; } || { echo "missing DCGM file $f" >&2; exit 1; }
+LD_LIBRARY_PATH=/opt/dcgm/lib python3 -I -B -c "
+import ctypes, glob, os
+names = sorted(os.path.basename(p) for p in glob.glob(\"/opt/dcgm/lib/libdcgmmodule*.so.4\"))
+assert len(names) >= 8, names
+for name in [\"libdcgm.so.4\", *names]: ctypes.CDLL(name)
+print(\"dcgm modules:\", *names)
+"
+# The exporter refuses to start on a field it will not export.
+/usr/local/bin/dcgm-exporter config validate -- --collectors=/etc/dcgm-exporter/counters.csv >/dev/null
 
 /usr/local/bin/wait-for-model --help >/dev/null
 /usr/local/bin/fetch-model --help >/dev/null
@@ -112,6 +127,12 @@ print("C helpers: cuda_load_shim")
 import sys
 sys.path.insert(0, "/opt/confidential-inference/sglang-simulator/src")
 assert importlib.util.find_spec("sglang_simulator.simulation.sglang.launch_server")
+
+# The upstream base version, not the setuptools-scm fallback 0.0.0.dev0.
+import sglang
+from importlib.metadata import version
+assert version("sglang") == sglang.__version__ != "0.0.0.dev0", (version("sglang"), sglang.__version__)
+print("sglang", sglang.__version__)
 
 print("source:", json.load(open("/opt/sglang/SOURCE_RECORD.json")))
 PY

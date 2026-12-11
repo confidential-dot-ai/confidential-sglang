@@ -36,9 +36,9 @@ uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no
 | Input | Pin |
 | --- | --- |
 | CUDA base | `docker.io/nvidia/cuda@sha256:7d56eb...` (13.0.3-devel-ubuntu24.04, amd64) |
-| Ubuntu packages | `snapshot.ubuntu.com` `20261104T000000Z` |
-| uv | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
-| DCGM exporter | `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:148b0c...` (4.8.4) |
+| Ubuntu packages | `snapshot.ubuntu.com` `20261206T000000Z` |
+| uv (build time only, bind-mounted) | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
+| DCGM exporter | `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85c...` (4.10.0, DCGM 4.8.0) |
 | Python | `requirements.lock`: every PyPI file hash; FlashInfer kernels by URL and SHA-256 (`flashinfer-wheels.txt`) |
 | Router wheel | Rust base by digest, `cargo --locked` (`sgl-model-gateway/Cargo.lock`) |
 | Build | BuildKit by digest, `SOURCE_DATE_EPOCH` = commit time, `rewrite-timestamp=true`, no provenance or SBOM |
@@ -49,4 +49,8 @@ Change a Python pin in `requirements.in`, then run `lock.sh`.
 
 `check-image.sh IMAGE` runs the image as the chart does (uid 1001, read-only
 root, no network) and checks the routes, files, helpers, FlashInfer kernels,
-layouts and permissions. CI runs it on build #1 before publishing.
+layouts and permissions. It also checks that uv is not in the image, that the
+DCGM modules in `/opt/dcgm/lib` load and `error_thresholds.yaml` is present,
+that `dcgm-exporter config validate` accepts the shipped counters, and that
+the sglang version is the upstream one, not `0.0.0.dev0`. CI runs it on build
+#1 before publishing.

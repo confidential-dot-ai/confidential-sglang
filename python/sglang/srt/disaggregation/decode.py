@@ -195,6 +195,29 @@ logger = logging.getLogger(__name__)
 
 _CED_TAIL_MAX_REQS = 16
 
+
+def ced_tail_pick(
+    prompt_lens: Sequence[int], *, window: Optional[int], graph_reqs: int, max_reqs: int
+) -> List[int]:
+    """Queue indices of the next tail replay's requests, in queue order.
+
+    A late-layer graph holds exactly `window` rows per request, so one prompt
+    shorter than the window runs its batch eagerly. The queue head picks the
+    kind: full-window prompts up to `graph_reqs`, or short prompts up to
+    `max_reqs`, whose eager replay costs about the same for 1 or 16 of them.
+    """
+    if not prompt_lens:
+        return []
+
+    def full(n: int) -> bool:
+        return not window or n >= window
+
+    head_full = full(prompt_lens[0])
+    cap = min(graph_reqs, max_reqs) if head_full else max_reqs
+    picked = [i for i, n in enumerate(prompt_lens) if full(n) == head_full]
+    return picked[:cap]
+
+
 _is_npu = is_npu()
 
 if TYPE_CHECKING:
@@ -4566,8 +4589,14 @@ class SchedulerDisaggregationDecodeMixin:
         if target > 1:
             if self._defer_ced_tail_batch(running_batch, min(target, free_slots)):
                 return None
-            num_reqs = min(num_reqs, target)
-        reqs = list(self.waiting_queue)[:num_reqs]
+        waiting = list(self.waiting_queue)
+        picked = ced_tail_pick(
+            [len(req.origin_input_ids) for req in waiting],
+            window=self.sliding_window_size,
+            graph_reqs=target if target > 1 else num_reqs,
+            max_reqs=num_reqs,
+        )
+        reqs = [waiting[i] for i in picked]
         # The tail replay is these requests' launched prefill: they leave the
         # waiting queue for prefill_launched_reqs until the tail merge.
         move(reqs, self.prefill_launched_reqs)
