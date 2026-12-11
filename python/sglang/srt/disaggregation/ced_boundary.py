@@ -326,6 +326,16 @@ class CedBoundaryInjection(msgspec.Struct, frozen=True):
     check: bool = False
 
 
+def replays_from_ced_boundary(ced_boundary: Optional[object]) -> bool:
+    """Whether a forward's tail replay starts at the late layers from prefill's
+    handed-off state: its encoder, and the input embeddings it would read, do not run."""
+    return (
+        ced_boundary_enabled()
+        and isinstance(ced_boundary, CedBoundaryInjection)
+        and not ced_boundary.check
+    )
+
+
 def build_ced_boundary_injection(
     *, reqs: List["Req"], device: torch.device
 ) -> Optional[CedBoundaryInjection]:
