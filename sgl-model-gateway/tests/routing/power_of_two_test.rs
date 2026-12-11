@@ -16,7 +16,9 @@ use serde_json::json;
 use smg::config::RouterConfig;
 use tower::ServiceExt;
 
-use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
+use crate::common::{
+    mock_worker::set_fail_status_code, AppTestContext, TestRouterConfig, TestWorkerConfig,
+};
 
 #[cfg(test)]
 mod power_of_two_tests {
@@ -155,10 +157,13 @@ mod power_of_two_tests {
             .circuit_breaker_config(circuit_breaker)
             .build_unchecked();
 
+        // A down worker answers 502 (a transport fault the router retries onto
+        // the healthy worker). An answered 500 is not retried across workers.
+        set_fail_status_code(19604, 502);
         let ctx = AppTestContext::new_with_config(
             config,
             vec![
-                TestWorkerConfig::flaky(19604, 1.0), // Always fails
+                TestWorkerConfig::flaky(19604, 1.0), // Down (502)
                 TestWorkerConfig::healthy(19605),    // Always succeeds
             ],
         )
