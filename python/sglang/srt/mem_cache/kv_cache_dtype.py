@@ -9,6 +9,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -36,31 +37,87 @@ _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
 }
 
 
+# FA4 on SM90 reads an fp8 e4m3 KV cache with unquantized (fp16/bf16) Q, casting
+# K/V in-kernel, but only at these head dims (flash_attn.cute interface rejects others).
+FA4_SM90_FP8_KV_HEAD_DIMS = (256, 512)
+
+
+def current_device_index() -> int:
+    """The worker's own CUDA device, which set_device selected before KV cache and
+    attention backend init. get_device_capability() alone reads GPU 0, and with
+    --base-gpu-id that GPU can be a different architecture."""
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
+
+
+def fa4_casts_fp8_kv(
+    *,
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str,
+    use_mla: bool,
+    device_capability: tuple,
+) -> bool:
+    """Whether FA4 reads this KV cache with unquantized Q, casting K/V in-kernel.
+
+    SM90 fp8 e4m3 only (MXFP8 has its own block-scaled path). MHA only: absorbed
+    MLA passes qv, which that kernel path does not take. The kernel also needs a
+    head_dim in FA4_SM90_FP8_KV_HEAD_DIMS; callers check that against their layers.
+    """
+    return (
+        device_capability[0] == 9
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_cache_dtype_str != "mxfp8"
+        and not use_mla
+    )
+
+
+def _fa4_draft_reads_kv_dtype(
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str,
+    draft_model_config: Optional["ModelConfig"],
+) -> bool:
+    """Whether an fa4 draft runner of this config can read this quantized KV cache."""
+    if _is_hip or draft_model_config is None:
+        return False
+    from sglang.srt.configs.model_config import AttentionArch
+
+    if getattr(draft_model_config, "head_dim", None) not in FA4_SM90_FP8_KV_HEAD_DIMS:
+        return False
+    is_mla = getattr(draft_model_config, "attention_arch", None) == AttentionArch.MLA
+    return fa4_casts_fp8_kv(
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype_str=kv_cache_dtype_str,
+        use_mla=is_mla,
+        device_capability=get_device_capability(current_device_index()),
+    )
+
+
 def dflash_draft_kv_cache_dtype(
     *,
     kv_cache_dtype: torch.dtype,
     model_dtype: torch.dtype,
     speculative_draft_attention_backend: Optional[str],
+    kv_cache_dtype_str: Optional[str] = None,
+    draft_model_config: Optional["ModelConfig"] = None,
     kv_cache_is_fp4: Optional[bool] = None,
 ) -> torch.dtype:
     """The KV dtype a DFLASH-family draft pool actually uses.
 
-    Single source of truth for the draft-dtype override, shared between
-    configure_kv_cache_dtype (pool allocation on the draft worker) and
-    DefaultPoolConfigurator (target-side sizing that budgets for the draft
-    pool): fa4 draft attention needs K.dtype == Q.dtype, and FP4 target KV was
-    never validated for any draft backend, so both force the draft pool back
-    to the compute dtype.
+    fa4 draft attention needs K.dtype == Q.dtype except where FA4 casts the
+    cache in-kernel (fa4_casts_fp8_kv); FP4 target KV was never validated for
+    any draft backend, so both force the draft pool back to the compute dtype.
     """
+    if kv_cache_dtype == model_dtype:
+        return kv_cache_dtype
     if kv_cache_is_fp4 is None:
         kv_cache_is_fp4 = (
             hasattr(torch, "float4_e2m1fn_x2")
             and kv_cache_dtype == torch.float4_e2m1fn_x2
         )
-    needs_draft_dtype_override = (
-        speculative_draft_attention_backend == "fa4" or kv_cache_is_fp4
-    )
-    if needs_draft_dtype_override and kv_cache_dtype != model_dtype:
+    if kv_cache_is_fp4:
+        return model_dtype
+    if speculative_draft_attention_backend == "fa4" and not _fa4_draft_reads_kv_dtype(
+        kv_cache_dtype, kv_cache_dtype_str, draft_model_config
+    ):
         return model_dtype
     return kv_cache_dtype
 
@@ -77,7 +134,7 @@ def configure_kv_cache_dtype(
     quant_config: Optional["QuantizationConfig"],
     model_dtype: torch.dtype,
     is_draft_worker: bool,
-    is_dflash_family: bool,
+    is_dflash: bool,
     speculative_draft_attention_backend: str,
     speculative_draft_kv_cache_dtype: Optional[str] = None,
     model_config: Optional["ModelConfig"] = None,
@@ -139,18 +196,18 @@ def configure_kv_cache_dtype(
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {server_args_kv_cache_dtype}.")
 
-    # DFLASH: fa4 draft attention can't read the target's fp8 KV (needs K.dtype == Q.dtype),
-    # so give the fa4 draft its own compute-dtype KV. fp8-capable backends keep the target
-    # dtype. FP4 (fp4_e2m1) draft KV was never validated for ANY draft backend -- FlashInfer's
-    # own paged-prefill wrapper enforces k.dtype == kv_data_type at plan/run time, and the
-    # draft model's own K/V arrive in model_dtype (bf16, not FP4), so every draft backend
-    # needs its own compute-dtype KV when the target's KV cache is FP4, not just fa4.
-    # Policy lives in dflash_draft_kv_cache_dtype (shared with pool sizing).
-    if is_draft_worker and is_dflash_family:
+    # DFLASH: fa4 draft attention needs K.dtype == Q.dtype except where FA4 casts the
+    # cache in-kernel (fa4_casts_fp8_kv, the predicate FlashAttentionBackend runs on).
+    # FlashInfer's paged prefill enforces k.dtype == kv_data_type and the draft's own
+    # K/V arrive in model_dtype, so an FP4 target KV needs a compute-dtype draft pool
+    # for every draft backend. Policy lives in dflash_draft_kv_cache_dtype.
+    if is_draft_worker and is_dflash:
         draft_kv_dtype = dflash_draft_kv_cache_dtype(
             kv_cache_dtype=kv_cache_dtype,
             model_dtype=model_dtype,
             speculative_draft_attention_backend=speculative_draft_attention_backend,
+            kv_cache_dtype_str=kv_cache_dtype_str,
+            draft_model_config=model_config,
         )
         if draft_kv_dtype != kv_cache_dtype:
             logger.info(

@@ -39,7 +39,7 @@ def resolve_dflash_draft_cell_size(
             quant_config=None,
             model_dtype=draft_model_config.dtype,
             is_draft_worker=True,
-            is_dflash_family=True,
+            is_dflash=True,
             speculative_draft_attention_backend=(
                 resolve_draft_worker_attention_backend(algo_label=algo_label)
             ),

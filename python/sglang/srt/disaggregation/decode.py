@@ -25,7 +25,6 @@ import hashlib
 import logging
 import random
 import time
-from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
@@ -111,6 +110,7 @@ from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
     kv_private_window_tokens,
@@ -4392,7 +4392,6 @@ class SchedulerDisaggregationDecodeMixin:
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
-        self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
@@ -4407,9 +4406,9 @@ class SchedulerDisaggregationDecodeMixin:
             return no_span
 
         def pop_and_process():
-            tmp_batch, tmp_result = self.result_queue.popleft()
-            with span("process_result", tmp_batch.forward_iter):
-                self.process_batch_result(tmp_batch, tmp_result)
+            step = self.inflight_steps.popleft()
+            with span("process_result", step.batch.forward_iter):
+                self.process_batch_result(step.batch, step.result)
 
         fail_hook = ced_pair_stop.DecodeFailHook(tp_rank=get_parallel().tp_rank)
         while True:
@@ -4459,7 +4458,7 @@ class SchedulerDisaggregationDecodeMixin:
                     self._preallocate_new_requests()
                 with span("queue_result", batch.forward_iter):
                     self._apply_war_barrier()
-                    self.result_queue.append((batch.copy(), batch_result))
+                    self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 if prealloc_deferred:
                     self._preallocate_new_requests()
@@ -4828,7 +4827,9 @@ class SchedulerDisaggregationDecodeMixin:
 
         if self.enable_priority_scheduling:
             self.waiting_queue.reorder(
-                self.policy.calc_priority(self.waiting_queue, running_batch)
+                self.schedule_planner.calc_priority(
+                    self.waiting_queue, running_batch.reqs
+                )
             )
 
         host_restore = get_disagg().disaggregation_decode_host_receive_threshold < 1

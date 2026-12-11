@@ -297,3 +297,19 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   tokenizer process (no network change). `http` pin moved to
   `4dfd679e…2803fd67`.
 - `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to 17f7565022 (2026-12-11)
+
+- `harden_dist.py`: `srt/distributed/bootstrap.py` gained the LM-head VP
+  all-to-all prewarm and the elastic Mooncake EP flag (needs an elastic EP
+  backend, which the launcher already refuses); `srt/entrypoints/engine.py`
+  calls `configure_torch_cuda_env` and pins sglang-kernel 0.4.12;
+  `srt/disaggregation/decode.py` holds launched steps in `InflightSteps`
+  (#55139) and ranks with the schedule planner (#51667);
+  `srt/disaggregation/common/conn.py` guards PD control-message parsing,
+  pairs each PP prefill stage of an SWA hybrid with its decode layers (#56706)
+  and passes a listen backlog to the bootstrap `TCPSite` (same host). No new
+  listener, bind or network argument; the edits still apply once. Pins moved
+  for bootstrap `e83a2ad9…387294ac`, engine `f2c3f5a2…e07f1c9c6`, decode
+  `8e6f38f4…7c1e93` and conn `761f3cb6…a3278b83`.
+- `harden_http.py`, `harden_media.py`: no pinned file changed.

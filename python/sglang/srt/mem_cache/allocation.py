@@ -215,6 +215,7 @@ def retire_window(
             shares_prefixes=shares_prefixes,
             eviction_interval=eviction_interval,
             window_sub_pool=sub_pool,
+            reprefill_tail_tokens=tree_cache.window_reprefill_tail_tokens(req),
         )
 
 

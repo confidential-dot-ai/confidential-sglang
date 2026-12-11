@@ -15,14 +15,14 @@ import hashlib
 from pathlib import Path
 
 # The reviewed confidential-sglang source (fork main with the DeepSeek-V4.1 1M
-# line, merged with upstream e27e2328d7); every file of a tree must match.
+# line, merged with upstream 17f7565022); every file of a tree must match.
 FORK_HASHES = {
-    "bootstrap": "268ed9696d2b8e986a9120ae360b5aba4a1d791f8920f1d3096d42d070912ab7",
-    "engine": "0a1a20bff5390e5f572ae9a5a3ab7eed635ac2adf8e14ca679068ae5dea9442c",
+    "bootstrap": "e83a2ad90b74f4b5bff11730c27dfcc352e8df8f12f92731dde88822387294ac",
+    "engine": "f2c3f5a24dfc7365909c07f4ba78b13bbcce8dbe84a2e17d334566a8d717c9c6",
     "network": "0e581c6832ec426cf2724dd7f4bb756edafb051c454f39fbe12dcd410fda26c4",
     "disagg_service": "7a68022ee990f4f897e6c6b3a8501938d4f0b1f43e4becf772d9d0d32a5c5978",
-    "decode": "6829d9532bafc3c30f8702f25e201da9bd6cd0c4a8f789a0a4ab0ec90402065a",
-    "conn": "029e4a804d432796d0101c2ba41c0ed2eb0bd2b263a5e31a7fc30e2c9b4b3127",
+    "decode": "8e6f38f499cbec30aaa9569eb38def6e4a79b02bbf86dc6fe7910069e07f1c93",
+    "conn": "761f3cb66a4c1251be62d65791e1e4d33a5119d4d7949a42d9645373a3278b83",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
 PATHS = {"bootstrap": "srt/distributed/bootstrap.py", "engine": "srt/entrypoints/engine.py",
