@@ -112,7 +112,9 @@ RUN --mount=type=bind,source=confidential/helpers,target=/run-src/helpers,readon
     && python3 -I -B /run-src/helpers/harden_media.py --root /opt/sglang/python/sglang \
     && python3 -I -B /run-src/helpers/harden_dist.py --root /opt/sglang/python/sglang \
     && HOME=/tmp/import-check SGLANG_USE_CPU_ENGINE=1 python3 -B -c \
-        "import sglang.launch_server, sglang.srt.entrypoints.http_server, sglang.srt.models.qwen3_5, sglang.srt.models.qwen3" \
+        "import sglang.launch_server, sglang.srt.entrypoints.http_server" \
+    && (! grep -qw avx512f /proc/cpuinfo || HOME=/tmp/import-check SGLANG_USE_CPU_ENGINE=1 python3 -B -c \
+        "import sglang.srt.models.qwen3_5, sglang.srt.models.qwen3") \
     && rm -rf /tmp/* /root/.cache \
     && find /opt/sglang/python /opt/sglang-cpu/lib/python3.12/site-packages/sglang-*.dist-info -name __pycache__ -prune -exec rm -rf {} + \
     && chmod -R go-w /opt/sglang/python /opt/sglang-cpu/lib/python3.12/site-packages/sglang-*.dist-info
