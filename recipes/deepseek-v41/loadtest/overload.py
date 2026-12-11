@@ -39,15 +39,15 @@ import traffic
 HARD = ("5xx", "conn", "bad", "4xx", "client")
 
 
-async def level(session, url, model, clients, seconds, seed, timeout, t0):
-    load = traffic.Load(session, url, model, clients, make=traffic.short, seed=seed,
+async def level(session, url, model, clients, seconds, seed, timeout, t0, samplers=None):
+    load = traffic.Load(session, url, model, clients, make=lambda rnd: traffic.short(rnd, samplers), seed=seed,
                         timeout=timeout, t0=t0, end=time.time() + seconds)
     return await load.run()
 
 
-async def burst(session, url, model, n, seed, timeout, t0):
+async def burst(session, url, model, n, seed, timeout, t0, samplers=None):
     rnd = random.Random(seed)
-    jobs = [traffic.send(session, url, model, *traffic.short(rnd), rnd, t0, timeout) for _ in range(n)]
+    jobs = [traffic.send(session, url, model, *traffic.short(rnd, samplers), rnd, t0, timeout) for _ in range(n)]
     return await asyncio.gather(*jobs)
 
 
@@ -65,14 +65,15 @@ async def recover(session, url, model, seconds, t0):
 async def overload(args):
     t0 = time.time()
     url = args.url.rstrip("/") + "/v1/chat/completions"
+    samplers = traffic.samplers_without(args.unsupported_params)
     steps = []
     async with endpoint.client_session(args, limit=0) as session:
         for i, clients in enumerate(args.levels):
-            rows = await level(session, url, args.model, clients, args.step_s, i, args.request_timeout, t0)
+            rows = await level(session, url, args.model, clients, args.step_s, i, args.request_timeout, t0, samplers)
             steps.append(_step(f"{clients} clients", rows, args.step_s))
             print(_line(steps[-1]), flush=True)
         if args.burst:
-            rows = await burst(session, url, args.model, args.burst, 99, args.request_timeout, t0)
+            rows = await burst(session, url, args.model, args.burst, 99, args.request_timeout, t0, samplers)
             span = max(r["end"] for r in rows) - min(r["start"] for r in rows)
             steps.append(_step(f"burst {args.burst}", rows, span))
             print(_line(steps[-1]), flush=True)
@@ -138,6 +139,12 @@ def parser():
     p.add_argument("--require-shed", action="store_true", help="fail unless some step got 429s")
     p.add_argument("--shed-codes", type=codes, default=[],
                    help="429 error codes that count as a capacity shed (default: any 429)")
+    p.add_argument(
+        "--unsupported-params",
+        type=lambda t: [x for x in t.split(",") if x],
+        default=[],
+        help="sampling parameters the deployment rejects, left out of the mix (min_p with DSpark)",
+    )
     p.add_argument("--out", default="overload.json")
     return p
 

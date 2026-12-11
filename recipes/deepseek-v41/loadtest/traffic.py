@@ -90,11 +90,15 @@ def mixed(rnd, max_prompt_tokens=80000, samplers=SAMPLERS):
         "max_tokens": 4096, "ignore_eos": True, **sp}
 
 
-def short(rnd):
-    """A cheap request: overload tests offered load, not prompt size."""
+def short(rnd, samplers=None):
+    """A cheap request: overload tests offered load, not prompt size. With a
+    samplers list (samplers_without the deployment's rejected params) it draws
+    one, so overload exercises sampling the same way the soak mix does; with
+    none it is a plain greedy request."""
+    sp = rnd.choice(samplers) if samplers else {"temperature": 0.0}
     return "short_chat", False, {
         "messages": [{"role": "user", "content": "Summarize: " + _text(rnd.randint(50, 400), rnd)}],
-        "max_tokens": rnd.randint(16, 128), "temperature": 0.0}
+        "max_tokens": rnd.randint(16, 128), **sp}
 
 
 async def _read_stream(r, row, start, cancel_at):

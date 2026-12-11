@@ -28,7 +28,7 @@ and faults go through the control plane.
 | func | `func_tests.py` | Tool calls (11 cases x 10), API features (JSON schema, stop, max tokens, thinking, unicode, history), needles up to the context length, over-context prompt gets a 4xx, a storm of client disconnects leaves the server healthy. `t_logprobs`, `t_logprobs_stream` and `t_min_p` check the declared behavior: a parameter in `--unsupported-params` must get a clean client error (4xx other than 408/429 with an error body, or a 200 stream that holds only a 4xx error event), never a 5xx, a dropped connection or a timeout, and the server must answer the next request; any other parameter must work. Served logprobs must be well formed: one entry per completion token (a stream may carry fewer), each a finite logprob <= 0 with 3 alternatives in descending order and none above the chosen token's, and under greedy decoding the chosen token is the best alternative. Only `--known-failures` may fail. |
 | needles | `needles.py` | Every one of the fixed long-prompt recall cases (default: the 64 cases that caught the CED tail-graph bug, 14K-60K tokens) returns its code. |
 | load | `oracle_scorecard.py` | Realmix agent traces at `--sessions` in flight; in the measured window: 0 failed requests and KV-transfer failures, prefix hit and output share inside the dataset's bands, TTFT p50 at most 3 s, 0 retractions. Reports served TPM per GPU. |
-| overload | `overload.py` | 64 to 512 clients of short requests, then a burst: only 429s refuse the excess (no 5xx, connection errors or wrong answers), and a request succeeds within 2 minutes afterwards. The report says whether any step was refused at all (`shed`); if none was, the levels never reached capacity and the refusal path is untested (`--require-shed` makes that a failure). `--shed-codes` names the error codes of a capacity shed (the gateway's `inference_capacity`): then only those count, so a 429 of a per-address cap or of the key's own limit does not prove a shed. Each step lists its 429 codes (`codes_429`). |
+| overload | `overload.py` | 64 to 512 clients of short requests (drawn from the same sampler set as soak, minus `--unsupported-params`), then a burst: only 429s refuse the excess (no 5xx, connection errors or wrong answers), and a request succeeds within 2 minutes afterwards. The report says whether any step was refused at all (`shed`); if none was, the levels never reached capacity and the refusal path is untested (`--require-shed` makes that a failure). `--shed-codes` names the error codes of a capacity shed (the gateway's `inference_capacity`): then only those count, so a 429 of a per-address cap or of the key's own limit does not prove a shed. Each step lists its 429 codes (`codes_429`). |
 | soak | `soak.py` | Mixed traffic (short chat, 6K-80K prompts, tool calls, thinking, full and dropped streams) at `--sessions` for `--soak-minutes`: 0 failed requests and healthy at the end. Per-minute latency and 429s show drift. |
 | fault | `fault.py` | Load at 16 clients, then `--fault-cmd` (for example deleting a worker pod): the endpoint recovers (60 s with no failures at 90% of baseline throughput) within an hour, and `--check-cmd` exits 0. Reports the requests lost and the time to recover. |
 
@@ -254,8 +254,13 @@ key's 429s are counted as load.
   t_n2`. DSpark serves `min_p` and logprobs; against an older engine (it
   refused both), or a gateway whose recipe still declares them unsupported,
   pass them in `--unsupported-params`. A listed parameter's case then requires a clean
-  client error, and the soak and fault mixes leave min_p out instead of
-  failing on it.
+  client error. The soak, overload and fault mixes draw from the same sampler set,
+  which includes `min_p`, and `samplers_without` drops a listed sampling parameter
+  from it. So a rejected sampling parameter such as `min_p` must be declared for
+  the whole run, not only func: without it those load-bearing phases send `min_p`
+  and count the clean 4xx as a failed request. Non-sampling parameters such as `n`
+  and logprobs are not in the mix (only func exercises them), so they do not affect
+  the soak, overload and fault phases.
 - **Errors inside a stream.** A streamed request refused after the 200 header
   arrives as an error event in the stream. Every tool here counts that, and a
   stream that ends without `[DONE]`, as a failed request.
