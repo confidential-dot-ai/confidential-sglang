@@ -3,6 +3,7 @@ import glob
 import importlib.util
 import logging
 import os
+import platform
 import shutil
 from pathlib import Path
 from typing import List
@@ -10,6 +11,18 @@ from typing import List
 import torch
 
 logger = logging.getLogger(__name__)
+
+
+def _cpu_has_avx512f() -> bool:
+    """Return True if /proc/cpuinfo reports avx512f (or cannot be read)."""
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+    for line in cpuinfo.splitlines():
+        if line.startswith("flags"):
+            return "avx512f" in line.split()
+    return True
 
 
 def _get_compute_capability():
@@ -47,6 +60,19 @@ def _filter_compiled_extensions(file_list):
 
 def _load_architecture_specific_ops():
     """Load the appropriate common_ops library based on GPU architecture."""
+    # The x86_64 CPU common_ops extension is compiled with -march=x86-64-v4
+    # (AVX-512 + AMX). Avoid dlopen'ing it on non-AVX-512 hosts (such as
+    # build/CI runners) where static initializers would raise SIGILL.
+    if (
+        torch.version.cuda is None
+        and platform.machine() in ("x86_64", "AMD64")
+        and not _cpu_has_avx512f()
+    ):
+        logger.warning(
+            "[sgl_kernel] Skipping CPU common_ops load: host CPU lacks avx512f."
+        )
+        return None
+
     compute_capability = _get_compute_capability()
     logger.debug(
         f"[sgl_kernel] GPU Detection: compute_capability = {compute_capability}"

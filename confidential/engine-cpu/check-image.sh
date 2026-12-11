@@ -48,9 +48,12 @@ test "$(readlink -f "$(command -v python3)")" = "$(readlink -f /opt/sglang-cpu/b
 
 python3 -B - <<PY
 import pathlib, torch, sgl_kernel
+from sgl_kernel.load_utils import _cpu_has_avx512f
 
-# CPU kernel module loaded cleanly.
-assert hasattr(torch.ops.sgl_kernel, "convert_weight_packed"), "sgl_kernel CPU ops missing"
+# CPU kernel extension is present; on AVX-512 hosts it also loads cleanly.
+assert list(pathlib.Path(sgl_kernel.__file__).parent.glob("common_ops*.so")), "sgl_kernel common_ops .so missing"
+if _cpu_has_avx512f():
+    assert hasattr(torch.ops.sgl_kernel, "convert_weight_packed"), "sgl_kernel CPU ops missing"
 
 # HTTP policy (harden_http.py --variant pd): serving routes only, no docs.
 import sglang.srt.entrypoints.http_server as http

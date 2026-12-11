@@ -18,23 +18,26 @@
 # the chart (or `docker run --entrypoint`) names every command.
 
 FROM ghcr.io/astral-sh/uv@sha256:265d074d08ed8080bc578087ca68a8e94611f9c7be671d40e18b3d3b1ad0dad4 AS uv
+FROM docker.io/library/python@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS certs
 
 # Ubuntu 26.04 (resolute, linux/amd64): matches our ConfCloud guest OS and
 # upstream SGLang's xeon.Dockerfile, and ships GCC 15 for sglang-kernel-cpu.
 FROM docker.io/library/ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c AS base
 ENV DEBIAN_FRONTEND=noninteractive
 # Ubuntu packages from one snapshot.ubuntu.com timestamp, never the moving
-# archive. Minimal ubuntu:26.04 has no ca-certificates yet; apt verifies
-# Release signatures with ubuntu-keyring.
-RUN printf 'deb https://snapshot.ubuntu.com/ubuntu/20261206T000000Z %s main universe\n' \
+# archive. Minimal ubuntu:26.04 has no ca-certificates yet; bind-mount the
+# CA bundle from the digest-pinned certs stage so TLS peer verification stays
+# enabled for every snapshot.ubuntu.com request alongside ubuntu-keyring.
+RUN --mount=type=bind,from=certs,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/ca-certificates.crt,readonly \
+    printf 'deb https://snapshot.ubuntu.com/ubuntu/20261206T000000Z %s main universe\n' \
         resolute resolute-updates resolute-security > /tmp/snapshot.list \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
-        -o Acquire::Check-Valid-Until=false -o Acquire::https::Verify-Peer=false update \
+        -o Acquire::Check-Valid-Until=false -o Acquire::https::CaInfo=/tmp/ca-certificates.crt update \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
-        -o Acquire::Check-Valid-Until=false -o Acquire::https::Verify-Peer=false \
+        -o Acquire::Check-Valid-Until=false -o Acquire::https::CaInfo=/tmp/ca-certificates.crt \
         upgrade -y --no-install-recommends \
     && apt-get -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/dev/null \
-        -o Acquire::Check-Valid-Until=false -o Acquire::https::Verify-Peer=false \
+        -o Acquire::Check-Valid-Until=false -o Acquire::https::CaInfo=/tmp/ca-certificates.crt \
         install -y --no-install-recommends \
         build-essential ca-certificates cmake curl git ninja-build procps \
         libssl-dev libnuma-dev numactl libgoogle-perftools-dev libtbb-dev \
@@ -85,7 +88,9 @@ RUN --mount=type=bind,source=python/sglang/kernels/aot,target=/src/aot,readonly 
     && dist=$(echo /opt/sglang-cpu/lib/python3.12/site-packages/sglang_kernel_cpu-*.dist-info) \
     && rm -f "$dist/uv_cache.json" "$dist/direct_url.json" \
     && sed -i '/\/uv_cache\.json,\|\/direct_url\.json,/d' "$dist/RECORD" \
-    && python3 -I -B -c "import torch, sgl_kernel; assert hasattr(torch.ops.sgl_kernel, 'convert_weight_packed')" \
+    && so=$(echo /opt/sglang-cpu/lib/python3.12/site-packages/sgl_kernel/common_ops*.so) \
+    && test -f "$so" \
+    && (! grep -qw avx512f /proc/cpuinfo || python3 -I -B -c "import torch, sgl_kernel; assert hasattr(torch.ops.sgl_kernel, 'convert_weight_packed')") \
     && rm -rf /tmp/aot /root/.cache \
     && find /opt/sglang-cpu/lib/python3.12/site-packages/sgl_kernel "$dist" -name __pycache__ -prune -exec rm -rf {} + \
     && chmod -R go-w /opt/sglang-cpu/lib/python3.12/site-packages/sgl_kernel "$dist" \
