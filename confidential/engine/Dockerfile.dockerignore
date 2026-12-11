@@ -3,10 +3,7 @@
 !python
 !recipes/deepseek-v41
 !recipes/qwen35-0.8b
-!sgl-model-gateway
 !confidential
-sgl-model-gateway/target
-sgl-model-gateway/bindings/python/dist
 **/__pycache__
 **/*.pyc
 **/.pytest_cache

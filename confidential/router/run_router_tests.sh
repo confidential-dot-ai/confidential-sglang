@@ -9,18 +9,25 @@
 # snapshot.debian.org timestamp as the image's build stage.
 # The image builds without the `wasm` feature; the last run keeps that code
 # compiled and tested.
-# SOURCE_DATE_EPOCH is the commit time, as in the image build.
+# The pinned Rust image and Debian snapshot come from the shared prebuilt wheel
+# (confidential/base/router-wheel.Dockerfile), whose wheel build uses its own
+# pinned SOURCE_DATE_EPOCH from confidential/base/router-wheel.digest; this
+# script's SOURCE_DATE_EPOCH default (the commit time) is only for running the
+# tests, not for building that wheel.
 # WORK_DIR (default: a new temporary directory) holds the Cargo registry and
 # target directory; reuse it to make a second run fast.
 # Env: CARGO_JOBS (default: all cores).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-DOCKERFILE="${ROOT}/confidential/router/Dockerfile"
+# The pinned Rust build image and Debian snapshot live in the shared prebuilt
+# router wheel (confidential/base/router-wheel.Dockerfile), where its `build`
+# stage compiles the wheel the images use.
+DOCKERFILE="${ROOT}/confidential/base/router-wheel.Dockerfile"
 WORK="${1:-$(mktemp -d)}"
 mkdir -p "${WORK}/cargo-registry" "${WORK}/target"
 
-image="$(sed -n 's/^FROM \(docker\.io\/library\/rust@sha256:[0-9a-f]\{64\}\) AS router-wheel$/\1/p' "${DOCKERFILE}")"
+image="$(sed -n 's/^FROM \(docker\.io\/library\/rust@sha256:[0-9a-f]\{64\}\) AS build$/\1/p' "${DOCKERFILE}")"
 snapshot="$(sed -n 's/^ARG DEBIAN_SNAPSHOT=\([0-9]\{8\}T[0-9]\{6\}Z\)$/\1/p' "${DOCKERFILE}")"
 [ -n "${image}" ] || { echo "no pinned Rust build image in ${DOCKERFILE}" >&2; exit 1; }
 [ -n "${snapshot}" ] || { echo "no DEBIAN_SNAPSHOT in ${DOCKERFILE}" >&2; exit 1; }

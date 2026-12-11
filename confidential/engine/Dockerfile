@@ -3,17 +3,22 @@
 # pairs on B200/B300).
 #
 # Build context: the repository root (Dockerfile.dockerignore keeps only
-# python/, recipes/, sgl-model-gateway/ and confidential/). Build it with the
+# python/, recipes/ and confidential/). Build it with the
 # workflow .github/workflows/images.yml, or locally:
 #   docker buildx build -f confidential/engine/Dockerfile \
 #     --build-arg SOURCE_REVISION=$(git rev-parse HEAD) \
 #     --build-arg SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD) \
+#     --build-arg ROUTER_WHEEL=$(head -n1 confidential/base/router-wheel.digest) \
 #     --output type=oci,dest=engine.tar,rewrite-timestamp=true --provenance=false .
+# The head -n1 ROUTER_WHEEL ref resolves only after the wheel is published; to
+# build against an unpublished (branch-bumped) wheel, see confidential/base/README.md.
 #
 # Every input is pinned: base images by linux/amd64 digest, Ubuntu packages by
 # one snapshot.ubuntu.com timestamp, Python wheels by SHA-256
-# (requirements.lock, FlashInfer's prebuilt kernels by URL + SHA-256), Rust
-# crates by Cargo.lock (--locked). SGLang is this checkout's python/.
+# (requirements.lock, FlashInfer's prebuilt kernels by URL + SHA-256), and the
+# prebuilt router wheel by digest (ROUTER_WHEEL, built from
+# confidential/base/router-wheel.Dockerfile); the engine image no longer
+# compiles Rust. SGLang is this checkout's python/.
 #
 # What the image holds (confidential/engine/README.md):
 #   /opt/dsv41                     the Python environment; python3 on PATH
@@ -28,40 +33,17 @@
 # uid 1001, HOME=/tmp, nothing writable under /opt, no ENTRYPOINT and no CMD:
 # the chart (or `docker run --entrypoint`) names every command.
 
+ARG ROUTER_WHEEL
 FROM ghcr.io/astral-sh/uv@sha256:265d074d08ed8080bc578087ca68a8e94611f9c7be671d40e18b3d3b1ad0dad4 AS uv
 FROM nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85cec88759cd5c71565db2dc9b77588ab3a43981bdc87ac5258589bdee1ed AS dcgm-exporter
 
-# The router wheel of this checkout's sgl-model-gateway: the same stage as
-# confidential/router/Dockerfile (keep the two identical).
-FROM docker.io/library/rust@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS router-wheel
-ARG DEBIAN_SNAPSHOT=20261104T000000Z
-ARG SOURCE_DATE_EPOCH
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    CARGO_NET_RETRY=10
-# Rust 1.90.0 on Debian 12, as sgl-model-gateway/rust-toolchain.toml asks.
-RUN test -n "${SOURCE_DATE_EPOCH}" \
-    && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
-        "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT}" > /etc/apt/sources.list \
-    && rm -f /etc/apt/sources.list.d/* \
-    && apt-get -o Acquire::Retries=5 update \
-    && apt-get install -y --no-install-recommends \
-        python3 python3-venv clang protobuf-compiler libprotobuf-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && python3 -m venv /opt/build \
-    && printf 'maturin==1.9.6 --hash=sha256:%s\n' \
-        0246202377c49449315305209f45c8ecef6e2d6bd27a04b5b6f1ab3e4ea47238 > /tmp/maturin.lock \
-    && /opt/build/bin/pip install --require-hashes --only-binary=:all: -r /tmp/maturin.lock
-WORKDIR /src
-COPY sgl-model-gateway /src/sgl-model-gateway
-COPY confidential/router/canonicalize_wheel.py /inputs/canonicalize_wheel.py
-ENV RUSTFLAGS="--remap-path-prefix=/src=/usr/src/sglang --remap-path-prefix=/usr/local/cargo/registry=/usr/src/cargo-registry"
-RUN test -f sgl-model-gateway/Cargo.lock \
-    && /opt/build/bin/maturin build --locked --release --features vendored-openssl \
-        --manifest-path sgl-model-gateway/bindings/python/Cargo.toml --out /out \
-    && /opt/build/bin/python3 /inputs/canonicalize_wheel.py /out/*.whl \
-    && ls /out/sglang_router-*.whl
+# The router wheel of this checkout's sgl-model-gateway (sglang_router), built
+# once by the images workflow's `base` job into a content-addressed image and
+# pinned here by digest through the ROUTER_WHEEL build arg
+# (confidential/base/router-wheel.Dockerfile). A scratch image holding just
+# /out/sglang_router-*.whl; the final stage bind-mounts /out from it. The router
+# image uses the same wheel (confidential/router/Dockerfile).
+FROM ${ROUTER_WHEEL} AS router-wheel
 
 
 # CUDA 13.0.3 devel (nvidia/cuda:13.0.3-devel-ubuntu24.04, linux/amd64): the

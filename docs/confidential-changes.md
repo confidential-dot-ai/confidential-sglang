@@ -67,9 +67,12 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   `flashinfer-jit-cache`, `-sm100a`, `-sm103a`; GitHub release assets, hashes
   from flashinfer.ai's index). The build asserts both providers have
   `jit_cache/sampling/sampling.so`. Why: the 67 s JIT compile above.
-- The PyPI `sglang-router` 0.3.2 is no longer in the environment: the image
-  builds this checkout's router wheel (the router image's `router-wheel`
-  stage, pasted verbatim) because the DeepSeek-V4.1 launcher runs the router
+- The PyPI `sglang-router` 0.3.2 is no longer in the environment: the router
+  wheel is built once by the images workflow's `base` job from
+  `confidential/base/router-wheel.Dockerfile`, pinned by digest in
+  `confidential/base/router-wheel.digest` (with its own `SOURCE_DATE_EPOCH`),
+  and pulled into both the engine and router images by digest via the
+  `ROUTER_WHEEL` build arg, because the DeepSeek-V4.1 launcher runs the router
   inside the pod.
 - This checkout's SGLang (`python/`), editable at `/opt/sglang/python`,
   hardened at build time with `harden_http.py --variant pd`, `harden_media.py`
@@ -150,6 +153,16 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   the release record `images-<12 hex>.json` to the GitHub release
   `images-<12 hex>` (`confidential/ci/release_record.py`, schema in its
   docstring). Modeled on confidential-inference's `release-images.yml`.
+- A `base` job first resolves the content-hash router-wheel pin
+  (`confidential/base/router-wheel.digest`): on a hit it reuses the wheel; on a
+  miss it builds the wheel twice and compares, pushes it only on a publishing
+  main run, and otherwise hands it to the build jobs as a run-scoped OCI-layout
+  artifact (so a PR can validate a wheel bump without pushing). On a hit or a
+  publishing run the engine/router builds pull `ROUTER_WHEEL` by digest from
+  ghcr; on a `publish=false` miss they load that artifact and `ROUTER_WHEEL` is
+  the named context `router-wheel-pinned`. See `confidential/base/README.md`.
+- `router-tests` needs only the `source` job and runs when it reports
+  `build == 'true'`.
 - Each build also uploads a per-file listing of its image
   (`confidential/ci/oci_listing.py`: path, mode, owner, mtime, SHA-256), so a
   digest mismatch can be diffed. The first engine builds differed only in

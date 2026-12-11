@@ -1,0 +1,13 @@
+# Inputs of the prebuilt router wheel (confidential/base/router-wheel.Dockerfile).
+# The images workflow's `base` job hashes these with
+# `confidential/ci/image_inputs.py inputs-hash --inputs` and gates reuse on that
+# content hash, tagging the published image sha-<first 12 hex of the hash>;
+# a push that touches none of them reuses the existing wheel image by digest.
+# Keep this in sync with router-wheel.Dockerfile.dockerignore (a test enforces
+# that the dockerignore allowlist and this list cover each other).
+
+confidential/base/router-wheel.Dockerfile
+confidential/base/router-wheel.Dockerfile.dockerignore
+confidential/base/router-wheel-inputs.txt
+confidential/router/canonicalize_wheel.py
+sgl-model-gateway
