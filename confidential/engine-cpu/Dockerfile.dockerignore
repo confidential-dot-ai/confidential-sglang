@@ -1,0 +1,9 @@
+# Allowlist: only what confidential/engine-cpu/Dockerfile reads.
+*
+!python
+!recipes/qwen35-0.8b
+!confidential
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+python/sglang/_version.py
