@@ -25,6 +25,7 @@ d="sha256:$(printf '%064d' 0)"
 "$py" -I confidential/ci/release_record.py write --commit "$(printf '%040d' 0)" --epoch 1 \
   --run-repository o/r --run-id 1 --run-attempt 1 --workflow w \
   --image "engine=ghcr.io/confidential-dot-ai/confidential-sglang/engine@$d,$d,$d" \
+  --image "engine-cpu=ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu@$d,$d,$d" \
   --image "router=ghcr.io/confidential-dot-ai/confidential-sglang/router@$d,$d,$d" \
   --output "$tmp/r.json" >/dev/null
 "$py" -I confidential/ci/release_record.py check "$tmp/r.json"

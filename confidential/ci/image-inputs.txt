@@ -12,6 +12,10 @@ confidential/ci/image-inputs.txt
 confidential/engine/Dockerfile
 confidential/engine/Dockerfile.dockerignore
 confidential/engine/requirements.lock
+confidential/engine-cpu/Dockerfile
+confidential/engine-cpu/Dockerfile.dockerignore
+confidential/engine-cpu/pytorch-cpu-wheels.txt
+confidential/engine-cpu/requirements.lock
 confidential/router/Dockerfile
 confidential/router/Dockerfile.dockerignore
 confidential/router/requirements.lock

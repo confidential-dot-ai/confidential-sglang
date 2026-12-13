@@ -1,0 +1,8 @@
+# CPU-only PyTorch wheels from https://download.pytorch.org/whl/cpu (not on PyPI).
+# Pinned by exact wheel URL and the SHA-256 published by the PyTorch CPU index.
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl \
+    --hash=sha256:5a6363570c753812540a05eb82380e329469cbe668643e88111414c12627711f
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl \
+    --hash=sha256:ef220d4b21878c58947851beb7337382897159105f012f0c9c07bf7e84174d7e
+torchaudio @ https://download-r2.pytorch.org/whl/cpu/torchaudio-2.11.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl \
+    --hash=sha256:2354248848d06a9ae1e7a12165f800f0dda7df60ecac9fca892322b722b922c0
