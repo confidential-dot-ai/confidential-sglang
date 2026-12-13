@@ -313,3 +313,29 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   for bootstrap `e83a2ad9…387294ac`, engine `f2c3f5a2…e07f1c9c6`, decode
   `8e6f38f4…7c1e93` and conn `761f3cb6…a3278b83`.
 - `harden_http.py`, `harden_media.py`: no pinned file changed.
+
+## Upstream merge to bc7a52bfd9 (2026-12-13)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` sends each scheduler rank its
+  arguments over the existing init pipe instead of pickling them with the
+  process; `srt/utils/network.py` dropped the unused `resolve_host_port`;
+  `srt/disaggregation/decode.py` gives each request a prefill parallel-info
+  retry budget (#56462); `srt/disaggregation/common/conn.py` always runs the
+  rebootstrap error callback under a per-receiver lock (#51394). No new
+  listener, bind or network argument; the edits still apply once. Pins moved
+  for engine `da4529bb…0d389d`, network `806bd271…23e5e`, decode
+  `89b66d11…d3a18a` and conn `5d4eb696…cb09a23`.
+- `harden_http.py`: `http_server.py` parses and renders JSON with meteorjson
+  instead of orjson (#57401, unpatched orjson CVEs), returns
+  `supports_mistral_common_thinking` from the unhardened `server_info` (the
+  hardened one still returns `SERVER_INFO_FIELDS` only) and closes the
+  `/metrics` renderer in the lifespan. `launch_server.py` starts the
+  env-gated weight page-cache prefetch (local reads in daemon threads) before
+  `resolve_once()`; the launcher guard still goes right after the docstring,
+  so it now runs before the prefetch too. No new route. Pins moved for
+  `http` `b0d6ec9e…4e20` and `launch` `28b97762…8609`.
+- `harden_media.py`: no pinned media file changed.
+- `confidential/engine{,-cpu}/requirements.{in,lock}`: `orjson==3.13.0`
+  replaced by `meteorjson==3.13.0` (upstream's pyproject swap; sglang now
+  imports meteorjson at module load). Lock entry from `uv pip compile` with
+  the lock.sh flags; both locks equal a fresh compile of their `.in`.
