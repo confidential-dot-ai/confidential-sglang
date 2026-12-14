@@ -314,6 +314,25 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   `8e6f38f4…7c1e93` and conn `761f3cb6…a3278b83`.
 - `harden_http.py`, `harden_media.py`: no pinned file changed.
 
+## Upstream merge to f268bb8803 (2026-12-14)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` only bumps the FlashInfer
+  version check to 0.7.7 (#56906); `srt/disaggregation/decode.py` reads the
+  running-request limit through `get_max_running_requests()` (#57834, runtime
+  cap); `srt/disaggregation/common/conn.py` adds `awaits_dequeued_chunk` (#56602,
+  free an aborted prefill's KV after its transfer drains). No new listener, bind
+  or network argument; the edits still apply once. Pins moved for engine
+  `baa44ce2…9de03b`, decode `9aeac819…1339` and conn `11744ff4…afce219`.
+- `harden_http.py`: `http_server.py` gained one comment line (a
+  `/set_internal_state` example for `max_running_requests_cap`). No new route.
+  Pin moved for `http` `5c99d31f…60f0`; `launch` unchanged.
+- `harden_media.py`: `srt/utils/video_decoder.py` stops pinning decoded frames
+  and pins the torchcodec CUDA device per thread (#52205); `mimo_v2.py` wraps
+  its processor call in `cpu_only_media_tasks` for audio/text-only requests.
+  Neither touches the replaced URL/path loaders; the edits still apply once.
+  Pins moved for `video_decoder.py` `e7a05a22…b793` and `mimo_v2.py`
+  `bb961f92…f544`.
+
 ## Upstream merge to bc7a52bfd9 (2026-12-13)
 
 - `harden_dist.py`: `srt/entrypoints/engine.py` sends each scheduler rank its

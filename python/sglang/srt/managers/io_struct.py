@@ -2842,8 +2842,9 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 class SetInternalStateReq(BaseReq, kw_only=True):
     # Numeric scheduler knobs and validated structured worker commands (CED).
-    # Scheduler.set_internal_state owns the command/key/value allowlist.
-    server_args: Dict[str, Union[int, float, Dict[str, Any]]]
+    # Scheduler.set_internal_state owns the command/key/value allowlist. None resets
+    # a knob that takes it, such as max_running_requests_cap.
+    server_args: Dict[str, Optional[Union[int, float, Dict[str, Any]]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
