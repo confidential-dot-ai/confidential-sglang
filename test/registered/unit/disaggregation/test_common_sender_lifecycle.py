@@ -1,7 +1,7 @@
 import queue
 import threading
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -105,6 +105,10 @@ class TestCommonSenderLifecycle(unittest.TestCase):
                 scheduler = SimpleNamespace(
                     clear_pending_chunk_send=Mock(),
                     req_to_metadata_buffer_idx_allocator=None,
+                )
+                # The real drain wait: the cleared room has no dequeued chunk left.
+                scheduler._wait_sends_drained = MethodType(
+                    SchedulerDisaggregationPrefillMixin._wait_sends_drained, scheduler
                 )
                 with patch(
                     "sglang.srt.disaggregation.prefill.maybe_release_metadata_buffer"

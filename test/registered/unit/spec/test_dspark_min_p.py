@@ -149,6 +149,8 @@ class TestFastPathsStepAside(unittest.TestCase):
                     verify_num_draft_tokens=4,
                     cutoff_verify_lens=None,
                     block_verification=False,
+                    uniform_samples=None,
+                    uniform_samples_final=None,
                 )
         finally:
             dspark_accept.build_speculative_verify_target_probs = orig
