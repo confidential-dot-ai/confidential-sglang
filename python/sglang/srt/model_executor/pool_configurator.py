@@ -534,13 +534,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
-            draft_model_config = kvc.spec_aux_config.draft_model_config
-            if (
-                kvc.spec_algorithm.is_dflash()
-                and draft_model_config is not None
-                and is_dmtp_draft_config(draft_model_config.hf_config)
-            ):
-                self._cell_size += target_layer_cell_size
 
                 # Track H0 finding: logits_processor.py's
                 # _get_hidden_states_to_store does
@@ -573,6 +566,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         * int(draft_num_layers)
                         * torch._utils._element_size(kvc.model_dtype)
                     )
+            draft_model_config = kvc.spec_aux_config.draft_model_config
+            if (
+                kvc.spec_algorithm.is_dflash()
+                and draft_model_config is not None
+                and is_dmtp_draft_config(draft_model_config.hf_config)
+            ):
+                self._cell_size += target_layer_cell_size
 
     def _compute_cell_size(
         self,
