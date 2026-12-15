@@ -333,6 +333,28 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   Pins moved for `video_decoder.py` `e7a05a22…b793` and `mimo_v2.py`
   `bb961f92…f544`.
 
+## Upstream merge to f78d9ce123 (2026-12-15)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` warns at startup when torch is
+  not the tested CUDA build (#57121) and passes `pinned` through
+  `load_lora_adapter_from_tensors`; `srt/disaggregation/decode.py` builds the
+  PD checksum state payloads through `state_transfer_payloads` (#58162) and
+  records the CED boundary row count in `kv_args.ced_boundary_aux_rows`;
+  `srt/disaggregation/common/conn.py` refuses a PD peer whose metadata buffer
+  layout differs (#51742: prefill registers its row sizes, decode compares
+  them, a bad AUX_DATA row fails the room), leaving the CED boundary rows out
+  of the comparison. No new listener, bind or network argument; the edits
+  still apply once. Pins moved for engine `8d993484…199c3d`, decode `27277318…7f8619` and conn `c35c4248…d34e1d`.
+- `harden_http.py`: `http_server.py` returns a LoRA adapter's model card from
+  `GET /v1/models/{model}` and factors `_lora_model_card` (#57918; LoRA is
+  off in our images). No new route. Pin moved for `http` `0d96a127…951c6c` (the pin was
+  already stale after the c91a64dc3a merge); `launch` unchanged.
+- `harden_media.py`: `srt/utils/video_decoder.py` adds `decodes_on_cuda` and
+  `on_cpu()` (#54445, retry a GPU-OOM decode on CPU; it rebuilds the wrapper
+  from the same source through the hardened constructor). The replaced URL/path
+  loaders are untouched; the edits still apply once. Pin moved for
+  `video_decoder.py` `93f805f0…876519`.
+
 ## Upstream merge to bc7a52bfd9 (2026-12-13)
 
 - `harden_dist.py`: `srt/entrypoints/engine.py` sends each scheduler rank its

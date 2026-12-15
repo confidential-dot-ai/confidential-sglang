@@ -81,6 +81,9 @@ class KVArgs:
     aux_data_ptrs: List[int]
     aux_data_lens: List[int]
     aux_item_lens: List[int]
+    # CED boundary rows ending aux_item_lens (after the kv checksum row); only
+    # decode and the last prefill PP stage carry them.
+    ced_boundary_aux_rows: int = 0
     state_types: List[StateType]
     # The sub-pool each state entry carries, parallel to state_types: entries
     # of one state type (every window travels as SWA) are told apart by it.
@@ -109,6 +112,8 @@ class KVArgs:
     swa_kv_cache_layout: Optional[str]
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
+    # PD sends a full copy of this Index-K state to each Decode DCP rank.
+    dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
     ib_device: str
     gpu_id: int
