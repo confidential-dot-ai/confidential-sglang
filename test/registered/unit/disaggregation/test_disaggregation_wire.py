@@ -4694,6 +4694,7 @@ def _construct_common_kv_manager(
         page_size=page_size,
         aux_data_ptrs=list(aux_data_ptrs),
         aux_item_lens=list(aux_item_lens),
+        ced_boundary_aux_rows=0,
     )
 
     class _TestManager(manager_cls):

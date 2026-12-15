@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
@@ -11,7 +12,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
@@ -170,6 +171,28 @@ class TestCEDPPTransfer(unittest.TestCase):
                 )
         self.assertEqual(rc, 0)
         self.assertEqual(blocks, [(100, 2000, 16), (200, 3000, 16), (300, 4000, 16)])
+
+    def test_pp_stages_and_decode_compare_the_same_metadata_rows(self):
+        """Only decode and the last PP stage carry the CED boundary row, so it
+        must stay out of the row sizes prefill ranks register and decode checks."""
+        common = [8, 64, 128]
+        for checksum in (False, True):
+            rows = common + ([64] if checksum else [])
+            first = SimpleNamespace(
+                kv_args=SimpleNamespace(aux_item_lens=rows, ced_boundary_aux_rows=0)
+            )
+            last = SimpleNamespace(
+                kv_args=SimpleNamespace(
+                    aux_item_lens=rows + [4096], ced_boundary_aux_rows=1
+                )
+            )
+            with get_context().override_server_args(
+                disaggregation_enable_kv_checksum=checksum
+            ):
+                for mgr in (first, last):
+                    self.assertEqual(
+                        CommonKVManager._required_aux_item_lens(mgr), common
+                    )
 
 
 if __name__ == "__main__":
