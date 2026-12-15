@@ -210,7 +210,7 @@ class DistPolicyTests(unittest.TestCase):
             for host in ("0.0.0.0", "::", "10.0.0.5"):
                 manager = SimpleNamespace(
                     dist_init_addr=None, bootstrap_host=host, bootstrap_port=8999, kv_args=SimpleNamespace(page_size=1),
-                    supported_versions=None,
+                    supported_versions=None, _required_aux_item_lens=lambda: [],
                     _register_topology_row=lambda url, payload: urls.append(url),
                     _registered_attn_tp_cp=lambda: ((0, 0), (0, 0)), **dict.fromkeys(
                         ("attn_tp_size", "attn_tp_rank", "attn_cp_size", "attn_cp_rank", "attn_dp_size",
