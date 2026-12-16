@@ -355,6 +355,26 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   loaders are untouched; the edits still apply once. Pin moved for
   `video_decoder.py` `93f805f0…876519`.
 
+## Upstream merge to f427939291 (2026-12-16)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` translates renamed LoRA
+  kwargs before `reject_removed_kwargs` (#58025) and only defaults
+  `CUDA_DEVICE_MAX_CONNECTIONS` and the CuTe DSL log settings instead of
+  overwriting them (#58257); `srt/disaggregation/decode.py` adds
+  `DecodeReqToTokenPool.register_resident_row_lifecycle` (#55892). No new
+  listener, bind or network argument; the edits still apply once. Pins moved
+  for engine `eec5c58a…227331` and decode `19798f13…26bba3`.
+- `harden_http.py`: `/health_generate` takes its probe rid from
+  `TokenizerManager.create_health_check_rid()` and releases it through
+  `finish_health_check()`; the manager now refuses a client rid that carries
+  the reserved health-check prefix (#58159, kept; a client could otherwise
+  make its request look like a probe). No new route. Pin moved for `http`
+  `bb58cf48…ef37dd`; `launch` unchanged.
+- `harden_media.py`: `srt/multimodal/media_io.py` folds `load_image`'s
+  per-scheme string branches into one (#58085). `load_image` is replaced
+  whole by the policy, so nothing changes in the image; the edits still apply
+  once. Pin moved for `media_io.py` `6b888e43…72b1c8`.
+
 ## Upstream merge to bc7a52bfd9 (2026-12-13)
 
 - `harden_dist.py`: `srt/entrypoints/engine.py` sends each scheduler rank its

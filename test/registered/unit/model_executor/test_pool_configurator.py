@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_parallel,

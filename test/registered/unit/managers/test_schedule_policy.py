@@ -342,7 +342,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         continuation = self.make_req("continuation", 870000)
 
         def limit(waiting):
-            return planner.chunked_req_limit(
+            return planner.next_chunk_tokens(
                 continuation, waiting, 8192, 256, processed_tokens=0
             )
 
@@ -353,9 +353,9 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             self.assertEqual(limit(many), 2048)
             # Queue order is priority order: a long head reserves nothing.
             head = [self.make_req("big", 900000), self.make_req("short", 512)]
-            self.assertIsNone(limit(head))
+            self.assertEqual(limit(head), 8192)
         with envs.SGLANG_HRRN_CHUNK_MIN_SHARE.override(1.0):
-            self.assertIsNone(limit([self.make_req("short", 1500)]))
+            self.assertEqual(limit([self.make_req("short", 1500)]), 8192)
 
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(

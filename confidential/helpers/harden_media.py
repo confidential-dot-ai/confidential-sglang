@@ -16,7 +16,7 @@ from pathlib import Path
 IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
 SOURCE_HASHES = {
-    "srt/multimodal/media_io.py": "a6381fdd22e9fe3590db5568a6c02cdf308d6bb21e71d6c5ed6e02865a64ed98",
+    "srt/multimodal/media_io.py": "6b888e43bf3731bd1c8f8c9b008098e7ff2a0db03420072abff1e7186a72b1c8",
     "srt/utils/video_decoder.py": "93f805f0e34501cfd2f29e1b8a7a2213adb35ca3358794ef84c661df65876519",
     "srt/multimodal/cache/identity.py": "2210bf5df04cbd2763a795cc676c2d30e13ff3652591d5845fbbce1f1f662d93",
     "srt/multimodal/processors/mimo_v2.py":
