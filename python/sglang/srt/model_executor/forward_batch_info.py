@@ -83,14 +83,17 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
-    is_cuda,
     is_hip,
     is_mlu,
     is_npu,
     support_triton,
 )
 from sglang.srt.utils.common import ceil_align
-from sglang.srt.utils.device import async_h2d_stack, is_pin_memory_available
+from sglang.srt.utils.device import (
+    async_h2d_stack,
+    is_cuda,
+    is_pin_memory_available,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
