@@ -400,3 +400,12 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   replaced by `meteorjson==3.13.0` (upstream's pyproject swap; sglang now
   imports meteorjson at module load). Lock entry from `uv pip compile` with
   the lock.sh flags; both locks equal a fresh compile of their `.in`.
+
+## Upstream merge to c2a1e441bd (2026-12-17)
+
+- `harden_dist.py`: `srt/disaggregation/common/conn.py` now sizes the
+  transfer-bytes metric per state component (`_transfer_state_bytes`, #55984).
+  Metrics only: no new listener, bind or network argument; the bootstrap
+  loopback edit still applies once. Pin moved for conn `3b477be9…10ed68`.
+  bootstrap, engine, network, disagg_service and decode unchanged.
+- `harden_http.py`, `harden_media.py`: pinned sources unchanged.
