@@ -218,7 +218,10 @@ from sglang.srt.models.deepseek_common.utils import (
     tiny_router_gemm_max_tokens,
 )
 from sglang.srt.models.utils import is_non_idle_and_non_empty
-from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.multimodal.dsv41.vl_routing import (
+    non_bos_expert_guard_active,
+    vision_topk,
+)
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
@@ -1115,7 +1118,9 @@ class DeepseekV2MoE(nn.Module):
             self.gate.e_score_correction_bias_vl is not None and not self.is_hash
         )
         if use_vision_topk and _is_hip:
-            use_vision_topk = _hip_moe.batch_has_images(forward_batch)
+            use_vision_topk = _hip_moe.batch_has_images(
+                forward_batch
+            ) or non_bos_expert_guard_active(self)
         if not self._enable_a2a_moe:
             if self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
@@ -1608,16 +1613,23 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if (
+                self.gate.e_score_correction_bias_vl is not None
+                and not self.is_hash
+                and non_bos_expert_guard_active(self)
+            ):
+                topk_output = vision_topk(self, router_logits, input_ids_global)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
+                )
+                topk_output = self.topk(
+                    hidden_states,
+                    router_logits,
+                    **topk_kwargs,
+                )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
@@ -1999,11 +2011,20 @@ class DeepseekV2MoE(nn.Module):
             with get_global_expert_distribution_recorder().with_current_layer(
                 self.layer_id
             ):
-                state.topk_output = self.topk(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    **topk_kwargs,
-                )
+                if (
+                    self.gate.e_score_correction_bias_vl is not None
+                    and not self.is_hash
+                    and non_bos_expert_guard_active(self)
+                ):
+                    state.topk_output = vision_topk(
+                        self, router_logits, state.forward_batch.input_ids
+                    )
+                else:
+                    state.topk_output = self.topk(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        **topk_kwargs,
+                    )
         else:
             state.topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
