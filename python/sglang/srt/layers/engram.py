@@ -1139,6 +1139,12 @@ class EngramEmbedding(nn.Module):
         self.cp2_reader: Optional[Cp2PeerTable] = None
         if cp2_host_shard() is not None and self.tp_size != 1:
             raise ValueError("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD needs --tp-size 1")
+        if cp2_host_shard() is not None and cp2_read_shards() > 0:
+            # A host only serves once all its layers load; reading first deadlocks.
+            raise ValueError(
+                "Set SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD or "
+                "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS on a worker, not both"
+            )
         if cp2_read_shards() > 0:
             if envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.get():
                 raise ValueError(

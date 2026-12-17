@@ -20,6 +20,8 @@ import json
 import logging
 import os
 import socket
+import stat
+import struct
 import threading
 import time
 from pathlib import Path
@@ -83,8 +85,31 @@ def _table_dir() -> Path:
     return Path(raw)
 
 
+def _socket_dir() -> Path:
+    return Path(envs.SGLANG_DSV41_ENGRAM_CP2_SOCKET_DIR.get())
+
+
 def _socket_path(shard: int) -> Path:
-    return Path(envs.SGLANG_DSV41_ENGRAM_CP2_SOCKET_DIR.get()) / f"host{shard}.sock"
+    return _socket_dir() / f"host{shard}.sock"
+
+
+def _check_private(path: Path, is_kind, kind: str) -> None:
+    """Refuse a socket path another user could have planted or can reach: the fds
+    sent over it map this host's GPU memory read-write."""
+    st = os.lstat(path)
+    if not is_kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError(
+            f"engram cp2: {path} must be a {kind} owned by uid {os.getuid()} with no "
+            f"group or other access (uid {st.st_uid}, mode {oct(st.st_mode)})"
+        )
+
+
+def _peer_uid(conn: socket.socket) -> int:
+    # struct ucred {pid_t pid; uid_t uid; gid_t gid;} (Linux).
+    creds = conn.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+    )
+    return struct.unpack("3i", creds)[1]
 
 
 def load_cp2_index(directory: Path) -> dict:
@@ -249,10 +274,12 @@ class Cp2Host:
         fds = [s.export_fd() for _, s in sorted(self.shards.items())]
         path = _socket_path(self.k)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_private(path.parent, stat.S_ISDIR, "directory")
         tmp = path.with_suffix(f".{os.getpid()}.tmp")
         tmp.unlink(missing_ok=True)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(tmp))
+        os.chmod(tmp, 0o600)
         server.listen(16)
         # Readers poll for the final name, so they only connect once it listens.
         os.replace(tmp, path)
@@ -261,9 +288,18 @@ class Cp2Host:
 
         def accept_loop() -> None:
             while True:
-                conn, _ = server.accept()
-                with conn:
-                    socket.send_fds(conn, [message], fds)
+                try:
+                    conn, _ = server.accept()
+                    with conn:
+                        if (uid := _peer_uid(conn)) != os.getuid():
+                            logger.warning("engram cp2 host: refused uid %d", uid)
+                            continue
+                        socket.send_fds(conn, [message], fds)
+                except OSError as e:
+                    if server.fileno() == -1:
+                        return
+                    # One broken reader must not stop the export for the rest.
+                    logger.warning("engram cp2 host: reader handshake failed: %s", e)
 
         threading.Thread(
             target=accept_loop, name="engram-cp2-host", daemon=True
@@ -285,27 +321,37 @@ def cp2_host_add_layer(
     _host.add_layer(layer_id, num_rows)
 
 
+def _read_header(conn: socket.socket, path: Path) -> tuple[_Cp2Header, list[int]]:
+    data, fds = b"", []
+    try:
+        while len(data) < 8 or len(data) < 8 + int.from_bytes(data[:8], "little"):
+            chunk, got, _, _ = socket.recv_fds(conn, 1 << 20, 64)
+            fds += got
+            if not chunk:
+                raise ConnectionError(f"engram cp2: {path} closed mid-header")
+            data += chunk
+        n = int.from_bytes(data[:8], "little")
+        return msgspec.json.decode(data[8 : 8 + n], type=_Cp2Header), fds
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+
+
 def _recv_header(shard: int, timeout_s: float) -> tuple[_Cp2Header, list[int]]:
     path = _socket_path(shard)
     deadline = time.monotonic() + timeout_s
     last_log = 0.0
     while True:
         try:
+            _check_private(path.parent, stat.S_ISDIR, "directory")
+            _check_private(path, stat.S_ISSOCK, "socket")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(max(10.0, deadline - time.monotonic()))
                 conn.connect(str(path))
-                data, fds = b"", []
-                while True:
-                    chunk, got, _, _ = socket.recv_fds(conn, 1 << 20, 64)
-                    if not chunk:
-                        break
-                    data += chunk
-                    fds += got
-                    if len(data) >= 8 and len(data) >= 8 + int.from_bytes(
-                        data[:8], "little"
-                    ):
-                        break
-            n = int.from_bytes(data[:8], "little")
-            return msgspec.json.decode(data[8 : 8 + n], type=_Cp2Header), fds
+                if (uid := _peer_uid(conn)) != os.getuid():
+                    raise PermissionError(f"engram cp2: {path} is served by uid {uid}")
+                return _read_header(conn, path)
         except (FileNotFoundError, ConnectionRefusedError):
             now = time.monotonic()
             if now > deadline:
@@ -342,6 +388,10 @@ class _Reader:
                     raise ValueError(f"engram cp2: host shard {k} sent {header}")
                 if len(fds) != len(header.layers):
                     raise ValueError(f"engram cp2: host shard {k} sent {len(fds)} fds")
+                row_bytes = cp2_code_bytes(dim) + 2
+                for info in header.layers:
+                    if info.size < info.rows * row_bytes:
+                        raise ValueError(f"engram cp2: host shard {k} sent {info}")
                 for info, fd in zip(header.layers, fds):
                     base = import_and_map_alloc(
                         None, fd, info.size, device_id, use_fabric=False, peer_rank=k

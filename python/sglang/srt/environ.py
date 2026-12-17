@@ -2179,7 +2179,8 @@ class Envs:
     # >0: this worker reads its Engram rows from that many CP2 host shards over
     # NVLink instead of its own tables.
     SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS = EnvInt(0)
-    # Unix sockets the hosts export their shards on; shared by hosts and readers.
+    # Unix sockets the hosts export their shards on: one private (0700, same uid)
+    # directory per deployment, shared only by its hosts and readers.
     SGLANG_DSV41_ENGRAM_CP2_SOCKET_DIR = EnvStr("/tmp/sglang-engram-cp2")
     # How long a reader waits for every host to publish its shards.
     SGLANG_DSV41_ENGRAM_CP2_CONNECT_TIMEOUT_S = EnvFloat(3600.0)
