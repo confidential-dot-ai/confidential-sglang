@@ -503,6 +503,9 @@ class DecodeRequest:
     # When a page move first saw this rank's receive fail (`time.monotonic()`);
     # the release timeout of a later hold starts there.
     receive_failed_at: Optional[float] = None
+    # Aborted by an AbortReq (client or router cancel) while bootstrapping or
+    # receiving; its failed poll is a cancellation, not a transfer fault.
+    cancelled: bool = False
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -1359,6 +1362,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req in self.queue.items():
             if recv_req.matches(decode_req.req.rid):
                 logger.debug(f"Abort prealloc queue request. {decode_req.req.rid=}")
+                decode_req.cancelled = True
                 decode_req.kv_receiver.abort()
                 if get_parallel().pp_size > 1:
                     prepare_abort(decode_req.req, "Aborted by AbortReq.")
@@ -1546,7 +1550,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     error_message += f" with exception {e}"
                     is_propagated = getattr(e, "is_from_another_rank", False)
                 # Mute error message for propagated exceptions to avoid duplicate logging
-                if is_propagated:
+                if is_propagated or decode_req.cancelled:
                     logger.debug(error_message)
                 else:
                     logger.error(error_message)
@@ -1556,7 +1560,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                 )
                 if self.scheduler.metrics_reporter.enable_metrics:
-                    self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                    collector = self.scheduler.metrics_collector
+                    if decode_req.cancelled:
+                        collector.increment_cancelled_transfer_reqs()
+                    else:
+                        collector.increment_bootstrap_failed_reqs()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
@@ -3505,6 +3513,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         for decode_req in self.queue.items():
             if recv_req.matches(decode_req.req.rid):
                 logger.debug(f"Abort transfer queue request. {decode_req.req.rid=}")
+                decode_req.cancelled = True
                 if decode_req.host_staged:
                     # Keep the host destination alive until prefill stops writing.
                     prepare_abort(decode_req.req, "Aborted by AbortReq.")
@@ -3755,6 +3764,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if self.scheduler.metrics_reporter.enable_metrics:
             self.scheduler.metrics_collector.increment_transfer_failed_reqs()
 
+    def _record_cancelled_transfer(self) -> None:
+        if self.scheduler.metrics_reporter.enable_metrics:
+            self.scheduler.metrics_collector.increment_cancelled_transfer_reqs()
+
     def _abort_failed_transfer(self, decode_req: DecodeRequest) -> None:
         if self._is_host_destination(decode_req):
             decode_req.kv_receiver.abort()
@@ -3860,7 +3873,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     error_message += " (HiCache local restore failed on this rank)"
                 self._clean_hicache_prefetch_resources(decode_req)
                 # Mute error message for propagated exceptions to avoid duplicate logging
-                if is_propagated:
+                if is_propagated or decode_req.cancelled:
                     logger.debug(error_message)
                 else:
                     logger.error(error_message)
@@ -3902,7 +3915,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     )
                 )
                 indices_to_remove.add(i)
-                self._record_transfer_failure(failure_reason)
+                if decode_req.cancelled:
+                    self._record_cancelled_transfer()
+                else:
+                    self._record_transfer_failure(failure_reason)
                 continue
             elif poll == KVPoll.Success:
                 if self._is_host_destination(decode_req):
@@ -3949,9 +3965,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self.scheduler.request_retirer.release(
                         decode_req.req, checkpoint=False
                     )
-                    self._record_transfer_failure(
-                        decode_req.req.finished_reason.message
-                    )
+                    if decode_req.cancelled:
+                        self._record_cancelled_transfer()
+                    else:
+                        self._record_transfer_failure(
+                            decode_req.req.finished_reason.message
+                        )
                 else:
                     transferred_reqs.append(decode_req.req)
             elif poll in [

@@ -546,6 +546,7 @@ def _make_decode_req(room, idx, mgr, n_prefill_ranks=1):
         pending_metadata=None,
         pending_receive=None,
         receive_failed_at=None,
+        cancelled=False,
     )
 
 
@@ -906,6 +907,7 @@ def _make_failed_req(mgr, room, idx, abort_notified, notifiable=True):
         pending_receive=None,
         receive_failed_at=None,
         is_rebootstrap=False,
+        cancelled=False,
     )
 
 

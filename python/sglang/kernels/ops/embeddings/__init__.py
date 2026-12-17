@@ -24,6 +24,22 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="embeddings.engram_cp2_gather",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.embeddings.engram_cp2:engram_cp2_gather",
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="embeddings.engram_cp2_gather_peer",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.embeddings.engram_cp2:engram_cp2_gather_peer",
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="embeddings.engram_rows_to_token_major",
         backend=KernelBackend.TRITON,
         target=(

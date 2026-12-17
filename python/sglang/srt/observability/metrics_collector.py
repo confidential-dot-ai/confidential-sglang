@@ -725,6 +725,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="The number of transfer failed requests.",
             labelnames=labels.keys(),
         )
+        self.num_cancelled_transfer_reqs = Counter(
+            name="sglang:num_cancelled_transfer_reqs_total",
+            documentation="Decode requests cancelled (client or router abort) while bootstrapping or receiving KV; not counted as bootstrap or transfer failures.",
+            labelnames=labels.keys(),
+        )
         self.num_prefill_retries_total = Counter(
             name="sglang:num_prefill_retries_total",
             documentation="Total number of prefill retries.",
@@ -1500,6 +1505,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def increment_transfer_failed_reqs(self) -> None:
         self.num_transfer_failed_reqs.labels(**self.labels).inc(1)
+
+    def increment_cancelled_transfer_reqs(self) -> None:
+        self.num_cancelled_transfer_reqs.labels(**self.labels).inc(1)
 
     def increment_decode_host_receive_reqs(self) -> None:
         self.num_decode_host_receive_reqs.labels(**self.labels).inc(1)
