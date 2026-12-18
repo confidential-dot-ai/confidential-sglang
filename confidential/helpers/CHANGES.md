@@ -409,3 +409,22 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   loopback edit still applies once. Pin moved for conn `3b477be9…10ed68`.
   bootstrap, engine, network, disagg_service and decode unchanged.
 - `harden_http.py`, `harden_media.py`: pinned sources unchanged.
+
+## Upstream merge to 7186d906a9 (2026-12-18)
+
+- `harden_dist.py`: `engine.py` reserves a socket for the new
+  `--metrics-server-port` (#58549) and coordinates weight-cache snapshots
+  (#57978, daemon mode stays refused); `disagg_service.py` allows the fake
+  transfer backend (#58015); `common/conn.py` carries the prefill watermark
+  policy through bootstrap (#56416) and bounds the rebootstrap connect
+  (#49445); `decode.py` takes fork main's cancelled-transfer counter. The
+  bootstrap/engine/network/text edits still apply once. Pins moved for
+  engine `67a3e295…2f5d`, disagg_service `4f6fd14d…c275`, decode
+  `e3ac276b…d790` and conn `1ec974e9…1bfa`.
+- `harden_http.py`: `http_server.py` gains the dedicated metrics listener
+  (#58549), the `param` field on refusal errors (#59084) and the Epochal web
+  search provider (#57385, env-gated like Exa). No new route. The launcher
+  guard now also refuses `--metrics-server-port`: it starts a second uvicorn
+  listener outside the route allowlist; `/metrics` on the main port is
+  unchanged. Pin moved for `http` `62c7a36b…b193`; `launch` unchanged.
+- `harden_media.py`: pinned media files unchanged.

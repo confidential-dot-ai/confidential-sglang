@@ -217,10 +217,12 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
             # Only fields ServerArgs still has (upstream dropped smg_grpc_mode): a
             # missing one would raise AttributeError at every boot.
             fields = dict.fromkeys(("encoder_only", "grpc_mode", "grpc_port", "use_ray"), False)
-            for field in (*fields, "SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT", "DUMPER_SERVER_PORT"):
+            for field in (*fields, "metrics_server_port", "SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT",
+                          "DUMPER_SERVER_PORT"):
                 envs = SimpleNamespace(**{name: SimpleNamespace(get=lambda n=name: n == field)
                                          for name in ("SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT")})
-                args = SimpleNamespace(**{k: k == field for k in fields})
+                args = SimpleNamespace(**{k: k == field for k in fields},
+                                       metrics_server_port=9100 if field == "metrics_server_port" else None)
                 environ = {"DUMPER_SERVER_PORT": "reuse"} if field == "DUMPER_SERVER_PORT" else {}
                 with patch.dict(sys.modules, {"sglang.srt.environ": SimpleNamespace(envs=envs)}), \
                         patch.dict(os.environ, environ):

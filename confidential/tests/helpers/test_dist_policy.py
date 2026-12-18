@@ -167,7 +167,8 @@ class DistPolicyTests(unittest.TestCase):
     def test_kv_bootstrap_is_loopback_whatever_the_request(self):
         servers = []
         mode = type("DisaggregationMode", (str,), {"PREFILL": "prefill", "NULL": "null"})
-        ns = functions(self.disagg_service, "start_disagg_service", DisaggregationMode=mode, TransferBackend=str,
+        backend = type("TransferBackend", (str,), {"FAKE": "fake"})
+        ns = functions(self.disagg_service, "start_disagg_service", DisaggregationMode=mode, TransferBackend=backend,
                        get_disagg=lambda: SimpleNamespace(disaggregation_mode="prefill",
                                                           disaggregation_transfer_backend="mooncake",
                                                           enable_pd_role_switch=False,
@@ -209,7 +210,7 @@ class DistPolicyTests(unittest.TestCase):
                               encode_route_versions=lambda versions: (None, None))
             for host in ("0.0.0.0", "::", "10.0.0.5"):
                 manager = SimpleNamespace(
-                    dist_init_addr=None, bootstrap_host=host, bootstrap_port=8999, kv_args=SimpleNamespace(page_size=1),
+                    dist_init_addr=None, bootstrap_host=host, bootstrap_port=8999, kv_args=SimpleNamespace(page_size=1, watermark_policy=None),
                     supported_versions=None, _required_aux_item_lens=lambda: [],
                     _register_topology_row=lambda url, payload: urls.append(url),
                     _registered_attn_tp_cp=lambda: ((0, 0), (0, 0)), **dict.fromkeys(

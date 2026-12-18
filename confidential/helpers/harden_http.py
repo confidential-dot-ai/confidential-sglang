@@ -11,7 +11,7 @@ from pathlib import Path
 
 # The reviewed confidential-sglang files (fork main merged with upstream
 # f427939291): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
-SOURCE_HASHES = {'pd': {'http': 'bb58cf48b47d440d360a34f6a87c4cde5ff49b66c8caf74de0291226baef37dd', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
+SOURCE_HASHES = {'pd': {'http': '62c7a36b089e639610ed43d845a39dbd47fe20f91158896ff6843b3efcbab193', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
 
 SERVING_HANDLERS = frozenset(['health_generate', 'ready', 'get_model_info', 'model_info', 'get_server_info', 'server_info', 'get_load', 'generate_request', 'encode_request', 'classify_request', 'parse_function_call_request', 'separate_reasoning_request', 'openai_v1_completions', 'openai_v1_chat_completions', 'openai_v1_embeddings', 'openai_v1_classify', 'openai_v1_tokenize', 'openai_v1_detokenize', 'openai_v1_audio_transcriptions', 'openai_v1_realtime_transcription', 'available_models', 'retrieve_model', 'v1_score_request', 'v1_responses_request', 'v1_retrieve_responses', 'v1_cancel_responses', 'v1_rerank_request', 'ollama_chat', 'ollama_generate', 'ollama_tags', 'ollama_show', 'anthropic_v1_messages', 'anthropic_v1_count_tokens', 'sagemaker_health', 'sagemaker_chat_completions', 'vertex_generate', 'sglang_root', 'ollama_root'])
 
@@ -121,13 +121,15 @@ def harden_launcher(source):
     run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_server")
     # These images deploy only the Python HTTP frontend. Alternate listeners
     # have separate route tables and must not bypass this policy.
-    # DUMPER_SERVER_PORT starts the debug dumper's own HTTP listener.
+    # DUMPER_SERVER_PORT starts the debug dumper's own HTTP listener;
+    # --metrics-server-port starts a separate metrics-only uvicorn listener.
     guard = (
         "    import os\n"
         "    from sglang.srt.environ import envs\n"
         "    if (envs.SGLANG_RUST_SERVER.get() or server_args.encoder_only\n"
         "            or server_args.grpc_mode\n"
         "            or server_args.grpc_port or envs.SGLANG_GRPC_PORT.get() or server_args.use_ray\n"
+        "            or server_args.metrics_server_port is not None\n"
         "            or 'DUMPER_SERVER_PORT' in os.environ):\n"
         "        raise RuntimeError('This image supports only the hardened Python HTTP frontend')\n"
     )
