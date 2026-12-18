@@ -6,6 +6,10 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 register_op("embeddings.vocab_parallel_embedding", KernelBackend.TRITON)
 register_op("embeddings.engram_gather", KernelBackend.TRITON)
+register_op("embeddings.engram_cp2_gather", KernelBackend.TRITON, module="engram_cp2")
+register_op(
+    "embeddings.engram_cp2_gather_peer", KernelBackend.TRITON, module="engram_cp2"
+)
 register_op(
     "embeddings.engram_gather_host_int8",
     KernelBackend.TRITON,

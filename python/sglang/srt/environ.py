@@ -2521,6 +2521,20 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    # 2-bit CP (trellis) Engram tables, served from GPU memory of host workers
+    # (engram_cp2.py). Directory with cp2_index.json, the row shards and cp2_tlut.
+    SGLANG_DSV41_ENGRAM_CP2_DIR = EnvStr(None)
+    # "k/n": this worker keeps row shard k of n of every CP2 table on its GPU and
+    # exports it to readers on the same host.
+    SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD = EnvStr(None)
+    # >0: this worker reads its Engram rows from that many CP2 host shards over
+    # NVLink instead of its own tables.
+    SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS = EnvInt(0)
+    # Unix sockets the hosts export their shards on: one private (0700, same uid)
+    # directory per deployment, shared only by its hosts and readers.
+    SGLANG_DSV41_ENGRAM_CP2_SOCKET_DIR = EnvStr("/tmp/sglang-engram-cp2")
+    # How long a reader waits for every host to publish its shards.
+    SGLANG_DSV41_ENGRAM_CP2_CONNECT_TIMEOUT_S = EnvFloat(3600.0)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

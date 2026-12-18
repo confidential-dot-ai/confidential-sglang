@@ -67,6 +67,12 @@ from sglang.srt.layers.dp_attention import (
     note_dp_exchange_in_prefill_graph,
     world_dp_gather_enabled,
 )
+from sglang.srt.layers.engram_cp2 import (
+    Cp2PeerTable,
+    cp2_host_add_layer,
+    cp2_host_shard,
+    cp2_read_shards,
+)
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -1412,10 +1418,14 @@ class EngramEmbedding(nn.Module):
         *,
         weight_dtype: torch.dtype = torch.float8_e4m3fn,
         layout: Optional[EngramLayout] = None,
+        num_engram_layers: int = 1,
     ):
         super().__init__()
         self.dim = dim
         mxfp4 = self.mxfp4 = weight_dtype == torch.uint8
+        self.layer_id = layer_id
+        self.num_embeddings = num_embeddings
+        self.num_engram_layers = num_engram_layers
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
         self.host_table: Optional[_HostTable] = None
@@ -1425,6 +1435,7 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         self.staged_table = None
+        self.cp2_reader: Optional[Cp2PeerTable] = None
         config = resolve_engram_config(len(column_bounds) - 1)
         model_ops = _get_model_ops()
         if weight_dtype == torch.int8 and config.lookup == EngramLookup.PEER_READ:
@@ -1450,6 +1461,25 @@ class EngramEmbedding(nn.Module):
         self.rows = row_end - self.row_start
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
+        if cp2_host_shard() is not None and self.tp_size != 1:
+            raise ValueError("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD needs --tp-size 1")
+        if cp2_host_shard() is not None and cp2_read_shards() > 0:
+            # A host only serves once all its layers load; reading first deadlocks.
+            raise ValueError(
+                "Set SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD or "
+                "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS on a worker, not both"
+            )
+        if cp2_read_shards() > 0:
+            if envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.get():
+                raise ValueError(
+                    "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS reads the CP2 hosts' tables; "
+                    "unset SGLANG_DSV41_ENGRAM_CPU_STAGING"
+                )
+            # No weight / scale parameters: the loader skips this layer's own table.
+            self.cp2_reader = Cp2PeerTable(layer_id, num_embeddings, dim)
+            self.lookup = None
+            self._cols_per_rank = None
+            return
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         if envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.get():
@@ -1619,6 +1649,12 @@ class EngramEmbedding(nn.Module):
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
         it after loading."""
+        if self.cp2_reader is not None:
+            self.cp2_reader.connect(label)
+        if cp2_host_shard() is not None:
+            cp2_host_add_layer(
+                self.layer_id, self.num_embeddings, self.dim, self.num_engram_layers
+            )
         if self._offload_backend is not None:
             self._offload_backend.finish_load(label)
             return
@@ -1634,6 +1670,10 @@ class EngramEmbedding(nn.Module):
         *,
         cp_all_tokens: bool = False,
     ) -> torch.Tensor:
+        if self.cp2_reader is not None:
+            assert self.cp2_reader.ready, "CP2 host shards are mapped in finish_load"
+            # Every row is mapped here, as with peer shards: no collective.
+            return self.cp2_reader.lookup(indices)
         if self.staged_table is not None:
             return self.staged_table.lookup(indices)
         if self._offload_backend is not None:
@@ -1993,6 +2033,7 @@ class Engram(nn.Module):
             column_bounds=layout.column_bounds(self.layer_hash_index),
             weight_dtype=dtype,
             layout=layout,
+            num_engram_layers=len(layout.layer_ids),
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(

@@ -77,6 +77,9 @@ class _Receiver:
     def clear(self):
         self.cleared = True
 
+    def abort(self):
+        self._poll = KVPoll.Failed
+
     def failure_exception(self):
         raise KVTransferError(
             7, "Failed due to an unknown reason from another rank", True
@@ -93,6 +96,7 @@ def _decode_req(rid, poll):
         hicache_restore_status=None,
         host_staged=False,
         pending_metadata=None,
+        cancelled=False,
     )
 
 
@@ -111,6 +115,7 @@ def _transfer_queue(decode_reqs):
     queue._commit_transfer_to_req = MagicMock()
     queue._record_transfer_failure = MagicMock()
     queue.request_retirer = leaving_retirer()
+    queue._record_cancelled_transfer = MagicMock()
     queue.scheduler = SimpleNamespace(
         enable_decode_hicache=False,
         enable_hisparse=False,
@@ -174,6 +179,23 @@ class TestPopTransferredFollowsConsensusOutcome(_PopTransferredCase):
         self.assertEqual(reqs, [])
         self.assertEqual(outcomes, {"f": True})
         self.assertEqual(list(queue.queue.items()), [])
+
+    def test_cancelled_receive_is_not_a_transfer_failure(self):
+        """A decode request aborted by its client (the router cancels the paired
+        decode when prefill answers 429) must not count as a KV transfer failure."""
+        cancelled = _decode_req("c", KVPoll.WaitingForInput)
+        broken = _decode_req("b", KVPoll.Failed)
+        queue = _transfer_queue([cancelled, broken])
+        abort = SimpleNamespace(matches=lambda rid: rid == "c")
+
+        queue._abort_receiving(abort)
+        queue.move_transferred(IndexedReqList(ListKind.WAITING))
+
+        self.assertEqual(list(queue.queue.items()), [])
+        queue._record_cancelled_transfer.assert_called_once_with()
+        queue._record_transfer_failure.assert_called_once_with(
+            "Failed due to an unknown reason from another rank"
+        )
 
     def test_non_pp_path_keeps_the_request_list(self):
         admitted = _decode_req("s", KVPoll.Success)

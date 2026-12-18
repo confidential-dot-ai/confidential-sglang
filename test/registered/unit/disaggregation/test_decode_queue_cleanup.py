@@ -258,6 +258,7 @@ def _gated_decode_req(poll, restore_status):
         hicache_restore_status=restore_status,
         pending_metadata=None,
         pending_receive=None,
+        cancelled=False,
     )
 
 

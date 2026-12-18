@@ -179,5 +179,90 @@ def test_gather_reads_host_and_device_tables_and_zeros_unowned_rows(mxfp4, host)
     torch.testing.assert_close(out.cpu(), want, rtol=0, atol=0)
 
 
+def _cp2_table(rows: int):
+    gen = torch.Generator().manual_seed(1)
+    codes = torch.randint(0, 1 << 16, (rows, _DIM // 8), generator=gen).to(torch.uint16)
+    scales = (torch.rand(rows, generator=gen) + 0.5).to(torch.bfloat16)
+    tlut = torch.randn(512, 2, generator=gen)
+    return codes.cuda(), scales.cuda(), tlut.cuda()
+
+
+def _cp2_reference(
+    codes: torch.Tensor, scales: torch.Tensor, tlut: torch.Tensor
+) -> torch.Tensor:
+    # Sequential trellis recursion over the MSB-first bitstream, wrapped for the
+    # tail-biting overlap: s_0 = bits[0:16], s_t = (s_{t-1} << 4 | next 4 bits) & 0xFFFF.
+    words = codes.cpu().to(torch.int64) & 0xFFFF
+    shifts = torch.arange(15, -1, -1)
+    bits = ((words.unsqueeze(-1) >> shifts) & 1).flatten(-2)
+    bits = torch.cat([bits, bits[:, :12]], dim=1)
+    states = [(bits[:, :16] << shifts).sum(-1)]
+    for t in range(1, _DIM // 2):
+        nibble = (bits[:, 12 + 4 * t : 16 + 4 * t] << torch.arange(3, -1, -1)).sum(-1)
+        states.append(((states[-1] << 4) & 0xFFFF) | nibble)
+    s = torch.stack(states, dim=1)
+    h = (s + 1) * s
+    pairs = tlut.cpu()[(h >> 6) & 511].clone()
+    pairs[..., 0] *= 1 - 2 * ((h >> 15) & 1)
+    rows = pairs.flatten(-2) * scales.cpu().float().unsqueeze(-1)
+    return rows.to(torch.bfloat16).cuda()
+
+
+def test_engram_cp2_gather_matches_the_trellis_recursion() -> None:
+    """CP2 rows decode as the tail-biting trellis does, including the wrapped last
+    steps; ids outside the table's [row_lo, row_lo + rows) come out as zero rows."""
+    from sglang.kernels.ops.embeddings.engram_cp2 import engram_cp2_gather
+
+    codes, scales, tlut = _cp2_table(rows=96)
+    row_lo = 1000
+    ids = torch.cat(
+        [
+            torch.randperm(96, device="cuda") + row_lo,
+            torch.tensor([0, row_lo + 96], device="cuda"),
+        ]
+    )
+    out = torch.empty(ids.numel(), _DIM, dtype=torch.bfloat16, device="cuda")
+    engram_cp2_gather(codes, scales, tlut, ids, out, row_lo=row_lo)
+    expected = _cp2_reference(codes, scales, tlut)[ids[:96] - row_lo]
+    _assert_bits_equal(out[:96], expected)
+    assert not out[96:].any()
+
+
+def test_engram_cp2_gather_peer_reads_each_row_from_its_owner() -> None:
+    """Rows split over two shard buffers (codes, then bf16 scales) gather from the
+    shard that owns each id, as from one table."""
+    from sglang.kernels.ops.embeddings.engram_cp2 import (
+        engram_cp2_gather,
+        engram_cp2_gather_peer,
+    )
+
+    codes, scales, tlut = _cp2_table(rows=100)
+    bounds = ((0, 37), (37, 100))
+    shards, starts, code_bias, scale_bias = [], [], [], []
+    for lo, hi in bounds:
+        rows = hi - lo
+        buf = torch.cat(
+            [codes[lo:hi].view(torch.uint8).flatten(), scales[lo:hi].view(torch.uint8)]
+        )
+        shards.append(buf)
+        starts.append(lo)
+        code_bias.append(buf.data_ptr() - lo * (_DIM // 4))
+        scale_bias.append(buf.data_ptr() + rows * (_DIM // 4) - lo * 2)
+    ids = torch.randint(0, 100, (5, 16), device="cuda")
+    out = torch.empty(5, 16, _DIM, dtype=torch.bfloat16, device="cuda")
+    engram_cp2_gather_peer(
+        ids,
+        out,
+        torch.tensor(code_bias, device="cuda"),
+        torch.tensor(scale_bias, device="cuda"),
+        torch.tensor(starts, device="cuda"),
+        tlut,
+        _DIM,
+    )
+    local = torch.empty(ids.numel(), _DIM, dtype=torch.bfloat16, device="cuda")
+    engram_cp2_gather(codes, scales, tlut, ids.flatten(), local)
+    _assert_bits_equal(out.view(-1, _DIM), local)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
