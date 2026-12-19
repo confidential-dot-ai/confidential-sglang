@@ -24,11 +24,16 @@ grammars expressible as a *token-level deterministic finite automaton* (regex,
 and JSON schema through outlines-core's schema -> regex conversion). A DFA
 compiles once into three tables --
 
-  - ``mask_words``: per-state packed allowed-token bitmask [S + 1, ceil(V / 32)]
-    (the xgrammar bitmask layout: bit ``t % 32`` of word ``t // 32``, set =
-    allowed; the extra last row is DEAD, allow-all)
+  - ``mask_rows`` / ``mask_index``: the distinct packed allowed-token
+    bitmasks [M, ceil(V / 32)] (the xgrammar bitmask layout: bit ``t % 32`` of
+    word ``t // 32``, set = allowed) and each state's row [S + 1]; the extra
+    last state is DEAD, allow-all. Most states sit inside a literal and share
+    a handful of rows, so M is usually far below S.
   - ``trans_keys`` / ``trans_vals``: the sparse transition map, as a sorted
     key array (``state * vocab_size + token``) plus next-state values
+  - ``default_next``: per state, where an allowed token without an explicit
+    edge goes (DEAD when every allowed token has an edge; device_fsm_lift.py
+    uses it for free-text rows that allow nearly the whole vocabulary)
 
 -- after which masking a row and advancing a state are fixed-shape tensor ops
 (index_select / searchsorted / where) that need no host round trip. The
@@ -39,10 +44,13 @@ pool indexed by the request's pool slot (dspark_device_grammar.py).
 The regex is lifted to tokens over UTF-8 bytes, not characters, so tokens that
 end inside a multi-byte character (byte-level BPE splits most CJK) stay legal.
 
-Out of scope: EBNF and structural tags (pushdown automata: an unbounded stack
-does not tabulate). With ``SGLANG_DEVICE_FSM_HOST_FALLBACK=xgrammar`` (the
-default) those requests compile on xgrammar and take the host path; the masks
-share one layout, so both kinds can sit in the same batch.
+EBNF and structural tags (strict tool calls) compile here too when they are
+regular: xgrammar normalizes them to EBNF, device_fsm_ebnf.py builds the byte
+DFA and device_fsm_lift.py lifts it to tokens with tensor ops. Grammars with
+unbounded nesting (any-JSON, recursive EBNF) are pushdown automata, whose
+stack does not tabulate; with ``SGLANG_DEVICE_FSM_HOST_FALLBACK=xgrammar`` (the
+default) they compile on xgrammar and take the host path. The masks share one
+layout, so both kinds can sit in the same batch.
 
 Invariants the speculative integration relies on:
 
@@ -67,11 +75,14 @@ seeds or the regex library's internal numbering.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from collections import deque
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
@@ -120,6 +131,42 @@ def _pack_mask_words(
     return words.view(np.int32)
 
 
+def unique_rows(a: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(ids, first) for the distinct rows of a 2-D integer array, numbered by
+    first occurrence: ``a[first[ids]] == a``. Groups rows by a 64-bit hash and
+    checks each against its representative (exact; falls back to a row-wise
+    unique on a collision)."""
+    wide = np.ascontiguousarray(a, dtype=np.int64)
+    weights = (
+        np.random.default_rng(0x5EED).integers(
+            1, 1 << 62, size=wide.shape[1], dtype=np.int64
+        )
+        | 1
+    )
+    with np.errstate(over="ignore"):
+        h = (wide.view(np.uint64) * weights.view(np.uint64)).sum(
+            axis=1, dtype=np.uint64
+        )
+    _, first, inv = np.unique(h, return_index=True, return_inverse=True)
+    inv = inv.reshape(-1)
+    if not (wide == wide[first[inv]]).all():
+        _, first, inv = np.unique(wide, axis=0, return_index=True, return_inverse=True)
+        inv = inv.reshape(-1)
+    order = np.argsort(first, kind="stable")
+    rank = np.empty_like(order)
+    rank[order] = np.arange(order.size)
+    return rank[inv], first[order]
+
+
+def dedupe_masks(mask: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-state masks [S, W] -> (mask_rows [M, W], mask_index [S])."""
+    ids, first = unique_rows(mask)
+    return (
+        torch.from_numpy(np.ascontiguousarray(mask[first])),
+        torch.from_numpy(ids.astype(np.int32)),
+    )
+
+
 def apply_token_bitmask_(logits: torch.Tensor, bitmask: torch.Tensor) -> None:
     """In place: logits[r, t] = -inf where bit t of bitmask row r is clear.
 
@@ -157,7 +204,7 @@ class DeviceTokenFSM:
     """A token-level DFA compiled to tables. Immutable after compile and shared
     by every request using the grammar; per-request state lives elsewhere.
 
-    Host tables are CPU tensors (``mask_words`` is what ``fill_vocab_mask``
+    Host tables are CPU tensors (``mask_row_host`` is what ``fill_vocab_mask``
     copies); ``on_device`` gives a cached copy for device-side ops.
     """
 
@@ -169,9 +216,11 @@ class DeviceTokenFSM:
         start_state: int,
         accept_sink: int,
         eos_token_ids: Sequence[int],
-        mask_words: torch.Tensor,
+        mask_rows: torch.Tensor,
+        mask_index: torch.Tensor,
         trans_keys: torch.Tensor,
         trans_vals: torch.Tensor,
+        default_next: Optional[torch.Tensor] = None,
         _host: Optional[DeviceTokenFSM] = None,
     ):
         self.vocab_size = int(vocab_size)
@@ -182,19 +231,35 @@ class DeviceTokenFSM:
         # from DEAD stays DEAD (a missing key is DEAD).
         self.dead_state = int(num_real_states)
         self.eos_token_ids = tuple(sorted(int(e) for e in eos_token_ids))
-        self.mask_words = mask_words  # [S + 1, W] int32
+        self.mask_rows = mask_rows  # [M, W] int32
+        self.mask_index = mask_index  # [S + 1] int32 into mask_rows
         self.trans_keys = trans_keys  # [E] int64, sorted
         self.trans_vals = trans_vals  # [E] int32
+        if default_next is None:
+            default_next = torch.full(
+                (self.num_real_states + 1,), self.dead_state, dtype=torch.int32
+            )
+        self.default_next = default_next  # [S + 1] int32
         if _host is None:
             self._keys_np = trans_keys.numpy()
             self._vals_np = trans_vals.numpy()
+            self._default_np = default_next.numpy()
+            self._mask_np = mask_rows.numpy().view(np.uint32)
+            self._mask_index_np = mask_index.numpy()
+            self.has_defaults = bool(
+                (self._default_np[: self.num_real_states] != self.dead_state).any()
+            )
             self._device_cache: Dict[str, DeviceTokenFSM] = {
-                str(mask_words.device): self
+                str(mask_rows.device): self
             }
             self._digest: Optional[str] = None
         else:
             self._keys_np = _host._keys_np
             self._vals_np = _host._vals_np
+            self._default_np = _host._default_np
+            self._mask_np = _host._mask_np
+            self._mask_index_np = _host._mask_index_np
+            self.has_defaults = _host.has_defaults
             self._device_cache = _host._device_cache
             self._digest = _host.digest
 
@@ -342,6 +407,7 @@ class DeviceTokenFSM:
 
         mask = _pack_mask_words(all_src, all_tok, num_real_states + 1, vocab_size)
         mask[num_real_states].fill(-1)  # DEAD: allow-all (invariant 2)
+        mask_rows, mask_index = dedupe_masks(mask)
 
         return DeviceTokenFSM(
             vocab_size=vocab_size,
@@ -349,7 +415,8 @@ class DeviceTokenFSM:
             start_state=0,
             accept_sink=accept_sink,
             eos_token_ids=eos,
-            mask_words=torch.from_numpy(np.ascontiguousarray(mask)),
+            mask_rows=mask_rows,
+            mask_index=mask_index,
             trans_keys=torch.from_numpy(np.ascontiguousarray(keys)),
             trans_vals=torch.from_numpy(np.ascontiguousarray(vals)),
         )
@@ -365,9 +432,11 @@ class DeviceTokenFSM:
                 start_state=self.start_state,
                 accept_sink=self.accept_sink,
                 eos_token_ids=self.eos_token_ids,
-                mask_words=self.mask_words.to(device),
+                mask_rows=self.mask_rows.to(device),
+                mask_index=self.mask_index.to(device),
                 trans_keys=self.trans_keys.to(device),
                 trans_vals=self.trans_vals.to(device),
+                default_next=self.default_next.to(device),
                 _host=self,
             )
             self._device_cache[key] = cached
@@ -401,6 +470,11 @@ class DeviceTokenFSM:
             h.update(np.asarray(self.eos_token_ids, dtype=np.int64).tobytes())
             h.update(self._keys_np.tobytes())
             h.update(self._vals_np.tobytes())
+            if self.has_defaults:
+                # Tokens taking the default path exist only in the masks.
+                h.update(self._default_np.tobytes())
+                h.update(self._mask_np.tobytes())
+                h.update(self._mask_index_np.tobytes())
             self._digest = h.hexdigest()[:16]
         return self._digest
 
@@ -413,12 +487,19 @@ class DeviceTokenFSM:
         i = int(np.searchsorted(self._keys_np, key))
         if i < self._keys_np.size and self._keys_np[i] == key:
             return int(self._vals_np[i])
+        row = self._mask_index_np[state]
+        if (int(self._mask_np[row, token >> 5]) >> (token & 31)) & 1:
+            return int(self._default_np[state])
         return self.dead_state
 
     def allowed_tokens_host(self, state: int) -> np.ndarray:
         """Token ids allowed in ``state`` (all of them for DEAD)."""
         if state >= self.dead_state:
             return np.arange(self.vocab_size)
+        if self._default_np[state] != self.dead_state:
+            row = self._mask_np[self._mask_index_np[state]]
+            bits = np.unpackbits(row.view(np.uint8), bitorder="little")
+            return np.flatnonzero(bits[: self.vocab_size])
         lo = np.searchsorted(self._keys_np, state * self.vocab_size)
         hi = np.searchsorted(self._keys_np, (state + 1) * self.vocab_size)
         return self._keys_np[lo:hi] - state * self.vocab_size
@@ -426,27 +507,32 @@ class DeviceTokenFSM:
     # ---- device-side, fixed-shape operations -----------------------------------
 
     def advance(self, states: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
-        """Next state per (state, token); DEAD where no transition exists."""
+        """Next state per (state, token); DEAD where the token is not allowed."""
         dead = torch.full_like(states, self.dead_state)
-        num_edges = self.trans_keys.numel()
-        if num_edges == 0:
-            return dead
         tokens = tokens.to(torch.int64)
-        keys = states.to(torch.int64) * self.vocab_size + tokens
-        idx = torch.searchsorted(self.trans_keys, keys).clamp_(max=num_edges - 1)
-        hit = (
-            (self.trans_keys[idx] == keys)
-            & (tokens >= 0)
-            & (tokens < self.vocab_size)
-            & (states < self.dead_state)
-        )
-        return torch.where(hit, self.trans_vals[idx].to(states.dtype), dead)
+        valid = (tokens >= 0) & (tokens < self.vocab_size) & (states < self.dead_state)
+        st = states.to(torch.int64).clamp(0, self.dead_state)
+        tok = tokens.clamp(0, self.vocab_size - 1)
+        rows = self.mask_index[st].to(torch.int64)
+        allowed = (self.mask_rows[rows, tok >> 5] >> (tok & 31).to(torch.int32)) & 1
+        nxt = torch.where(allowed == 1, self.default_next[st].to(states.dtype), dead)
+        num_edges = self.trans_keys.numel()
+        if num_edges:
+            keys = st * self.vocab_size + tok
+            idx = torch.searchsorted(self.trans_keys, keys).clamp_(max=num_edges - 1)
+            hit = self.trans_keys[idx] == keys
+            nxt = torch.where(hit, self.trans_vals[idx].to(states.dtype), nxt)
+        return torch.where(valid, nxt, dead)
 
     def mask_logits_(self, logits: torch.Tensor, states: torch.Tensor) -> None:
         """In place: -inf for tokens not allowed in each row's state. ``logits``
         is [..., V], ``states`` the matching leading shape."""
-        rows = self.mask_words.index_select(0, states.reshape(-1).to(torch.int64))
+        idx = self.mask_index.index_select(0, states.reshape(-1).to(torch.int64))
+        rows = self.mask_rows.index_select(0, idx.to(torch.int64))
         apply_token_bitmask_(logits.view(-1, logits.shape[-1]), rows)
+
+    def mask_row_host(self, state: int) -> torch.Tensor:
+        return self.mask_rows[int(self._mask_index_np[state])]
 
 
 def _bfs(seeds: Set[int], adj: Dict[int, List[int]]) -> Set[int]:
@@ -528,7 +614,7 @@ class DeviceFSMGrammar(BaseGrammarObject):
         return _allocate_token_bitmask(vocab_size, batch_size)
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
-        row = self.fsm.mask_words[self.state]
+        row = self.fsm.mask_row_host(self.state)
         width = min(vocab_mask.shape[-1], row.shape[-1])
         vocab_mask[idx, :width].copy_(row[:width])
 
@@ -546,7 +632,8 @@ class DeviceFSMGrammar(BaseGrammarObject):
             rows.append(entry.row)
             states.append(grammar.state)
         for fsm, rows, states in by_fsm.values():
-            words = fsm.mask_words.index_select(0, torch.tensor(states))
+            idx = fsm.mask_index.index_select(0, torch.tensor(states))
+            words = fsm.mask_rows.index_select(0, idx.to(torch.int64))
             width = min(vocab_mask.shape[-1], words.shape[-1])
             vocab_mask[torch.tensor(rows), :width] = words[:, :width].to(
                 vocab_mask.device
@@ -937,9 +1024,21 @@ def _build_regex_from_schema():
         return None
 
 
+def resolve_compile_device(name: Optional[str]) -> torch.device:
+    """``auto``: this thread's current CUDA device when there is one, else CPU.
+    Resolve on the scheduler thread: compiles run on pool threads, whose
+    current CUDA device is not the scheduler's."""
+    if name in (None, "", "auto"):
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device("cpu")
+    return torch.device(name)
+
+
 class DeviceFSMGrammarBackend(BaseGrammarBackend):
-    """Grammar backend producing DeviceFSMGrammar objects for regex and JSON
-    schema. EBNF, structural tags, and JSON the converter cannot express go to
+    """Grammar backend producing DeviceFSMGrammar objects for regex, JSON
+    schema, and the regular EBNF and structural-tag grammars (strict tool calls).
+    Non-regular grammars, and JSON the converter cannot express, go to
     ``fallback_backend`` (host xgrammar by default) when one is given, else
     fail visibly."""
 
@@ -952,6 +1051,7 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         whitespace_pattern: Optional[str] = None,
         fallback_backend: Optional[BaseGrammarBackend] = None,
         max_char_states: Optional[int] = DEFAULT_MAX_CHAR_STATES,
+        compile_device: Union[None, str, torch.device] = "cpu",
     ):
         super().__init__()
         self.vocab_size = int(vocab_size)
@@ -962,6 +1062,14 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         self.fallback_backend = fallback_backend
         self.max_char_states = max_char_states
         self._token_bytes = extract_token_bytes(tokenizer, self.vocab_size)
+        self.compile_device = (
+            compile_device
+            if isinstance(compile_device, torch.device)
+            else resolve_compile_device(compile_device)
+        )
+        self._lift_lock = threading.Lock()
+        self._token_table = None
+        self._compile_stream = None
 
     # ReasonerGrammarBackend (installed with --reasoning-parser) reads these off
     # the backend, not a grammar object.
@@ -1074,12 +1182,102 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         return grammar
 
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
-        return self._fallback("ebnf", key_string, "EBNF is not a regular grammar")
+        try:
+            import xgrammar
+        except ImportError:
+            return self._fallback("ebnf", key_string, "EBNF needs xgrammar to parse")
+        try:
+            text = str(xgrammar.Grammar.from_ebnf(key_string))
+        except (RuntimeError, ValueError) as e:
+            return self._fallback("ebnf", key_string, f"xgrammar cannot parse it: {e}")
+        return self._compile_ebnf(text, "ebnf", key_string)
 
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
-        return self._fallback(
-            "structural_tag", key_string, "structural tags are not regular grammars"
+        try:
+            import xgrammar
+
+            from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+        except ImportError:
+            return self._fallback(
+                "structural_tag", key_string, "structural tags need xgrammar"
+            )
+        try:
+            tag = XGrammarGrammarBackend.normalize_structural_tag(key_string)
+            text = str(xgrammar.Grammar.from_structural_tag(tag))
+        except Exception as e:
+            # The fallback (xgrammar) reports malformed tags the way it always has.
+            return self._fallback(
+                "structural_tag", key_string, f"xgrammar cannot parse it: {e}"
+            )
+        return self._compile_ebnf(text, "structural_tag", key_string)
+
+    def _compile_ebnf(self, text: str, kind: str, key_string: str):
+        from sglang.srt.constrained.device_fsm_ebnf import (
+            GrammarTooLarge,
+            NotRegularGrammar,
+            UnsupportedGrammar,
         )
+
+        start = time.perf_counter()
+        try:
+            fsm = self._lift_ebnf(text)
+        except (NotRegularGrammar, GrammarTooLarge, UnsupportedGrammar) as e:
+            return self._fallback(kind, key_string, str(e))
+        except Exception as e:
+            # Anything else (an unsatisfiable grammar, a compiler bug) is the
+            # host backend's to judge: never fail a request the fallback serves.
+            logger.warning("device_fsm: failed to compile %s: %r", kind, e)
+            return self._fallback(kind, key_string, f"device compile failed: {e!r}")
+        elapsed = time.perf_counter() - start
+        logger.info(
+            "device_fsm: %s compiled on %s in %.3fs (%d states, %d edges)",
+            kind,
+            self.compile_device,
+            elapsed,
+            fsm.num_real_states,
+            fsm.num_edges,
+        )
+        return DeviceFSMGrammar(
+            fsm,
+            key_string,
+            GrammarStats(compilation_time=elapsed, dispatch_type=kind),
+        )
+
+    def _lift_ebnf(self, text: str) -> DeviceTokenFSM:
+        from sglang.srt.constrained.device_fsm_ebnf import compile_ebnf_to_byte_dfa
+        from sglang.srt.constrained.device_fsm_lift import TokenByteTable, lift_byte_dfa
+
+        # Token states cost 8 bytes plus their edges (mask rows are shared), so
+        # this path allows 4x the regex path's character-state bound.
+        max_states = 4 * self.max_char_states if self.max_char_states else 1 << 16
+        dfa = compile_ebnf_to_byte_dfa(text, max_states=max_states)
+        # One lift at a time: each holds a [chunk, V] walk buffer.
+        with self._lift_lock, self._on_compile_device():
+            if self._token_table is None:
+                self._token_table = TokenByteTable(
+                    self._token_bytes,
+                    vocab_size=self.vocab_size,
+                    exclude_ids=self.eos_token_ids,
+                    device=self.compile_device,
+                )
+            return lift_byte_dfa(
+                dfa=dfa,
+                table=self._token_table,
+                eos_token_ids=self.eos_token_ids,
+                max_states=max_states,
+            )
+
+    @contextlib.contextmanager
+    def _on_compile_device(self):
+        if self.compile_device.type != "cuda":
+            yield
+            return
+        with torch.cuda.device(self.compile_device):
+            if self._compile_stream is None:
+                # Side stream: compiles overlap the forward instead of queuing on it.
+                self._compile_stream = torch.cuda.Stream(device=self.compile_device)
+            with torch.cuda.stream(self._compile_stream):
+                yield
 
     def reset(self):
         super().reset()

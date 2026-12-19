@@ -205,7 +205,8 @@ class TestDeviceTokenFSMCore(CustomTestCase):
             eos_token_ids={EOS},
         )
         self.assertEqual(a.digest, b.digest)
-        self.assertTrue(torch.equal(a.mask_words, b.mask_words))
+        self.assertTrue(torch.equal(a.mask_rows, b.mask_rows))
+        self.assertTrue(torch.equal(a.mask_index, b.mask_index))
 
     def test_digest_is_stable_across_hash_seeds(self):
         """TP ranks compile independently; their tables must agree."""
@@ -716,8 +717,10 @@ class TestCreateDeviceFSMBackend(CustomTestCase):
 
         self.assertIsInstance(backend.fallback_backend, XGrammarGrammarBackend)
         self.assertIsInstance(backend.dispatch_regex("[a-z]+"), DeviceFSMGrammar)
+        self.assertIsInstance(backend.dispatch_ebnf('root ::= "hi"'), DeviceFSMGrammar)
+        # Self-embedding is not regular: the xgrammar fallback compiles it.
         self.assertNotIsInstance(
-            backend.dispatch_ebnf('root ::= "hi"'),
+            backend.dispatch_ebnf('root ::= "h" root "i" | "hi"'),
             (DeviceFSMGrammar, InvalidGrammarObject),
         )
 
@@ -754,6 +757,295 @@ class TestCreateDeviceFSMBackend(CustomTestCase):
         )
         self.assertIsInstance(backend, ReasonerGrammarBackend)
         self.assertIsInstance(backend.grammar_backend, DeviceFSMGrammarBackend)
+
+
+# Raw-text vocab for the structural-tag tests: every printable ASCII char plus
+# the multi-char pieces DSV4.1's DSML tool-call format is spelled with.
+_RAW_PIECES = (
+    ["</s>"]
+    + [chr(c) for c in range(32, 127)]
+    + ["\n", "é", "東京", "｜", "｜DSML｜", "</", " calls", " invoke", " name", '="']
+    + ['">\n', '">', " parameter", " string", "true", "false", ">\n", "<think>"]
+    + ["</think>", "get_weather", "run_shell", "Paris", " is"]
+)
+_RAW_EOS = 0
+
+
+class _RawTokenizer:
+    all_special_ids = [_RAW_EOS]
+    eos_token_id = _RAW_EOS
+
+    def __len__(self):
+        return len(_RAW_PIECES)
+
+    def convert_ids_to_tokens(self, ids):
+        return [_RAW_PIECES[i] for i in ids]
+
+    def get_added_vocab(self):
+        return {p: i for i, p in enumerate(_RAW_PIECES) if i != _RAW_EOS}
+
+
+def _raw_encode(text: str) -> list:
+    """Greedy longest-match over _RAW_PIECES."""
+    ids, i = [], 0
+    by_len = sorted(range(1, len(_RAW_PIECES)), key=lambda t: -len(_RAW_PIECES[t]))
+    while i < len(text):
+        t = next(t for t in by_len if text.startswith(_RAW_PIECES[t], i))
+        ids.append(t)
+        i += len(_RAW_PIECES[t])
+    return ids
+
+
+def _dsml_tool_tag(thinking_excludes=True) -> str:
+    def invoke(name, schema):
+        return {
+            "type": "tag",
+            "begin": f'<｜DSML｜ invoke name="{name}">\n',
+            "content": {
+                "type": "json_schema",
+                "json_schema": schema,
+                "style": "deepseek_v4_1_xml",
+            },
+            "end": "</｜DSML｜ invoke>\n",
+        }
+
+    weather = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string"},
+            "days": {"type": "integer"},
+            "unit": {"type": "string", "enum": ["c", "f"]},
+            "opts": {"type": "object", "properties": {"k": {"type": "boolean"}}},
+        },
+        "required": ["city"],
+    }
+    shell = {
+        "type": "object",
+        "properties": {"cmd": {"type": "string"}},
+        "required": ["cmd"],
+    }
+    calls = {
+        "type": "tag",
+        "begin": "<｜DSML｜ calls>\n",
+        "content": {
+            "type": "tags_with_separator",
+            "tags": [invoke("get_weather", weather), invoke("run_shell", shell)],
+            "separator": "",
+            "at_least_one": True,
+            "stop_after_first": False,
+        },
+        "end": "</｜DSML｜ calls>",
+    }
+    fmt = {
+        "type": "triggered_tags",
+        "triggers": ["<｜DSML｜ calls>"],
+        "tags": [calls],
+        "at_least_one": False,
+        "stop_after_first": False,
+    }
+    if thinking_excludes:
+        fmt["excludes"] = ["<think>", "</think>"]
+    return json.dumps({"type": "structural_tag", "format": fmt})
+
+
+_P = "<｜DSML｜ parameter"
+_INV = "<｜DSML｜ invoke"
+
+
+def _calls(body: str) -> str:
+    return f"Sure.\n\n<｜DSML｜ calls>\n{body}</｜DSML｜ calls>"
+
+
+_WEATHER_CALL = _calls(
+    f'{_INV} name="get_weather">\n{_P} name="city" string="true">東京 é</｜DSML｜ parameter>\n'
+    f'{_P} name="days" string="false">3</｜DSML｜ parameter>\n'
+    f'{_P} name="opts" string="false">{{"k": true}}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+)
+
+
+class TestEBNFToByteDFA(CustomTestCase):
+    """device_fsm_ebnf.py on xgrammar's normalized EBNF."""
+
+    def test_strict_tool_call_language(self):
+        import xgrammar
+
+        from sglang.srt.constrained.device_fsm_ebnf import compile_ebnf_to_byte_dfa
+
+        text = str(xgrammar.Grammar.from_structural_tag(_dsml_tool_tag()))
+        dfa = compile_ebnf_to_byte_dfa(text)
+        good = [
+            _WEATHER_CALL,
+            "plain text, no call",
+            _calls(
+                f'{_INV} name="run_shell">\n{_P} name="cmd" string="true">a <b> </｜DSML｜ x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            )
+            + " after",
+        ]
+        bad = {
+            "unknown tool": _calls(
+                f'{_INV} name="get_wether">\n{_P} name="city" string="true">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            ),
+            "missing required": _calls(
+                f'{_INV} name="get_weather">\n{_P} name="days" string="false">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            ),
+            "int not a number": _calls(
+                f'{_INV} name="get_weather">\n{_P} name="city" string="true">x</｜DSML｜ parameter>\n{_P} name="days" string="false">three</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            ),
+            "enum outside set": _calls(
+                f'{_INV} name="get_weather">\n{_P} name="city" string="true">x</｜DSML｜ parameter>\n{_P} name="unit" string="true">k</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            ),
+            "unknown param": _calls(
+                f'{_INV} name="run_shell">\n{_P} name="command" string="true">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            ),
+            "empty calls block": "<｜DSML｜ calls>\n</｜DSML｜ calls>",
+            "excluded text": "a </think> b",
+            "unclosed block": _WEATHER_CALL[: -len("</｜DSML｜ calls>")],
+        }
+        for text_ in good:
+            self.assertTrue(dfa.accepts(text_.encode()), text_)
+        for name, text_ in bad.items():
+            self.assertFalse(dfa.accepts(text_.encode()), name)
+
+    def test_tail_recursion_is_regular_self_embedding_is_not(self):
+        import xgrammar
+
+        from sglang.srt.constrained.device_fsm_ebnf import (
+            NotRegularGrammar,
+            compile_ebnf_to_byte_dfa,
+        )
+
+        tail = compile_ebnf_to_byte_dfa(
+            str(xgrammar.Grammar.from_ebnf('root ::= "a" b\nb ::= "" | "c" b'))
+        )
+        self.assertTrue(tail.accepts(b"acccc"))
+        self.assertFalse(tail.accepts(b"acca"))
+        with self.assertRaises(NotRegularGrammar):
+            compile_ebnf_to_byte_dfa(
+                str(xgrammar.Grammar.from_ebnf('root ::= "(" root ")" | "x"'))
+            )
+
+    def test_negated_class_is_exact_over_unicode(self):
+        from sglang.srt.constrained.device_fsm_ebnf import compile_ebnf_to_byte_dfa
+
+        dfa = compile_ebnf_to_byte_dfa('root ::= [^"\\\\\\0-\\x1f\\u00e9-\\u4e00]')
+        rng = random.Random(0)
+        points = [0x1F, 0x20, 0x22, 0x5C, 0x7F, 0x80, 0xE8, 0xE9, 0x4E00, 0x4E01]
+        points += [0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF]
+        points += [rng.randrange(0x110000) for _ in range(3000)]
+        for cp in points:
+            if 0xD800 <= cp <= 0xDFFF:
+                continue
+            excluded = cp < 0x20 or cp in (0x22, 0x5C) or 0xE9 <= cp <= 0x4E00
+            self.assertEqual(dfa.accepts(chr(cp).encode()), not excluded, hex(cp))
+        self.assertFalse(dfa.accepts(b"\xed\xa0\x80"))  # a UTF-8 encoded surrogate
+
+
+class TestStructuralTagOnDevice(CustomTestCase):
+    """Strict DSV4.1 tool calls compiled to device tables, against xgrammar's own
+    matcher on the same vocabulary."""
+
+    @classmethod
+    def setUpClass(cls):
+        import xgrammar
+
+        cls.vocab = len(_RAW_PIECES)
+        cls.backend = DeviceFSMGrammarBackend(
+            _RawTokenizer(), vocab_size=cls.vocab, eos_token_ids={_RAW_EOS}
+        )
+        cls.grammar = cls.backend.dispatch_structural_tag(_dsml_tool_tag())
+        info = xgrammar.TokenizerInfo(
+            _RAW_PIECES,
+            vocab_type=xgrammar.VocabType.RAW,
+            vocab_size=cls.vocab,
+            stop_token_ids=[_RAW_EOS],
+        )
+        cls.compiled = xgrammar.GrammarCompiler(info).compile_structural_tag(
+            _dsml_tool_tag()
+        )
+
+    def _xg_allowed(self, matcher) -> list:
+        import xgrammar
+
+        mask = xgrammar.allocate_token_bitmask(1, self.vocab)
+        matcher.fill_next_token_bitmask(mask)
+        return [t for t in range(self.vocab) if (int(mask[0, t // 32]) >> (t % 32)) & 1]
+
+    def test_masks_match_xgrammar_along_walks(self):
+        import xgrammar
+
+        self.assertIsInstance(self.grammar, DeviceFSMGrammar)
+        self.assertTrue(self.grammar.fsm.has_defaults)
+        rng = random.Random(0)
+        structural = [t for t, p in enumerate(_RAW_PIECES) if set(p) & set('<>"\n=｜')]
+        for walk in range(30):
+            ours = self.grammar.copy()
+            theirs = xgrammar.GrammarMatcher(self.compiled)
+            forced = _raw_encode(_WEATHER_CALL) if walk % 3 == 0 else []
+            for step in range(200):
+                allowed = ours.fsm.allowed_tokens_host(ours.state).tolist()
+                self.assertEqual(allowed, self._xg_allowed(theirs), (walk, step))
+                if step < len(forced):
+                    t = forced[step]
+                else:
+                    pref = [t for t in allowed if t in structural]
+                    t = rng.choice(pref if pref and rng.random() < 0.6 else allowed)
+                ours.accept_token(t)
+                self.assertTrue(theirs.accept_token(t))
+                if t == _RAW_EOS:
+                    self.assertTrue(ours.is_terminated())
+                    break
+
+    def test_gpu_compile_gives_identical_tables(self):
+        """TP ranks compile independently; a CUDA lift must equal the CPU lift."""
+        if not torch.cuda.is_available():
+            self.skipTest("needs CUDA")
+        gpu = DeviceFSMGrammarBackend(
+            _RawTokenizer(),
+            vocab_size=self.vocab,
+            eos_token_ids={_RAW_EOS},
+            compile_device="cuda",
+        ).dispatch_structural_tag(_dsml_tool_tag())
+        self.assertEqual(gpu.fsm.digest, self.grammar.fsm.digest)
+        self.assertTrue(torch.equal(gpu.fsm.mask_rows, self.grammar.fsm.mask_rows))
+
+    def test_device_advance_and_arena_match_host(self):
+        """Default transitions are gated by the mask bit: a disallowed token
+        goes to DEAD on the device exactly as on the host."""
+        from sglang.srt.constrained.device_fsm_arena import DEAD_STATE, DeviceFSMArena
+
+        fsm = self.grammar.fsm
+        states = torch.arange(fsm.num_real_states + 1, dtype=torch.int32)
+        s = states.repeat_interleave(self.vocab)
+        t = torch.arange(self.vocab).repeat(states.numel())
+        host = torch.tensor(
+            [fsm.advance_host(int(a), int(b)) for a, b in zip(s, t)],
+            dtype=torch.int32,
+        )
+        self.assertTrue(torch.equal(fsm.advance(s, t), host))
+
+        arena = DeviceFSMArena(
+            vocab_size=self.vocab, max_states=4096, max_edges=1 << 16, device="cpu"
+        )
+        arena.place(_toy_fsm_for_vocab(self.vocab))  # something placed before it
+        placement = arena.place(fsm)
+        real = s < fsm.dead_state
+        got = arena.advance(s[real] + placement.grammar_base, t[real])
+        want = torch.where(
+            host[real] == fsm.dead_state,
+            torch.full_like(host[real], DEAD_STATE),
+            host[real] + placement.grammar_base,
+        )
+        self.assertTrue(torch.equal(got, want))
+
+
+def _toy_fsm_for_vocab(vocab: int) -> DeviceTokenFSM:
+    return DeviceTokenFSM.compile(
+        transitions={0: {1: 1}, 1: {2: 1}},
+        start_state=0,
+        final_states={1},
+        vocab_size=vocab,
+        eos_token_ids={_RAW_EOS},
+    )
 
 
 if __name__ == "__main__":

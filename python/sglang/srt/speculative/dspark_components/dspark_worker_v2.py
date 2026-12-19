@@ -529,6 +529,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ),
                 max_states=envs.SGLANG_DEVICE_FSM_ARENA_STATES.get(),
                 max_edges=envs.SGLANG_DEVICE_FSM_ARENA_EDGES.get(),
+                max_masks=envs.SGLANG_DEVICE_FSM_ARENA_MASKS.get(),
             )
             if get_exec().kernel.grammar_backend == "device_fsm"
             and envs.SGLANG_DSPARK_DEVICE_GRAMMAR.get()

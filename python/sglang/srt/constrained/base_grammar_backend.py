@@ -597,4 +597,5 @@ def _create_device_fsm_backend(*, tokenizer, vocab_size: int, eos_token_ids):
         whitespace_pattern=get_serving().constrained_json_whitespace_pattern,
         fallback_backend=fallback,
         max_char_states=envs.SGLANG_DEVICE_FSM_MAX_CHAR_STATES.get(),
+        compile_device=envs.SGLANG_DEVICE_FSM_COMPILE_DEVICE.get(),
     )

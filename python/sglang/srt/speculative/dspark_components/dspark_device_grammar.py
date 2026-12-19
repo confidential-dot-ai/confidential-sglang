@@ -112,6 +112,7 @@ class DsparkDeviceGrammar:
         resolve_pool_size: Callable[[], int],
         max_states: int,
         max_edges: int,
+        max_masks: Optional[int] = None,
     ) -> None:
         self._device = torch.device(device)
         # Resolved on first use: the request pool may not exist at worker init.
@@ -119,6 +120,7 @@ class DsparkDeviceGrammar:
         self._pool_size: Optional[int] = None
         self._max_states = int(max_states)
         self._max_edges = int(max_edges)
+        self._max_masks = max_masks
         self._arena: Optional[DeviceFSMArena] = None
         self._pool: Optional[torch.Tensor] = None
         # rid -> (track key, decode step) of the rows the last device step committed.
@@ -266,6 +268,7 @@ class DsparkDeviceGrammar:
                 vocab_size=vocab_size,
                 max_states=self._max_states,
                 max_edges=self._max_edges,
+                max_masks=self._max_masks,
                 device=self._device,
             )
             # One extra scratch slot absorbs the writes of rows without a grammar.

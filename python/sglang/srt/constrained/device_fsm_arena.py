@@ -19,8 +19,10 @@ kernels per row. The arena instead places every grammar at an offset in one
 global state space, so per-row states are plain ints into shared tables and one
 fixed-shape op masks or advances the whole batch:
 
-  - ``mask_words``   [S_cap, W] int32, xgrammar bitmask layout
-  - ``default_next`` [S_cap] int32, the next state for a token without an edge
+  - ``mask_rows``    [M_cap, W] int32, xgrammar bitmask layout; row 0 allows all
+  - ``mask_index``   [S_cap] int32, each state's row in ``mask_rows``
+  - ``default_next`` [S_cap] int32, the next state for an allowed token
+                     without an edge (a disallowed one goes to DEAD)
   - ``trans_keys``   [E_cap] int64, ``global_state * V + token``, sorted;
                      the unused tail holds INT64_MAX
   - ``trans_vals``   [E_cap] int32
@@ -33,10 +35,11 @@ fall back to the first of them on any other token, and enter the grammar's
 start state once the terminator completes -- the wrapper's host semantics
 without strict-thinking filters.
 
-Placements are bump-allocated in increasing state order, so the key array stays
-sorted without moving existing entries. When the arena is full the caller
-``reset``s it (bumping ``epoch``) and re-initializes every request's state from
-its host mirror. Tensor addresses never change after allocation.
+Placements are bump-allocated (states, mask rows, edges) in increasing order,
+so the key array stays sorted without moving existing entries. When the arena
+is full the caller ``reset``s it (bumping ``epoch``) and re-initializes every
+request's state from its host mirror. Tensor addresses never change after
+allocation.
 """
 
 from __future__ import annotations
@@ -60,6 +63,8 @@ logger = logging.getLogger(__name__)
 FREE_STATE = 0
 DEAD_STATE = 1
 _NUM_RESERVED_STATES = 2
+_ALLOW_ALL_MASK = 0
+_NUM_RESERVED_MASKS = 1
 _KEY_PAD = torch.iinfo(torch.int64).max
 
 
@@ -71,6 +76,7 @@ class ArenaPlacement(msgspec.Struct, frozen=True):
     think_len: int
     num_states: int
     num_edges: int
+    num_masks: int = 0
 
     @property
     def grammar_base(self) -> int:
@@ -112,17 +118,29 @@ def _think_edges(
 
 class DeviceFSMArena:
     def __init__(
-        self, *, vocab_size: int, max_states: int, max_edges: int, device
+        self,
+        *,
+        vocab_size: int,
+        max_states: int,
+        max_edges: int,
+        device,
+        max_masks: Optional[int] = None,
     ) -> None:
         if max_states <= _NUM_RESERVED_STATES:
             raise ValueError(f"arena needs more than {_NUM_RESERVED_STATES} states")
         self.vocab_size = int(vocab_size)
         self.max_states = int(max_states)
         self.max_edges = int(max_edges)
+        self.max_masks = int(max_masks) if max_masks is not None else self.max_states
+        if self.max_masks <= _NUM_RESERVED_MASKS:
+            raise ValueError(f"arena needs more than {_NUM_RESERVED_MASKS} mask rows")
         self.device = torch.device(device)
         width = bitmask_width(self.vocab_size)
-        self.mask_words = torch.full(
-            (self.max_states, width), -1, dtype=torch.int32, device=self.device
+        self.mask_rows = torch.full(
+            (self.max_masks, width), -1, dtype=torch.int32, device=self.device
+        )
+        self.mask_index = torch.full(
+            (self.max_states,), _ALLOW_ALL_MASK, dtype=torch.int32, device=self.device
         )
         self.default_next = torch.full(
             (self.max_states,), DEAD_STATE, dtype=torch.int32, device=self.device
@@ -137,6 +155,7 @@ class DeviceFSMArena:
         self.epoch = 0
         self._num_states = _NUM_RESERVED_STATES
         self._num_edges = 0
+        self._num_masks = _NUM_RESERVED_MASKS
         self._placements: Dict[Tuple[str, Tuple[int, ...]], ArenaPlacement] = {}
 
     @property
@@ -180,9 +199,11 @@ class DeviceFSMArena:
             else (np.zeros(0, dtype=np.int64),) * 3
         )
         num_edges = t_src.size + fsm.num_edges
+        num_masks = int(fsm.mask_rows.shape[0])
         if (
             base + num_states > self.max_states
             or self._num_edges + num_edges > self.max_edges
+            or self._num_masks + num_masks > self.max_masks
         ):
             return None
 
@@ -200,13 +221,22 @@ class DeviceFSMArena:
         self.trans_vals[e0 : e0 + num_edges].copy_(
             torch.from_numpy(vals.astype(np.int32))
         )
+        m0 = self._num_masks
+        self.mask_rows[m0 : m0 + num_masks].copy_(fsm.mask_rows)
         if think_len:
-            self.mask_words[base:grammar_base].fill_(-1)
+            self.mask_index[base:grammar_base].fill_(_ALLOW_ALL_MASK)
             self.default_next[base:grammar_base].fill_(base)
-        self.mask_words[grammar_base : base + num_states].copy_(
-            fsm.mask_words[: fsm.num_real_states]
+        self.mask_index[grammar_base : base + num_states].copy_(
+            fsm.mask_index[: fsm.num_real_states] + m0
         )
-        self.default_next[grammar_base : base + num_states].fill_(DEAD_STATE)
+        local_default = fsm.default_next[: fsm.num_real_states].to(torch.int64)
+        self.default_next[grammar_base : base + num_states].copy_(
+            torch.where(
+                local_default == fsm.dead_state,
+                torch.full_like(local_default, DEAD_STATE),
+                local_default + grammar_base,
+            ).to(torch.int32)
+        )
 
         placement = ArenaPlacement(
             key=key,
@@ -214,21 +244,25 @@ class DeviceFSMArena:
             think_len=think_len,
             num_states=num_states,
             num_edges=num_edges,
+            num_masks=num_masks,
         )
         self._placements[key] = placement
         self._num_states += num_states
         self._num_edges += num_edges
+        self._num_masks += num_masks
         return placement
 
     def reset(self) -> None:
         """Drop every placement. States written before the reset are invalid."""
         self.trans_keys[: self._num_edges].fill_(_KEY_PAD)
         self.trans_vals[: self._num_edges].fill_(DEAD_STATE)
-        self.mask_words[_NUM_RESERVED_STATES : self._num_states].fill_(-1)
+        self.mask_rows[_NUM_RESERVED_MASKS : self._num_masks].fill_(-1)
+        self.mask_index[_NUM_RESERVED_STATES : self._num_states].fill_(_ALLOW_ALL_MASK)
         self.default_next[_NUM_RESERVED_STATES : self._num_states].fill_(DEAD_STATE)
         self._placements.clear()
         self._num_states = _NUM_RESERVED_STATES
         self._num_edges = 0
+        self._num_masks = _NUM_RESERVED_MASKS
         self.epoch += 1
 
     # ---- fixed-shape ops over global states --------------------------------------
@@ -237,18 +271,25 @@ class DeviceFSMArena:
         """Next global state per (state, token). Tokens outside the vocab go to
         DEAD (their key would alias the next state's range)."""
         tokens = tokens.to(torch.int64)
-        keys = states.to(torch.int64) * self.vocab_size + tokens
+        st = states.to(torch.int64)
+        tok = tokens.clamp(0, self.vocab_size - 1)
+        keys = st * self.vocab_size + tok
         idx = torch.searchsorted(self.trans_keys, keys).clamp_(max=self.max_edges - 1)
         hit = self.trans_keys[idx] == keys
-        nxt = torch.where(
-            hit, self.trans_vals[idx], self.default_next[states.to(torch.int64)]
+        rows = self.mask_index[st].to(torch.int64)
+        allowed = (self.mask_rows[rows, tok >> 5] >> (tok & 31).to(torch.int32)) & 1
+        default = self.default_next[st]
+        fallback = torch.where(
+            allowed == 1, default, torch.full_like(default, DEAD_STATE)
         )
+        nxt = torch.where(hit, self.trans_vals[idx], fallback)
         in_vocab = (tokens >= 0) & (tokens < self.vocab_size)
         return torch.where(in_vocab, nxt, torch.full_like(nxt, DEAD_STATE))
 
     def mask_logits_(self, logits: torch.Tensor, states: torch.Tensor) -> None:
         """In place on ``logits`` [R, V']: -inf where row r's state disallows."""
-        rows = self.mask_words.index_select(0, states.reshape(-1).to(torch.int64))
+        idx = self.mask_index.index_select(0, states.reshape(-1).to(torch.int64))
+        rows = self.mask_rows.index_select(0, idx.to(torch.int64))
         apply_token_bitmask_(logits, rows)
 
     def chain_states(
@@ -279,5 +320,6 @@ class DeviceFSMArena:
         return (
             f"DeviceFSMArena(epoch={self.epoch}, states={self._num_states}/"
             f"{self.max_states}, edges={self._num_edges}/{self.max_edges}, "
+            f"masks={self._num_masks}/{self.max_masks}, "
             f"placements={sorted(self._placements)})"
         )
