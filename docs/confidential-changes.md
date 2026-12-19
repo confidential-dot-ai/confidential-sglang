@@ -723,3 +723,23 @@ name; the DSV4.1 launcher watches its marker path):
   (`resize_passes`) and GPU (`materialize_image_gpu`) paths width first. A
   new processor that calls PIL's resize directly must be checked against
   Pillow 13 first.
+
+## dsv41-b300-4x-ced-1214: 4x B300 plan for DeepSeek-V4.1-Flash-1214 (2026-12-18)
+
+- `recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214.env` (new):
+  `dsv41-b300-4x-ced.env` with the official 1214 checkpoint and two env
+  values on every worker. `SGLANG_DSV41_NON_BOS_EXPERT_GUARD=1` turns on the
+  1214 non-BOS expert guard; its `auto` mode would stay off in the chart,
+  whose model path and served name do not contain `1214`, and the guard's
+  expert ids are 1214's, so the 1017 plan must not set it.
+  `SGLANG_TOOL_STRICT_LEVEL=1` gives every request with tools the DSV4.1
+  tool-call structural tag (xgrammar), so a call can only name a declared tool
+  and its arguments must match the tool's schema.
+- Baked as `/opt/sglang/layouts/dsv41-b300-4x-ced-1214.json`; the 1017 plan
+  `dsv41-b300-4x-ced` is unchanged.
+- Tests: `test_build_layouts.py` (the 1214 plan equals its base plus exactly
+  those two values on all three workers; the base carries neither).
+- Strict tool calls checked on CPU with xgrammar 0.2.7 and the DSV4.1
+  tokenizer: valid calls and plain text are accepted; an unknown tool, an
+  unknown or missing required parameter, a non-integer integer, an enum value
+  outside the set and an empty calls block are rejected. Not GPU-run.
