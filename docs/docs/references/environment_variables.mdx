@@ -771,6 +771,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>""</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV41_NON_BOS_EXPERT_GUARD</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Non-BOS MoE router guard for DeepSeek-V4.1-Flash-1214: masks the 22 BOS-spine massive-activation experts (19 layers in L15–L37, 0.143% of routed experts) for non-BOS tokens while keeping BOS untouched to prevent early-position output collapse. <code>"auto"</code> enables only when a 40-layer, 384-expert <code>deepseek_v41</code> checkpoint with <code>1214</code> in its basename or <code>--served-model-name</code> is loaded; <code>"0"</code>/<code>"false"</code>/<code>"off"</code> disables; <code>"1"</code>/<code>"true"</code>/<code>"on"</code> force-enables (e.g., for renamed local paths).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>"auto"</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For DeepSeek V4, quantize the SWA FP8 KV cache from BF16-rounded values instead of FP32 registers. This matches trainer-side QAT and the DSA prefill-CP path, at the cost of an extra BF16 KV materialization and separate cache-store kernels.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
