@@ -1325,7 +1325,10 @@ mod tests {
     #[tokio::test]
     async fn health_check_client_offers_x25519mlkem768_first() {
         let groups = crate::app_context::client_hello_key_shares(&WORKER_CLIENT).await;
-        assert_eq!(groups.first().copied(), Some(0x11ec));
+        assert_eq!(
+            groups.first().copied(),
+            Some(u16::from(rustls::NamedGroup::X25519MLKEM768))
+        );
     }
 
     use super::*;
