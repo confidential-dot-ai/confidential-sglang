@@ -340,6 +340,18 @@ class TestRegexLift(CustomTestCase):
         mid = fsm.advance_host(fsm.start_state, 1)
         self.assertEqual(_allowed(fsm, mid), [2])
 
+    def test_eos_with_grammar_text_is_not_a_grammar_token(self):
+        """A stop id whose surface text the grammar matches must stay EOS: allowed
+        only where the grammar can end, and never a reason to fail the compile."""
+        tokens = list(TOKENS)
+        tokens[EOS] = "a"
+        fsm = compile_regex_to_token_fsm(
+            regex="a+", token_bytes=tokens, vocab_size=VOCAB, eos_token_ids={EOS}
+        )
+        self.assertEqual(_allowed(fsm, fsm.start_state), [1])
+        after_a = fsm.advance_host(fsm.start_state, 1)
+        self.assertEqual(_allowed(fsm, after_a), [1, EOS])
+
     def test_char_state_limit(self):
         with self.assertRaises(ValueError):
             compile_regex_to_token_fsm(
@@ -520,6 +532,18 @@ class TestDeviceFSMGrammarBackend(CustomTestCase):
         self.assertEqual(backend.dispatch_structural_tag("{}"), "tag-grammar")
         self.assertEqual(backend.dispatch_json("$$ANY$$"), "any-json")
         self.assertIsInstance(backend.dispatch_regex("a(ab)*b"), DeviceFSMGrammar)
+
+    def test_uncompilable_regex_goes_to_the_fallback_without_logging_it(self):
+        """A regex the device cannot compile is the fallback's to serve, and the
+        request's text never reaches the worker log."""
+        fallback = MagicMock()
+        fallback.dispatch_regex.return_value = "host-regex"
+        backend = self._backend(fallback_backend=fallback)
+        sentinel = "zSECRETz+"
+        with self.assertLogs("sglang.srt.constrained.device_token_fsm", "INFO") as logs:
+            self.assertEqual(backend.dispatch_regex(sentinel), "host-regex")
+        fallback.dispatch_regex.assert_called_once_with(sentinel)
+        self.assertNotIn("SECRET", "\n".join(logs.output))
 
     def test_uncompilable_regex_returns_invalid_object(self):
         # No token spells 'z': the start state can never complete.

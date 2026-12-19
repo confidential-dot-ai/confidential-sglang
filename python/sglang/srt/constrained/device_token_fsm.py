@@ -204,8 +204,8 @@ class DeviceTokenFSM:
     """A token-level DFA compiled to tables. Immutable after compile and shared
     by every request using the grammar; per-request state lives elsewhere.
 
-    Host tables are CPU tensors (``mask_row_host`` is what ``fill_vocab_mask``
-    copies); ``on_device`` gives a cached copy for device-side ops.
+    Tables are CPU tensors (``mask_row_host`` is what ``fill_vocab_mask``
+    copies); the device path reads them from ``DeviceFSMArena``.
     """
 
     def __init__(
@@ -221,7 +221,6 @@ class DeviceTokenFSM:
         trans_keys: torch.Tensor,
         trans_vals: torch.Tensor,
         default_next: Optional[torch.Tensor] = None,
-        _host: Optional[DeviceTokenFSM] = None,
     ):
         self.vocab_size = int(vocab_size)
         self.num_real_states = int(num_real_states)
@@ -240,28 +239,15 @@ class DeviceTokenFSM:
                 (self.num_real_states + 1,), self.dead_state, dtype=torch.int32
             )
         self.default_next = default_next  # [S + 1] int32
-        if _host is None:
-            self._keys_np = trans_keys.numpy()
-            self._vals_np = trans_vals.numpy()
-            self._default_np = default_next.numpy()
-            self._mask_np = mask_rows.numpy().view(np.uint32)
-            self._mask_index_np = mask_index.numpy()
-            self.has_defaults = bool(
-                (self._default_np[: self.num_real_states] != self.dead_state).any()
-            )
-            self._device_cache: Dict[str, DeviceTokenFSM] = {
-                str(mask_rows.device): self
-            }
-            self._digest: Optional[str] = None
-        else:
-            self._keys_np = _host._keys_np
-            self._vals_np = _host._vals_np
-            self._default_np = _host._default_np
-            self._mask_np = _host._mask_np
-            self._mask_index_np = _host._mask_index_np
-            self.has_defaults = _host.has_defaults
-            self._device_cache = _host._device_cache
-            self._digest = _host.digest
+        self._keys_np = trans_keys.numpy()
+        self._vals_np = trans_vals.numpy()
+        self._default_np = default_next.numpy()
+        self._mask_np = mask_rows.numpy().view(np.uint32)
+        self._mask_index_np = mask_index.numpy()
+        self.has_defaults = bool(
+            (self._default_np[: self.num_real_states] != self.dead_state).any()
+        )
+        self._digest: Optional[str] = None
 
     # ---- construction -------------------------------------------------------
 
@@ -421,32 +407,25 @@ class DeviceTokenFSM:
             trans_vals=torch.from_numpy(np.ascontiguousarray(vals)),
         )
 
-    def on_device(self, device) -> DeviceTokenFSM:
-        """The same FSM with its tables on ``device`` (cached per device)."""
-        key = str(torch.device(device))
-        cached = self._device_cache.get(key)
-        if cached is None:
-            cached = DeviceTokenFSM(
-                vocab_size=self.vocab_size,
-                num_real_states=self.num_real_states,
-                start_state=self.start_state,
-                accept_sink=self.accept_sink,
-                eos_token_ids=self.eos_token_ids,
-                mask_rows=self.mask_rows.to(device),
-                mask_index=self.mask_index.to(device),
-                trans_keys=self.trans_keys.to(device),
-                trans_vals=self.trans_vals.to(device),
-                default_next=self.default_next.to(device),
-                _host=self,
-            )
-            self._device_cache[key] = cached
-        return cached
-
     # ---- identity ------------------------------------------------------------
 
     @property
     def num_edges(self) -> int:
         return int(self.trans_keys.numel())
+
+    @property
+    def nbytes(self) -> int:
+        """Host bytes held by the tables (the grammar cache's charge)."""
+        return sum(
+            t.numel() * t.element_size()
+            for t in (
+                self.mask_rows,
+                self.mask_index,
+                self.trans_keys,
+                self.trans_vals,
+                self.default_next,
+            )
+        )
 
     @property
     def host_trans_keys(self) -> np.ndarray:
@@ -584,6 +563,10 @@ class DeviceFSMGrammar(BaseGrammarObject):
         self.grammar_stats = grammar_stats
         self.state: int = fsm.start_state
         self._history: List[int] = []
+
+    def memory_size_bytes(self) -> Optional[int]:
+        # Copies share ``fsm``; the per-request state is a few ints.
+        return self.fsm.nbytes
 
     def accept_token(self, token: int) -> None:
         token = int(token)
@@ -983,7 +966,13 @@ def compile_regex_to_token_fsm(
         s: {cls: row[b] for cls, b in representative.items() if b in row}
         for s, row in byte_map.items()
     }
-    trie = _ClassTrie(byte_classes, [_as_bytes(t) for t in token_bytes])
+    # EOS ids are never grammar tokens, even when their surface text matches;
+    # from_edges adds EOS only out of final states.
+    eos_set = set(eos_token_ids)
+    trie = _ClassTrie(
+        byte_classes,
+        [None if t in eos_set else _as_bytes(b) for t, b in enumerate(token_bytes)],
+    )
     src, tok, dst = token_edges_from_class_dfa(
         class_map=class_map,
         initial=int(char_fsm.initial),
@@ -997,7 +986,7 @@ def compile_regex_to_token_fsm(
         start_state=int(char_fsm.initial),
         final_states={int(s) for s in char_fsm.finals},
         vocab_size=vocab_size,
-        eos_token_ids=eos_token_ids,
+        eos_token_ids=eos_set,
     )
 
 
@@ -1123,10 +1112,20 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
             return self.fallback_backend.compile_framed_grammar(grammar, frame)
         return None
 
-    def _fallback(self, kind: str, key_string: str, reason: str):
+    def _fallback(
+        self,
+        kind: str,
+        key_string: str,
+        reason: str,
+        *,
+        error: Optional[Exception] = None,
+    ):
+        # Compile errors can quote the request's grammar (rule names, literals,
+        # triggers): logs get only the error class; the reason stays with the request.
+        log_reason = reason if error is None else type(error).__name__
         if self.fallback_backend is not None:
             logger.info(
-                "device_fsm: %s compiles on the host fallback (%s)", kind, reason
+                "device_fsm: %s compiles on the host fallback (%s)", kind, log_reason
             )
             dispatch = {
                 "json": self.fallback_backend.dispatch_json,
@@ -1147,8 +1146,9 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
                 max_char_states=self.max_char_states,
             )
         except Exception as e:
-            logger.warning("device_fsm: failed to compile %s %r: %s", kind, regex, e)
-            return InvalidGrammarObject(f"device_fsm {kind} compile failed: {e}")
+            return self._fallback(
+                kind, key_string, f"device compile failed: {e}", error=e
+            )
         return DeviceFSMGrammar(fsm, key_string, GrammarStats(dispatch_type=kind))
 
     def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
@@ -1175,11 +1175,10 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         except json.decoder.JSONDecodeError as e:
             return InvalidGrammarObject(f"invalid json_schema: {e}")
         except Exception as e:
-            return self._fallback("json", key_string, f"schema -> regex failed: {e}")
-        grammar = self._compile_regex(regex, "json", key_string)
-        if isinstance(grammar, InvalidGrammarObject) and self.fallback_backend:
-            return self._fallback("json", key_string, grammar.error_message)
-        return grammar
+            return self._fallback(
+                "json", key_string, f"schema -> regex failed: {e}", error=e
+            )
+        return self._compile_regex(regex, "json", key_string)
 
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
         try:
@@ -1189,7 +1188,9 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         try:
             text = str(xgrammar.Grammar.from_ebnf(key_string))
         except (RuntimeError, ValueError) as e:
-            return self._fallback("ebnf", key_string, f"xgrammar cannot parse it: {e}")
+            return self._fallback(
+                "ebnf", key_string, f"xgrammar cannot parse it: {e}", error=e
+            )
         return self._compile_ebnf(text, "ebnf", key_string)
 
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
@@ -1207,7 +1208,7 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         except Exception as e:
             # The fallback (xgrammar) reports malformed tags the way it always has.
             return self._fallback(
-                "structural_tag", key_string, f"xgrammar cannot parse it: {e}"
+                "structural_tag", key_string, f"xgrammar cannot parse it: {e}", error=e
             )
         return self._compile_ebnf(text, "structural_tag", key_string)
 
@@ -1222,12 +1223,16 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         try:
             fsm = self._lift_ebnf(text)
         except (NotRegularGrammar, GrammarTooLarge, UnsupportedGrammar) as e:
-            return self._fallback(kind, key_string, str(e))
+            return self._fallback(kind, key_string, str(e), error=e)
         except Exception as e:
             # Anything else (an unsatisfiable grammar, a compiler bug) is the
             # host backend's to judge: never fail a request the fallback serves.
-            logger.warning("device_fsm: failed to compile %s: %r", kind, e)
-            return self._fallback(kind, key_string, f"device compile failed: {e!r}")
+            logger.warning(
+                "device_fsm: failed to compile %s: %s", kind, type(e).__name__
+            )
+            return self._fallback(
+                kind, key_string, f"device compile failed: {e!r}", error=e
+            )
         elapsed = time.perf_counter() - start
         logger.info(
             "device_fsm: %s compiled on %s in %.3fs (%d states, %d edges)",
