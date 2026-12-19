@@ -273,6 +273,13 @@ def parser():
         "reads them",
     )
     p.add_argument(
+        "--grammar-backend",
+        choices=("xgrammar", "device_fsm"),
+        help="Every worker's --grammar-backend; unset leaves SGLang's default "
+        "(xgrammar). device_fsm keeps regex, JSON schema and regular grammars "
+        "on the GPU, with xgrammar as its host fallback",
+    )
+    p.add_argument(
         "--oracle-decode",
         action="store_true",
         help="Benchmark only: accept forced_text (Oracle decoding, "
@@ -1208,6 +1215,8 @@ def build_plan(args):
             command += ["--schedule-policy", args.prefill_schedule_policy]
         if args.worker_metrics:
             command += ["--enable-metrics"]
+        if args.grammar_backend:
+            command += ["--grammar-backend", args.grammar_backend]
         if args.request_time_stats:
             command += ["--enable-request-time-stats-logging"]
         if role == "decode" and args.decode_polling_interval != 1:

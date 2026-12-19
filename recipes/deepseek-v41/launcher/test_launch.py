@@ -1000,6 +1000,18 @@ class TestLaunch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.validate(self.args(*bad))
 
+    def test_grammar_backend_applies_to_every_worker_only_when_set(self):
+        for flag, expected in ((), None), (("--grammar-backend", "device_fsm"), "device_fsm"):
+            workers = launch.build_plan(self.args("--ced-split", "--num-prefill", "2", *flag))["workers"]
+            self.assertEqual(len(workers), 3)
+            for worker in workers:
+                command = worker["command"]
+                self.assertEqual(
+                    command[command.index("--grammar-backend") + 1]
+                    if "--grammar-backend" in command else None,
+                    expected,
+                )
+
     def test_worker_metrics_are_on_by_default_for_both_roles(self):
         for flag, expected in ((), True), (("--no-worker-metrics",), False):
             for worker in launch.build_plan(self.args(*flag))["workers"]:

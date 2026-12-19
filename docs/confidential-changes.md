@@ -768,3 +768,16 @@ name; the DSV4.1 launcher watches its marker path):
   holds the engine's packages. apt checks the Ubuntu signature and every hash
   as before, so the installed files are the same; only the `RUN` line in the
   image history changes.
+
+## dsv41-b300-4x-ced-1214-dfsm: the 1214 plan on the device_fsm grammar backend (2026-12-19)
+
+- `recipes/deepseek-v41/launcher/launch.py`: `--grammar-backend {xgrammar,device_fsm}`
+  sets every worker's `--grammar-backend`; unset, the workers keep SGLang's
+  default (xgrammar) and their commands do not change.
+- `recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214-dfsm.env` (new):
+  `dsv41-b300-4x-ced-1214.env` with `DSV41_EXTRA_ARGS=--grammar-backend device_fsm`,
+  baked as `/opt/sglang/layouts/dsv41-b300-4x-ced-1214-dfsm.json`. The 1214 plan
+  is unchanged, so a deployment picks either.
+- Tests: `test_launch.py` (the flag reaches all three workers, and only when
+  set), `test_build_layouts.py` (the -dfsm plan is the 1214 plan plus that
+  flag on every worker, same env). device_fsm is CPU-tested only; not GPU-run.
