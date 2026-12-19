@@ -770,3 +770,14 @@ name; the DSV4.1 launcher watches its marker path):
   tokenizer: valid calls and plain text are accepted; an unknown tool, an
   unknown or missing required parameter, a non-integer integer, an enum value
   outside the set and an empty calls block are rejected. Not GPU-run.
+
+## Engine apt: our copy of the snapshot first (2026-12-19)
+
+- `confidential/engine/Dockerfile`: apt reads the pinned snapshot through a
+  mirror list: our copy of it first (filled by confidential-os-builder's
+  `bin/mirror-apt-snapshot`, the same signed `InRelease`, indices and `.deb`s),
+  `snapshot.ubuntu.com` at the same timestamp second, file by file. A
+  `snapshot.ubuntu.com` outage no longer fails the engine build once our copy
+  holds the engine's packages. apt checks the Ubuntu signature and every hash
+  as before, so the installed files are the same; only the `RUN` line in the
+  image history changes.
