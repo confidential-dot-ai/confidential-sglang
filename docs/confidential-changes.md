@@ -734,11 +734,18 @@ name; the DSV4.1 launcher watches its marker path):
   expert ids are 1214's, so the 1017 plan must not set it.
   `SGLANG_TOOL_STRICT_LEVEL=1` gives every request with tools the DSV4.1
   tool-call structural tag (xgrammar), so a call can only name a declared tool
-  and its arguments must match the tool's schema.
+  and its arguments must match the tool's schema, unless the tool sets
+  `strict: false` (xgrammar 0.2.7 treats a missing `strict` as strict; level 2
+  would hold `strict: false` tools to their schema too).
 - Baked as `/opt/sglang/layouts/dsv41-b300-4x-ced-1214.json`; the 1017 plan
   `dsv41-b300-4x-ced` is unchanged.
 - Tests: `test_build_layouts.py` (the 1214 plan equals its base plus exactly
-  those two values on all three workers; the base carries neither).
+  those two values on all three workers; the base carries neither) and
+  `test_deepseekv41_detector.py` `TestDeepSeekV41ToolStrictLevel` (with
+  `tool_choice` auto: no grammar at level 0; at level 1 a valid call and plain
+  text pass, and a missing, extra or mistyped argument and an undeclared tool
+  fail; a `strict: false` tool takes an extra argument at level 1, not at
+  level 2).
 - Strict tool calls checked on CPU with xgrammar 0.2.7 and the DSV4.1
   tokenizer: valid calls and plain text are accepted; an unknown tool, an
   unknown or missing required parameter, a non-integer integer, an enum value
