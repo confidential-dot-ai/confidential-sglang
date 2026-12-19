@@ -1012,9 +1012,7 @@ def build_plan(args):
     revision = getattr(args, "source_revision", None) or source_record()["revision"]
     common_env = {
         "PYTHONPATH": str(install_root(args) / "python"),
-        "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
         "SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN": "1",
-        "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": args.host_layout,
         # Avoid one instance evicting the other's checkpoint page cache.
         "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0",
         "SGLANG_RAGGED_VERIFY_MODE": "static",
@@ -1088,6 +1086,15 @@ def build_plan(args):
         "256",
         "--kv-cache-dtype",
         "fp8_e4m3",
+        # Engram tables in host memory. The server refuses the old
+        # SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE / _HOST_TABLE_LAYOUT variables.
+        "--engram-config",
+        json.dumps(
+            {
+                "placement": "cpu",
+                "replication": "per_node" if args.host_layout == "shared" else "none",
+            }
+        ),
         *(["--disable-custom-all-reduce"] if args.custom_all_reduce == "off" else []),
         "--enforce-disable-flashinfer-allreduce-fusion",
         "--random-seed",
@@ -1803,7 +1810,10 @@ def preflight(args, plan):
 # the launcher reads two log lines: GroupCoordinator warns with the first when
 # setup raises, and CustomAllReduceV2 logs the second on rank 0 once it is up.
 CUSTOM_AR_FAILED_LINE = "Setup Custom allreduce failed"
-CUSTOM_AR_READY_LINE = "All Reduce config:"
+# Rank 0 lists each owner of its group's symmetric workspace once the workspace
+# is allocated; CustomAllReduceV2 appears there only when its lease succeeded.
+CUSTOM_AR_OWNER = "custom_all_reduce_v2"
+CUSTOM_AR_READY_LINE = f"{CUSTOM_AR_OWNER}: slot = "
 
 
 def require_custom_all_reduce(log_path):

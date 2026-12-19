@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
@@ -11,9 +12,10 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -123,7 +125,14 @@ class TestCEDPPTransfer(unittest.TestCase):
         manager.pp_size = 2
         # TP1 prefill stages feeding a TP2 decode, as in the CED PP2 topology.
         manager.attn_tp_size = 1
-        manager._transfer_data = lambda session, entries: blocks.extend(entries) or 0
+        # Real transport over an engine that records every block it is handed.
+        attach_mooncake_transport(
+            manager,
+            engine_writes(lambda session, entries: blocks.extend(entries) or 0),
+            state=[[100, 200, 300]],
+            peer_state=[[1000, 2000, 3000, 4000]],
+            sessions=("test",),
+        )
         manager.kv_args = SimpleNamespace(
             state_types=[StateType.DSV4_REQUEST_STATE],
             state_data_ptrs=[[100, 200, 300]],
@@ -162,6 +171,28 @@ class TestCEDPPTransfer(unittest.TestCase):
                 )
         self.assertEqual(rc, 0)
         self.assertEqual(blocks, [(100, 2000, 16), (200, 3000, 16), (300, 4000, 16)])
+
+    def test_pp_stages_and_decode_compare_the_same_metadata_rows(self):
+        """Only decode and the last PP stage carry the CED boundary row, so it
+        must stay out of the row sizes prefill ranks register and decode checks."""
+        common = [8, 64, 128]
+        for checksum in (False, True):
+            rows = common + ([64] if checksum else [])
+            first = SimpleNamespace(
+                kv_args=SimpleNamespace(aux_item_lens=rows, ced_boundary_aux_rows=0)
+            )
+            last = SimpleNamespace(
+                kv_args=SimpleNamespace(
+                    aux_item_lens=rows + [4096], ced_boundary_aux_rows=1
+                )
+            )
+            with get_context().override_server_args(
+                disaggregation_enable_kv_checksum=checksum
+            ):
+                for mgr in (first, last):
+                    self.assertEqual(
+                        CommonKVManager._required_aux_item_lens(mgr), common
+                    )
 
 
 if __name__ == "__main__":

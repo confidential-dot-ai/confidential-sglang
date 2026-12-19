@@ -41,7 +41,13 @@ LOADERS = {
     "srt/multimodal/inkling/image_processing.py": ("_load_image_bytes",),
     "srt/multimodal/inkling/feature_extraction.py": ("_load_audio_bytes",),
     "srt/multimodal/processors/bailing_mm.py": ("BailingMMMultimodalProcessor._request_url",),
+    "srt/multimodal/audio_from_video.py": ("decode_audio_container",),
+    "srt/multimodal/inkling2/image_processing.py": ("_load_image_bytes",),
+    "srt/multimodal/inkling2/processor.py": ("_resolve_image",),
 }
+# Upstream's guarded fetch and local-file allowlist (#51738), stubbed out too.
+STUBBED = ("check_remote_media_url", "open_remote_media", "_open_local_media_file", "check_local_media_file",
+           "local_media_decoder_source", "read_local_media_file", "is_local_media_path")
 # Every FFmpeg-backed decoder entry point and the container check it must call.
 FFMPEG_ENTRIES = {
     COMMON: (("load_audio", "inline_media_container"),),
@@ -59,12 +65,14 @@ FFMPEG_ENTRIES = {
         ("BailingMMMultimodalProcessor._processor_fetch_mm_input", "self._request_url")),
 }
 FORBIDDEN_CALLS = {"open", "download_remote_media", "media_io.download_remote_media", "get_mm_http_session",
-                   "session.get", "urlopen", "os.path.isfile", "Path.read_bytes"}
+                   "session.get", "urlopen", "os.path.isfile", "Path.read_bytes", "read_local_media_file",
+                   "local_media_decoder_source", "media_io.local_media_decoder_source", "check_local_media_file",
+                   "open_remote_media", "_open_local_media_file", "is_local_media_path"}
 # Names lifted from the patched common.py for the loader tests.
 LIFTED = ("IMAGE_FORMATS", "_URL_SCHEME", "inline_media_bytes", "get_image_bytes", "_open_allowed_image",
           "_load_image", "_fully_load_pil_image", "load_image", "download_remote_media",
           "_normalize_video_input", "get_video_bytes", "_MEDIA_CONTAINER", "_MEDIA_MANIFEST",
-          "inline_media_container")
+          "inline_media_container", "ImageDecodeError", "_apply_exif_orientation")
 NO_PILLOW = SimpleNamespace(Image=type("Image", (), {}), open=None)
 
 
@@ -85,6 +93,10 @@ def lift(source):
         "GPUImageDecodeMode": bool, "ImageData": type("ImageData", (), {}),
         "VideoData": type("VideoData", (), {}), "is_jpeg_with_cuda": lambda *args: False,
         "_open_any_image": (Image or NO_PILLOW).open,
+        "charge_media_buffer": lambda data: None, "charge_base64": lambda encoded: None,
+        "is_npu": lambda: False,
+        "ExifTags": __import__("PIL.ExifTags").ExifTags if Image else None,
+        "ImageOps": __import__("PIL.ImageOps").ImageOps if Image else None,
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), COMMON, "exec"), namespace)
     return namespace
@@ -210,6 +222,18 @@ class MediaPolicyTests(unittest.TestCase):
                 self.assertNotIn("download_remote_media(", hardened.replace("def download_remote_media(", ""))
                 self.assertNotIn("session.get(", hardened)
 
+    def test_upstream_fetch_and_local_file_entries_are_stubbed(self):
+        tree = ast.parse(self.hardened[COMMON])
+        for name in STUBBED:
+            with self.subTest(name=name):
+                body = policy.definition(tree, name).body
+                self.assertEqual(1 if name == "is_local_media_path" else 2 if name == "open_remote_media" else 1,
+                                 len(body))
+                if name == "is_local_media_path":
+                    self.assertEqual("return False", ast.unparse(body[0]))
+                else:
+                    self.assertIsInstance(body[0], ast.Raise)
+
     def test_video_decoder_takes_bytes_only(self):
         tree = ast.parse(self.hardened["srt/utils/video_decoder.py"])
         init = policy.definition(tree, "VideoDecoderWrapper.__init__")
@@ -236,6 +260,16 @@ class MediaPolicyTests(unittest.TestCase):
                 image, size = common["load_image"](value, False)
                 self.assertEqual((8, 6), image.size)
                 self.assertIsNone(size)
+
+    @unittest.skipIf(Image is None, "needs Pillow")
+    def test_inline_images_follow_exif_orientation_unless_opted_out(self):
+        common = lift(self.hardened[COMMON])
+        exif = Image.Exif()
+        exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise.
+        value = data_url(encoded("JPEG", exif=exif.tobytes()), "image/jpeg")
+        self.assertEqual((6, 8), common["load_image"](value, False)[0].size)
+        image, _ = common["load_image"](value, False, apply_exif_orientation=False)
+        self.assertEqual((8, 6), image.size)
 
     def test_urls_and_paths_are_refused_without_io(self):
         common = lift(self.hardened[COMMON])

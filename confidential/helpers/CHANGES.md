@@ -187,3 +187,259 @@ worker's readiness nor a compile after it. Now:
   per Triton compile that is not a cache hit, from the existing Triton
   listener (`triton_load_watch.py`): the kernel's function name and the
   compile time only.
+
+## Upstream merge to 4a8d6c4701 (2026-12-04)
+
+The three build-time policies were re-reviewed against fork main merged with
+upstream `4a8d6c4701`, and every pin moved to the merged files.
+
+- `harden_media.py`: upstream #51738 replaced `_assert_media_url_allowed`
+  with `check_remote_media_url`/`validate_remote_media_url`, fetched through
+  `open_remote_media`, and added a local-file allowlist
+  (`_open_local_media_file`, `check_local_media_file`, `read_local_media_file`,
+  `local_media_decoder_source`, `is_local_media_path`). All are now stubs that
+  raise the inline-only error (`is_local_media_path` returns False). The
+  loader edits (`load_audio`, MiMo-V2, MiMo-Audio, MOSS-VL, Inkling,
+  `audio_from_video`, `VideoDecoderWrapper`) are re-anchored on the new code
+  with the same result: inline media only, FFmpeg input through
+  `inline_media_container`. New upstream model Inkling2 read caller-named paths
+  and `urlopen`ed URLs in `inkling2/image_processing.py` `_load_image_bytes`;
+  it and `inkling2/processor.py` `_resolve_image` are now inline-only.
+  The inline decoders charge upstream's per-request media byte budget
+  (`charge_base64`, and `charge_media_buffer` for raw bytes where upstream
+  charged them).
+- `harden_http.py`: the decorator allowlist is unchanged (upstream's new
+  routes, among them `/unified-cache/external-linker`, are removed by it).
+  Upstream registers Cohere `/v2/embed` with `app.router.add_api_route`, which
+  the decorator walk did not see; it is removed, and any other
+  `add_api_route` or unknown `include_router` now fails the build. The
+  launcher guard no longer reads `server_args.smg_grpc_mode` (upstream removed
+  the field; the guard would have raised AttributeError at every boot).
+- `harden_dist.py`: edits unchanged and still apply; every refused field
+  still exists. Upstream's only new network-facing argument,
+  `weight_cache_transport`, belongs to `weight_cache_mode="daemon"`, which is
+  already refused.
+
+## Upstream merge to 5726ab3906 (2026-12-05)
+
+- `harden_dist.py`: upstream #55446 (overlap decode loop phase tracing)
+  changed `srt/disaggregation/decode.py`; the decode bootstrap edit still
+  applies once, and its pin moved to `578ae510…6b6ad67e`. No other pinned
+  file (http, media, dist) changed.
+
+## Upstream merge to 6c383e7e85 (2026-12-06)
+
+- `harden_dist.py`: upstream #53826 (typed PD control messages) changed
+  `srt/disaggregation/common/conn.py` and `decode.py`, and #55518 (pushed
+  counts in /v1/loads) changed `srt/entrypoints/engine.py` (shm unlink only).
+  The conn and decode bootstrap edits and the engine listener guard still
+  apply once; no new listener or network argument. Pins moved for engine,
+  decode and conn.
+- `harden_http.py`: #55518 added only a shm unlink to
+  `srt/entrypoints/http_server.py`; no new route. `http` pin moved.
+- `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to fe7807659c (2026-12-07)
+
+- `harden_media.py`: upstream #46123 (JPEGs decoded on GPU with torchcodec, EXIF
+  orientation applied by the loader instead of `smart_to_rgb`) added
+  `apply_exif_orientation` to `load_image` and `_load_image`; processors pass
+  it (`base_processor`, `media_artifacts`, the encoder preprocessor). The
+  hardened `load_image` takes the argument and applies the orientation the
+  same way (PIL images through `_apply_exif_orientation`, inline bytes through
+  `_load_image`); without it every image request would raise TypeError.
+  #55425 (bounded decoded audio and video) changed `load_audio`,
+  `VideoDecoderWrapper` and `decode_audio_container`: the text edits still
+  apply once; the decoded-byte checks are upstream's and stay. Pins moved for
+  `media_io.py` `a6381fdd…5a64ed98`, `video_decoder.py`
+  `e3faa20f…54ecf909`, `audio_from_video.py` `5adc7bbb…cf237f15`.
+- `harden_http.py`: #54329 loads plugins in multi-tokenizer HTTP workers
+  (`load_plugins()` in `init_multi_tokenizer`); no new route. `http` pin moved
+  to `1314022e…a621c665`.
+- `harden_dist.py`: #45776 (bidir_prefix_len) changed the decode prefix match in
+  `srt/disaggregation/decode.py`; #54389 bumped the FlashInfer version check in
+  `srt/entrypoints/engine.py`. No listener or network change; the decode
+  bootstrap edit and the engine guard still apply once. Pins moved for engine
+  `7862f8de…2f6d7305` and decode `8fef751a…f5c0e5e4`.
+
+## Upstream merge to 83f2bd6a54 (2026-12-08)
+
+- `harden_dist.py`: upstream #53950 (versioned Mooncake control-plane wire
+  format) and #50958 (PP prefill early send) changed
+  `srt/disaggregation/common/conn.py`; #52417 (DeepSeek-V4 decode row state
+  reset after the previous forward, replacing the fork's own ordering) changed
+  `srt/disaggregation/decode.py`; #51605 (attention-TP push all-gather) added
+  a symmetric-memory init to `srt/distributed/bootstrap.py`. No new listener,
+  bind or network argument; the conn and decode bootstrap edits still apply
+  once. Pins moved for bootstrap `268ed969…70912ab7`, decode
+  `6836cf6e…45dab458` and conn `195105c0…9a1460f0`.
+- `harden_http.py`: #51364 (Nemotron Decision) changed the `/v1/decisions` and
+  `/v1/systemone` handlers and added an OpenAPI hook in the lifespan; both
+  routes are still removed by the allowlist, the hook only edits the schema.
+  `http` pin moved to `0a19460c…d5f12fac`.
+- `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to e27e2328d7 (2026-12-09)
+
+- `harden_dist.py`: upstream #56125 (reclaim evictable radix pages before
+  decode preallocation) changed `srt/disaggregation/decode.py`; a DP prefill
+  rank fix (`CommonKVManager.prefill_dp_rank`) changed
+  `srt/disaggregation/common/conn.py`; the external checkpoint API added
+  `Engine.checkpoint_prepare/restore/state` to `srt/entrypoints/engine.py`
+  (in-process calls only). No new listener, bind or network argument; the
+  edits still apply once. Pins moved for engine `0a1a20bf…dea9442c`, decode
+  `6829d953…0402065a` and conn `029e4a80…9b4b3127`.
+- `harden_http.py`: new `/checkpoint/prepare`, `/checkpoint/restore` and
+  `/checkpoint/status` routes are not serving handlers and are removed by the
+  allowlist (checked in the hardened copy). With the routes gone,
+  `--checkpoint-prepare-on-startup` cannot reach its own route and the worker
+  exits at startup (fails closed). #55774 caps torch intra-op threads in the
+  tokenizer process (no network change). `http` pin moved to
+  `4dfd679e…2803fd67`.
+- `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to 17f7565022 (2026-12-11)
+
+- `harden_dist.py`: `srt/distributed/bootstrap.py` gained the LM-head VP
+  all-to-all prewarm and the elastic Mooncake EP flag (needs an elastic EP
+  backend, which the launcher already refuses); `srt/entrypoints/engine.py`
+  calls `configure_torch_cuda_env` and pins sglang-kernel 0.4.12;
+  `srt/disaggregation/decode.py` holds launched steps in `InflightSteps`
+  (#55139) and ranks with the schedule planner (#51667);
+  `srt/disaggregation/common/conn.py` guards PD control-message parsing,
+  pairs each PP prefill stage of an SWA hybrid with its decode layers (#56706)
+  and passes a listen backlog to the bootstrap `TCPSite` (same host). No new
+  listener, bind or network argument; the edits still apply once. Pins moved
+  for bootstrap `e83a2ad9…387294ac`, engine `f2c3f5a2…e07f1c9c6`, decode
+  `8e6f38f4…7c1e93` and conn `761f3cb6…a3278b83`.
+- `harden_http.py`, `harden_media.py`: no pinned file changed.
+
+## Upstream merge to f268bb8803 (2026-12-14)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` only bumps the FlashInfer
+  version check to 0.7.7 (#56906); `srt/disaggregation/decode.py` reads the
+  running-request limit through `get_max_running_requests()` (#57834, runtime
+  cap); `srt/disaggregation/common/conn.py` adds `awaits_dequeued_chunk` (#56602,
+  free an aborted prefill's KV after its transfer drains). No new listener, bind
+  or network argument; the edits still apply once. Pins moved for engine
+  `baa44ce2…9de03b`, decode `9aeac819…1339` and conn `11744ff4…afce219`.
+- `harden_http.py`: `http_server.py` gained one comment line (a
+  `/set_internal_state` example for `max_running_requests_cap`). No new route.
+  Pin moved for `http` `5c99d31f…60f0`; `launch` unchanged.
+- `harden_media.py`: `srt/utils/video_decoder.py` stops pinning decoded frames
+  and pins the torchcodec CUDA device per thread (#52205); `mimo_v2.py` wraps
+  its processor call in `cpu_only_media_tasks` for audio/text-only requests.
+  Neither touches the replaced URL/path loaders; the edits still apply once.
+  Pins moved for `video_decoder.py` `e7a05a22…b793` and `mimo_v2.py`
+  `bb961f92…f544`.
+
+## Upstream merge to f78d9ce123 (2026-12-15)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` warns at startup when torch is
+  not the tested CUDA build (#57121) and passes `pinned` through
+  `load_lora_adapter_from_tensors`; `srt/disaggregation/decode.py` builds the
+  PD checksum state payloads through `state_transfer_payloads` (#58162) and
+  records the CED boundary row count in `kv_args.ced_boundary_aux_rows`;
+  `srt/disaggregation/common/conn.py` refuses a PD peer whose metadata buffer
+  layout differs (#51742: prefill registers its row sizes, decode compares
+  them, a bad AUX_DATA row fails the room), leaving the CED boundary rows out
+  of the comparison. No new listener, bind or network argument; the edits
+  still apply once. Pins moved for engine `8d993484…199c3d`, decode `27277318…7f8619` and conn `c35c4248…d34e1d`.
+- `harden_http.py`: `http_server.py` returns a LoRA adapter's model card from
+  `GET /v1/models/{model}` and factors `_lora_model_card` (#57918; LoRA is
+  off in our images). No new route. Pin moved for `http` `0d96a127…951c6c` (the pin was
+  already stale after the c91a64dc3a merge); `launch` unchanged.
+- `harden_media.py`: `srt/utils/video_decoder.py` adds `decodes_on_cuda` and
+  `on_cpu()` (#54445, retry a GPU-OOM decode on CPU; it rebuilds the wrapper
+  from the same source through the hardened constructor). The replaced URL/path
+  loaders are untouched; the edits still apply once. Pin moved for
+  `video_decoder.py` `93f805f0…876519`.
+
+## Upstream merge to f427939291 (2026-12-16)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` translates renamed LoRA
+  kwargs before `reject_removed_kwargs` (#58025) and only defaults
+  `CUDA_DEVICE_MAX_CONNECTIONS` and the CuTe DSL log settings instead of
+  overwriting them (#58257); `srt/disaggregation/decode.py` adds
+  `DecodeReqToTokenPool.register_resident_row_lifecycle` (#55892). No new
+  listener, bind or network argument; the edits still apply once. Pins moved
+  for engine `eec5c58a…227331` and decode `19798f13…26bba3`.
+- `harden_http.py`: `/health_generate` takes its probe rid from
+  `TokenizerManager.create_health_check_rid()` and releases it through
+  `finish_health_check()`; the manager now refuses a client rid that carries
+  the reserved health-check prefix (#58159, kept; a client could otherwise
+  make its request look like a probe). No new route. Pin moved for `http`
+  `bb58cf48…ef37dd`; `launch` unchanged.
+- `harden_media.py`: `srt/multimodal/media_io.py` folds `load_image`'s
+  per-scheme string branches into one (#58085). `load_image` is replaced
+  whole by the policy, so nothing changes in the image; the edits still apply
+  once. Pin moved for `media_io.py` `6b888e43…72b1c8`.
+
+## Upstream merge to bc7a52bfd9 (2026-12-13)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` sends each scheduler rank its
+  arguments over the existing init pipe instead of pickling them with the
+  process; `srt/utils/network.py` dropped the unused `resolve_host_port`;
+  `srt/disaggregation/decode.py` gives each request a prefill parallel-info
+  retry budget (#56462); `srt/disaggregation/common/conn.py` always runs the
+  rebootstrap error callback under a per-receiver lock (#51394). No new
+  listener, bind or network argument; the edits still apply once. Pins moved
+  for engine `da4529bb…0d389d`, network `806bd271…23e5e`, decode
+  `89b66d11…d3a18a` and conn `5d4eb696…cb09a23`.
+- `harden_http.py`: `http_server.py` parses and renders JSON with meteorjson
+  instead of orjson (#57401, unpatched orjson CVEs), returns
+  `supports_mistral_common_thinking` from the unhardened `server_info` (the
+  hardened one still returns `SERVER_INFO_FIELDS` only) and closes the
+  `/metrics` renderer in the lifespan. `launch_server.py` starts the
+  env-gated weight page-cache prefetch (local reads in daemon threads) before
+  `resolve_once()`; the launcher guard still goes right after the docstring,
+  so it now runs before the prefetch too. No new route. Pins moved for
+  `http` `b0d6ec9e…4e20` and `launch` `28b97762…8609`.
+- `harden_media.py`: no pinned media file changed.
+- `confidential/engine{,-cpu}/requirements.{in,lock}`: `orjson==3.13.0`
+  replaced by `meteorjson==3.13.0` (upstream's pyproject swap; sglang now
+  imports meteorjson at module load). Lock entry from `uv pip compile` with
+  the lock.sh flags; both locks equal a fresh compile of their `.in`.
+
+## Upstream merge to c2a1e441bd (2026-12-17)
+
+- `harden_dist.py`: `srt/disaggregation/common/conn.py` now sizes the
+  transfer-bytes metric per state component (`_transfer_state_bytes`, #55984).
+  Metrics only: no new listener, bind or network argument; the bootstrap
+  loopback edit still applies once. Pin moved for conn `3b477be9…10ed68`.
+  bootstrap, engine, network, disagg_service and decode unchanged.
+- `harden_http.py`, `harden_media.py`: pinned sources unchanged.
+
+## Upstream merge to 7186d906a9 (2026-12-18)
+
+- `harden_dist.py`: `engine.py` reserves a socket for the new
+  `--metrics-server-port` (#58549) and coordinates weight-cache snapshots
+  (#57978, daemon mode stays refused); `disagg_service.py` allows the fake
+  transfer backend (#58015); `common/conn.py` carries the prefill watermark
+  policy through bootstrap (#56416) and bounds the rebootstrap connect
+  (#49445); `decode.py` takes fork main's cancelled-transfer counter. The
+  bootstrap/engine/network/text edits still apply once. Pins moved for
+  engine `67a3e295…2f5d`, disagg_service `4f6fd14d…c275`, decode
+  `e3ac276b…d790` and conn `1ec974e9…1bfa`.
+- `harden_http.py`: `http_server.py` gains the dedicated metrics listener
+  (#58549), the `param` field on refusal errors (#59084) and the Epochal web
+  search provider (#57385, env-gated like Exa). No new route. The launcher
+  guard now also refuses `--metrics-server-port`: it starts a second uvicorn
+  listener outside the route allowlist; `/metrics` on the main port is
+  unchanged. Pin moved for `http` `62c7a36b…b193`; `launch` unchanged.
+- `harden_media.py`: pinned media files unchanged.
+
+## Upstream merge to 758f380d58 (2026-12-19)
+
+- `harden_dist.py`: `decode.py` takes the unified PD decode preallocation
+  budgets (#59392; fork's prealloc cap, row quarantine and cancelled-transfer
+  counter kept); `common/conn.py` clears the PP local-result status key
+  (#56605). The bootstrap/engine/network/text edits still apply once. Pins
+  moved for decode `f3628f2f…b1a3` and conn `844912e5…beba`; bootstrap,
+  engine, network and disagg_service unchanged.
+- `harden_http.py`: `http_server.py` creates the native web search backend for
+  `web_search_options` on `/v1/chat/completions` (#57386). No new route; the
+  backend stays off unless `SGLANG_WEB_SEARCH_PROVIDER` is set, and the chat
+  handler refuses it under PD. Pin moved for `http` `7616cce5…1f14`; `launch`
+  unchanged.
+- `harden_media.py`: pinned media files unchanged.

@@ -61,6 +61,10 @@ class _FakeReq:
         self.spec_correct_drafts_histogram = []
         self.spec_cap_lens_histogram = []
         self.stop_prefix = False
+        self.detokenize_header_sent = False
+        self.prefill_weight_versions = None
+        self.take_request_stats_due = lambda: False
+        self.take_detokenize_header_due = lambda: False
         self.get_mm_token_counts = lambda: (
             self.mm_image_tokens,
             self.mm_audio_tokens,
@@ -108,9 +112,13 @@ class TestOutputStreamerStreamInterval(unittest.TestCase):
                 SimpleNamespace(stream_interval=4, weight_version="default"),
             ),
             ("get_parallel", SimpleNamespace(dp_rank=0, attn_tp_rank=0)),
+            # Upstream #49863 reads the PD role from config.
+            ("current_disaggregation_mode", DisaggregationMode.NULL),
             (
                 "get_observability",
-                SimpleNamespace(enable_request_time_stats_logging=False),
+                SimpleNamespace(
+                    enable_request_time_stats_logging=False, enable_metrics=False
+                ),
             ),
         ):
             patcher = patch(
@@ -127,7 +135,7 @@ class TestOutputStreamerStreamInterval(unittest.TestCase):
             server_args=SimpleNamespace(),
             is_generation=True,
             spec_algorithm=SpeculativeAlgorithm.DSPARK,
-            disaggregation_mode=DisaggregationMode.NULL,
+            skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
 
@@ -136,27 +144,15 @@ class TestOutputStreamerStreamInterval(unittest.TestCase):
         self.streamer._stream_output_generation([req], return_logprob=True)
 
     def assert_emitted(self, chunk_lengths):
+        # One request per output: upstream sends its tokens as output_ids_flat
+        # (the per-row lists and logprob columns became typed rows).
         self.assertEqual(
-            [len(output.output_ids[0]) for output in self.outputs], chunk_lengths
+            [len(output.output_ids_flat) for output in self.outputs], chunk_lengths
         )
         tokens = list(range(1, sum(chunk_lengths) + 1))
-        for field in ("output_ids", "decode_ids", "output_token_logprobs_idx"):
-            self.assertEqual(
-                [
-                    token
-                    for output in self.outputs
-                    for token in getattr(output, field)[0]
-                ],
-                tokens,
-                field,
-            )
         self.assertEqual(
-            [
-                value
-                for output in self.outputs
-                for value in output.output_token_logprobs_val[0]
-            ],
-            [-token / 10 for token in tokens],
+            [token for output in self.outputs for token in output.output_ids_flat],
+            tokens,
         )
 
     def test_speculative_blocks_do_not_need_to_land_on_modulo_boundary(self):

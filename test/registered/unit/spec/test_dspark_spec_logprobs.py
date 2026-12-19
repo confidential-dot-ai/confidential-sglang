@@ -20,7 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.managers.io_struct import RequestOutputStats
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -31,6 +31,8 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,
 )
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -48,7 +50,7 @@ def _batch(temperatures, top_logprobs_nums, token_ids_logprobs=None, top_ps=None
     return SimpleNamespace(
         seq_lens=torch.zeros(bs, dtype=torch.int64),
         sampling_info=SimpleNamespace(
-            is_all_greedy=all(t == 0 for t in temperatures),
+            facts=SamplingFacts(all_greedy=all(t == 0 for t in temperatures)),
             # Greedy rows carry temperature 1 (SamplingBatchInfo).
             temperatures=torch.tensor(
                 [[t if t > 0 else 1.0] for t in temperatures], dtype=torch.float32
@@ -104,7 +106,13 @@ class TestComputeSpecLogprobs(unittest.TestCase):
         batch = _batch([0, 0, 0], [2, 2, 2])
         out = SimpleNamespace(next_token_logits=logits.clone())
 
-        compute_spec_logprobs(batch, out, out_tokens.reshape(-1), chain_stride=WIDTH)
+        compute_spec_logprobs(
+            batch,
+            out,
+            out.next_token_logits,
+            out_tokens.reshape(-1),
+            WIDTH,
+        )
 
         self.assertEqual(tuple(out.next_token_logprobs.shape), (bs, WIDTH))
         for b in range(bs):
@@ -131,7 +139,13 @@ class TestComputeSpecLogprobs(unittest.TestCase):
         batch = _batch(temps, [5, 0], top_ps=[0.5, 0.9])
         out = SimpleNamespace(next_token_logits=logits.clone())
 
-        compute_spec_logprobs(batch, out, out_tokens.reshape(-1), chain_stride=WIDTH)
+        compute_spec_logprobs(
+            batch,
+            out,
+            out.next_token_logits,
+            out_tokens.reshape(-1),
+            WIDTH,
+        )
 
         for b in range(bs):
             for j in range(WIDTH):
@@ -155,7 +169,11 @@ class TestComputeSpecLogprobs(unittest.TestCase):
         out = SimpleNamespace(next_token_logits=logits.clone())
 
         compute_spec_logprobs(
-            _batch(temps, [0, 0]), out, out_tokens.reshape(-1), chain_stride=WIDTH
+            _batch(temps, [0, 0]),
+            out,
+            out.next_token_logits,
+            out_tokens.reshape(-1),
+            WIDTH,
         )
 
         for b, t in enumerate(temps):
@@ -174,8 +192,9 @@ class TestComputeSpecLogprobs(unittest.TestCase):
         compute_spec_logprobs(
             _batch([0], [0], token_ids_logprobs=[[3, 7]]),
             out,
+            out.next_token_logits,
             out_tokens.reshape(-1),
-            chain_stride=WIDTH,
+            WIDTH,
         )
 
         for j in range(WIDTH):
@@ -194,7 +213,11 @@ class TestComputeSpecLogprobs(unittest.TestCase):
         out = SimpleNamespace(next_token_logits=logits)
 
         compute_spec_logprobs(
-            _batch([0], [3]), out, out_tokens.reshape(-1), chain_stride=WIDTH
+            _batch([0], [3]),
+            out,
+            out.next_token_logits,
+            out_tokens.reshape(-1),
+            WIDTH,
         )
 
         self.assertTrue(torch.isfinite(out.next_token_logprobs).all())
@@ -229,8 +252,9 @@ def _host_logits_output(logits, out_tokens, temps, top_nums):
     compute_spec_logprobs(
         _batch(temps, top_nums),
         out,
+        out.next_token_logits,
         out_tokens.reshape(-1),
-        chain_stride=WIDTH,
+        WIDTH,
     )
     out.next_token_top_logprobs_val = [
         v.tolist() for v in out.next_token_top_logprobs_val
@@ -262,7 +286,7 @@ class TestSpecDecodeLogprobAssembly(unittest.TestCase):
                 req=req,
                 i=i,
                 batch=batch,
-                next_token_id=accepted,
+                row_output_ids=accepted,
                 next_token_logprobs=flat,
                 logits_output=out,
             )
@@ -330,7 +354,7 @@ class TestSpecDecodeLogprobAssembly(unittest.TestCase):
                 req=req,
                 i=0,
                 batch=batch,
-                next_token_id=step_tokens,
+                row_output_ids=step_tokens,
                 next_token_logprobs=flat,
                 logits_output=out,
             )
@@ -393,12 +417,10 @@ class TestDflashAdmitsLogprobs(unittest.TestCase):
                 json_schema=None, regex=None, ebnf=None, structural_tag=None
             ),
         )
-        for masks in (True, False):
-            self.assertIsNone(
-                validate_dflash_request(
-                    req, True, "xgrammar", masks_grammar_in_verify=masks
-                )
-            )
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+        self.assertIsNone(validate_dflash_request(req, bound_runtime=False))
 
 
 if __name__ == "__main__":

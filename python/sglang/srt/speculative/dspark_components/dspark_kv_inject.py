@@ -7,12 +7,18 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     build_ring_commit_inject_layout,
 )
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
-from sglang.srt.model_executor.forward_batch_info import compute_position
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    compute_position,
+    compute_spec_mrope_positions,
+)
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_utils import lens_to_device
+from sglang.srt.utils.device import is_host_pinning_effective
 
 
 class PrefillPlacement(NamedTuple):
@@ -23,10 +29,20 @@ class PrefillPlacement(NamedTuple):
     state_slot: Optional[torch.Tensor]  # draft req slot, for a SWA ring
     final_pos: Optional[torch.Tensor]  # the request's last position, for a ring
     swa_loc: Optional[torch.Tensor]  # SWA rows, for a pool that takes them
+    mrope_positions: Optional[torch.Tensor] = (
+        None  # rotary axes, separate from cache ids
+    )
 
     def select(self, token_indices: torch.Tensor) -> "PrefillPlacement":
         return PrefillPlacement(
-            *(None if t is None else t[token_indices] for t in self)
+            *(
+                None
+                if tensor is None
+                else tensor[..., token_indices]
+                if name == "mrope_positions"
+                else tensor[token_indices]
+                for name, tensor in zip(self._fields, self)
+            )
         )
 
 
@@ -117,7 +133,20 @@ class TargetHiddenKvInjector:
             swa_loc = iteration_ids.write_ids(
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
             )
-        return PrefillPlacement(cache_loc, positions, state_slot, final_pos, swa_loc)
+        mrope_positions = None
+        if getattr(self.draft_model, "is_mrope_enabled", False):
+            # The target extend's own host positions, staged for one async copy.
+            host = ForwardBatch.extend_mrope_positions_cpu(
+                batch, batch.seq_lens_cpu
+            ).to(torch.int64)
+            # A CC "pinned" source blocks the host behind the stream (lens_to_device).
+            pin_memory = is_host_pinning_effective()
+            if pin_memory:
+                host = host.pin_memory()
+            mrope_positions = host.to(device, non_blocking=pin_memory)
+        return PrefillPlacement(
+            cache_loc, positions, state_slot, final_pos, swa_loc, mrope_positions
+        )
 
     def inject_prefill(
         self,
@@ -132,7 +161,11 @@ class TargetHiddenKvInjector:
         self._inject(
             target_hidden=target_hidden,
             cache_loc=placement.cache_loc,
-            positions=placement.positions,
+            positions=(
+                placement.positions
+                if placement.mrope_positions is None
+                else placement.mrope_positions
+            ),
             state_slot=placement.state_slot,
             final_pos=placement.final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
@@ -151,7 +184,16 @@ class TargetHiddenKvInjector:
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
+        batch: Optional[ScheduleBatch] = None,
+        precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
+        if batch is not None and getattr(self.draft_model, "is_mrope_enabled", False):
+            positions = compute_spec_mrope_positions(
+                positions,
+                batch.multimodal_inputs,
+                batch.seq_lens.shape[0],
+                self.model_runner.device,
+            )
         self._inject(
             target_hidden=target_hidden,
             cache_loc=cache_loc,
@@ -162,8 +204,10 @@ class TargetHiddenKvInjector:
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
+            precomputed_ctx_kv=precomputed_ctx_kv,
         )
 
+    @in_draft_model_scope
     def _inject(
         self,
         *,
@@ -177,6 +221,7 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
+        precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -184,7 +229,7 @@ class TargetHiddenKvInjector:
         cache_loc = cache_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         positions = positions.to(device=device, dtype=torch.int64, non_blocking=True)
         target_hidden = target_hidden.to(device=device, non_blocking=True)
-        n_real = positions.shape[0]
+        n_real = positions.shape[-1]
         if target_hidden.shape[0] > n_real:
             target_hidden = target_hidden[:n_real]
         if cache_loc_2d is not None:
@@ -231,6 +276,7 @@ class TargetHiddenKvInjector:
             )
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
+        extra = {} if precomputed_ctx_kv is None else {"ctx_kv": precomputed_ctx_kv}
         with torch.inference_mode():
             self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,
@@ -241,8 +287,10 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
                 target_hidden_is_projected=target_hidden_is_projected,
                 swa_loc=swa_loc,
+                **extra,
             )
 
+    @in_draft_model_scope
     def _inject_mla(
         self,
         *,
@@ -366,6 +414,7 @@ class TargetHiddenKvInjector:
             loc = torch.where(committed, loc, torch.full_like(loc, -1))
         return loc.to(torch.int32)
 
+    @in_draft_model_scope
     def inject_ragged(
         self,
         *,
@@ -422,4 +471,5 @@ class TargetHiddenKvInjector:
             positions=positions_2d.reshape(-1),
             commit_lens=commit_lens,
             iteration_ids=iteration_ids,
+            batch=batch,
         )

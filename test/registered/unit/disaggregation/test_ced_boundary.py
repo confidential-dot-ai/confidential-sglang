@@ -191,6 +191,7 @@ def test_prefill_never_takes_the_last_window_from_the_prefix_cache():
         return_logprob=False,
         logprob_start_len=-1,
         is_dllm=lambda: False,
+        bidir_prefix_len=-1,
     )
     try:
         assert Req._compute_max_prefix_len(plain, 1000) == 999
