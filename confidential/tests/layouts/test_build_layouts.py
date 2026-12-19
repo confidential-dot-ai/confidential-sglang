@@ -47,7 +47,7 @@ def test_every_env_profile_has_a_layout():
     assert LAYOUTS == [
         "dsv41", "dsv41-1m", "dsv41-1m-ced", "dsv41-262k", "dsv41-b200-1m",
         "dsv41-b300-1m", "dsv41-b300-1m-ced", "dsv41-b300-4x-ced",
-        "dsv41-b300-4x-ced-1214",
+        "dsv41-b300-4x-ced-1214", "dsv41-b300-4x-ced-1214-dfsm",
     ]
 
 
@@ -133,3 +133,19 @@ def test_1214_plan_differs_from_its_base_only_by_the_1214_env(built):
         for key in added:
             assert key not in base_worker["env"]
         assert worker["env"] == {**base_worker["env"], **added}
+
+
+def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
+    """The -dfsm plan is the 1214 plan with --grammar-backend device_fsm on every
+    worker; the 1214 plan keeps SGLang's default backend."""
+    first, _ = built
+    base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
+    plan = json.loads((first / "dsv41-b300-4x-ced-1214-dfsm.json").read_text())["plan"]
+    assert len(plan["workers"]) == len(base["workers"]) == 3
+    for worker, base_worker in zip(plan["workers"], base["workers"]):
+        assert "--grammar-backend" not in base_worker["command"]
+        command = list(worker["command"])
+        i = command.index("--grammar-backend")
+        assert command[i + 1] == "device_fsm"
+        assert command[:i] + command[i + 2:] == base_worker["command"]
+        assert worker["env"] == base_worker["env"]
