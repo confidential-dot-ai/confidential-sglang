@@ -10,6 +10,7 @@ import unittest
 
 from sglang.srt.arg_groups.choices import (
     DISAGG_TRANSFER_BACKEND_CHOICES,
+    GRAMMAR_BACKEND_CHOICES,
 )
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -24,6 +25,9 @@ class TestForkBackendChoices(unittest.TestCase):
         backends = {b.value for b in TransferBackend}
         for choice in DISAGG_TRANSFER_BACKEND_CHOICES:
             self.assertIn(aliases.get(choice, choice), backends)
+
+    def test_device_fsm_is_a_grammar_backend_choice(self):
+        self.assertIn("device_fsm", GRAMMAR_BACKEND_CHOICES)
 
 
 if __name__ == "__main__":

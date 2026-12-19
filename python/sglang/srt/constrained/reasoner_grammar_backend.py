@@ -148,6 +148,10 @@ class ReasonerGrammarObject(BaseGrammarObject):
     def _is_thinking(self):
         return self.tokens_in_think >= 0 and self.tokens_after_end == -1
 
+    def thinking_match(self) -> Optional[int]:
+        """Terminator tokens matched so far while reasoning; None outside it."""
+        return self._matched_think_end_tokens if self._is_thinking() else None
+
     def _is_generation(self):
         return self.tokens_after_end >= 0
 

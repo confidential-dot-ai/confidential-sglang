@@ -380,7 +380,6 @@ class Envs:
     SGLANG_JIT_LOG_LEVEL = EnvStr("WARNING")
     SGLANG_ENABLE_RANK_CONSENSUS_CHECKER = EnvBool(False)
 
-
     # ===================================================================
     # IPC, broadcasters, and ports
     # ===================================================================
@@ -456,6 +455,25 @@ class Envs:
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
     SGLANG_DISABLE_OUTLINES_DISK_CACHE = EnvBool(False)
+    # --grammar-backend device_fsm: host backend for the grammars a token DFA
+    # cannot express (recursive EBNF / structural tags, any-JSON); "none" rejects them.
+    SGLANG_DEVICE_FSM_HOST_FALLBACK = EnvStr("xgrammar")
+    # Character-DFA size above which a regex or schema goes to the host fallback;
+    # EBNF / structural tags may use 4x this many token states. Arbitrary bound
+    # on compile time and per-grammar table size.
+    SGLANG_DEVICE_FSM_MAX_CHAR_STATES = EnvInt(4096)
+    # Where EBNF / structural-tag grammars are lifted to token tables: "auto" is
+    # the scheduler's GPU (on a side stream) when there is one, else "cpu".
+    SGLANG_DEVICE_FSM_COMPILE_DEVICE = EnvStr("auto")
+    # DSpark keeps device_fsm grammar state on the GPU (dspark_device_grammar.py);
+    # off sends those requests through the host bitmask path like xgrammar's.
+    SGLANG_DSPARK_DEVICE_GRAMMAR = EnvBool(True)
+    # Device arena capacity shared by all live device_fsm grammars, allocated per
+    # DSpark worker on the first grammar step: states cost 8 bytes, edges 12,
+    # distinct mask rows ceil(vocab / 32) * 4 (~160 MiB at a 129K vocab). Arbitrary.
+    SGLANG_DEVICE_FSM_ARENA_STATES = EnvInt(1 << 16)
+    SGLANG_DEVICE_FSM_ARENA_EDGES = EnvInt(1 << 23)
+    SGLANG_DEVICE_FSM_ARENA_MASKS = EnvInt(4096)
 
     # ===================================================================
     # Fault injection and regression tests
@@ -2312,7 +2330,6 @@ class Envs:
     # host prep overlap the previous verify's GPU tail. Set to 1 to restore
     # the eager blocking resolve.
     SGLANG_OPT_DISABLE_SPEC_SEQ_LENS_DEFER = EnvBool(False)
-
 
     # GEMM / kernel fusion
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
