@@ -428,3 +428,18 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   listener outside the route allowlist; `/metrics` on the main port is
   unchanged. Pin moved for `http` `62c7a36b…b193`; `launch` unchanged.
 - `harden_media.py`: pinned media files unchanged.
+
+## Upstream merge to 758f380d58 (2026-12-19)
+
+- `harden_dist.py`: `decode.py` takes the unified PD decode preallocation
+  budgets (#59392; fork's prealloc cap, row quarantine and cancelled-transfer
+  counter kept); `common/conn.py` clears the PP local-result status key
+  (#56605). The bootstrap/engine/network/text edits still apply once. Pins
+  moved for decode `f3628f2f…b1a3` and conn `844912e5…beba`; bootstrap,
+  engine, network and disagg_service unchanged.
+- `harden_http.py`: `http_server.py` creates the native web search backend for
+  `web_search_options` on `/v1/chat/completions` (#57386). No new route; the
+  backend stays off unless `SGLANG_WEB_SEARCH_PROVIDER` is set, and the chat
+  handler refuses it under PD. Pin moved for `http` `7616cce5…1f14`; `launch`
+  unchanged.
+- `harden_media.py`: pinned media files unchanged.
