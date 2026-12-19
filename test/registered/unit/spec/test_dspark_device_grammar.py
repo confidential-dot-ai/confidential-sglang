@@ -154,6 +154,77 @@ class TestVerifyMasking(CustomTestCase):
         self.assertIsNone(helper.plan([_req("s", strict, 1)]))
 
 
+class TestWorkerGate(CustomTestCase):
+    """DSparkWorkerV2._plan_device_grammar: which steps take the device path."""
+
+    def _worker(self, helper, simulated_correct_len=None):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        worker = object.__new__(DSparkWorkerV2)
+        worker._device_grammar = helper
+        worker._simulated_correct_len = simulated_correct_len
+        return worker
+
+    def _plan(self, worker, reqs, oracle_window=None):
+        sampling_info = SimpleNamespace(grammar_mask="host-mask")
+        step = worker._plan_device_grammar(
+            batch=SimpleNamespace(reqs=reqs, has_grammar=True),
+            sampling_info=sampling_info,
+            oracle_window=oracle_window,
+        )
+        return step, sampling_info.grammar_mask
+
+    def _host_only(self):
+        grammar = MagicMock(spec=BaseGrammarObject)
+        grammar.finished = False
+        grammar.is_terminated.return_value = False
+        return grammar
+
+    def test_device_step_drops_the_host_mask(self):
+        """A stale extend-stage host mask must not land on the verify logits."""
+        helper = _helper()
+        helper.begin_decode_step()
+        step, mask = self._plan(
+            self._worker(helper), [_req("d", DeviceFSMGrammar(_toy_fsm()), 1)]
+        )
+        self.assertIsNotNone(step)
+        self.assertIsNone(mask)
+
+    def test_host_steps_keep_the_host_mask_and_reseed(self):
+        """One host-only row, an Oracle window or simulated acceptance sends the
+        whole step to the host path; device rows then reseed next time."""
+        cases = {
+            "host row": dict(extra=[_req("x", self._host_only(), 2)]),
+            "oracle": dict(oracle_window=object()),
+            "simulated": dict(simulated_correct_len=1),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                helper = _helper()
+                device = _req("d", DeviceFSMGrammar(_toy_fsm()), 1)
+                _decode_step(
+                    helper,
+                    [device],
+                    torch.ones(1, CHAIN, dtype=torch.int64),
+                    torch.zeros(CHAIN, VOCAB),
+                )
+                self.assertTrue(helper._tracked)
+                worker = self._worker(
+                    helper, simulated_correct_len=case.get("simulated_correct_len")
+                )
+                helper.begin_decode_step()
+                step, mask = self._plan(
+                    worker,
+                    [device] + case.get("extra", []),
+                    oracle_window=case.get("oracle_window"),
+                )
+                self.assertIsNone(step)
+                self.assertEqual(mask, "host-mask")
+                self.assertFalse(helper._tracked)
+
+
 class TestLockstep(CustomTestCase):
     def test_random_steps_keep_device_and_host_in_lockstep(self):
         """Over many steps with random drafts and logits, every committed token is
