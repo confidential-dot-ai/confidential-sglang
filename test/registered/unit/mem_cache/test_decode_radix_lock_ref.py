@@ -500,10 +500,8 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._uses_swa_tail_prealloc = MagicMock(return_value=True)
         queue._window_tails = MagicMock(return_value={"swa": 8})
         queue._prealloc_required = MagicMock(return_value=(8, {"swa": 8}))
-        queue._window_aware_allocatable_token_budgets = MagicMock(
-            return_value=(8, {"swa": 8})
-        )
-        queue._window_allocatable_token_budgets = MagicMock(return_value={"swa": 8})
+        queue._storage = MagicMock()
+        queue._storage.return_value.retained_window_lengths.return_value = {"swa": 32}
         queue._match_prefix_and_lock = MagicMock(
             return_value=DecodePrefixMatch(
                 prefix_indices=torch.arange(4, dtype=torch.int64),
@@ -515,9 +513,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._pre_alloc = MagicMock(
             side_effect=AssertionError("_pre_alloc should not run")
         )
-        queue.transfer_queue = MagicMock(
-            queue=decode_queue(ListKind.PD_RECEIVING), enable_staging=False
-        )
+        queue.transfer_queue.enable_staging = False
         queue.tree_cache = MagicMock()
         queue.req_to_token_pool = MagicMock()
         queue.req_to_token_pool.available_size.return_value = 1
@@ -568,7 +564,14 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue, req, lock = self._swa_tail_prealloc_queue()
         # Admission rejection must release the matched-node lock, including
         # when the SWA lock was already released for fresh tail allocation.
-        queue._allocatable_token_budgets = MagicMock(return_value=3)
+        allocator = queue.token_to_kv_pool_allocator
+        allocator.full_available_size.return_value = 3
+        allocator.window_capacity_and_available.return_value = (32, 32)
+        queue.tree_cache.window_evictable_size.return_value = 0
+        queue.scheduler.tp_worker.is_hybrid_swa = True
+        queue.tree_cache.full_evictable_size.side_effect = lambda: (
+            0 if queue._match_prefix_and_lock.called else 32
+        )
 
         preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
@@ -586,7 +589,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         self.assertIsNone(req.lock)
         # Each window's tail is sized from the post-lock fill length.
         queue._window_tails.assert_called_with(8)
-        queue._allocatable_token_budgets.assert_called_once()
+        queue._match_prefix_and_lock.assert_called_once_with(req)
 
     def test_move_preallocated_prealloc_cap_releases_matched_lock(self):
         queue, req, lock = self._swa_tail_prealloc_queue()
@@ -597,7 +600,12 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         cap = patch("sglang.srt.disaggregation.decode.DECODE_PREALLOC_CAP_FRAC", 0.01)
         cap.start()
         self.addCleanup(cap.stop)
-        queue._allocatable_token_budgets = MagicMock(return_value=3)
+        allocator = queue.token_to_kv_pool_allocator
+        allocator.full_available_size.return_value = 3
+        allocator.window_capacity_and_available.return_value = (32, 32)
+        queue.tree_cache.window_evictable_size.return_value = 0
+        queue.tree_cache.full_evictable_size.return_value = 0
+        queue.scheduler.tp_worker.is_hybrid_swa = True
 
         preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
