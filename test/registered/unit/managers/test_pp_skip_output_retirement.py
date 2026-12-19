@@ -127,6 +127,7 @@ def _forward_result(unified_forward_done=None):
         unified_forward_done=unified_forward_done,
         routed_experts_output=None,
         pp_failed_load_rids=(),
+        ced_boundary=None,
     )
 
 
@@ -417,6 +418,8 @@ class TestLocalResult(CustomTestCase):
                     SchedulerPPMixin._pp_send_dict_to_next_stage, stage
                 )
                 stage._pp_tensor_dict_inbox, stage.attn_tp_group = {}, None
+                stage.schedule_stream = stage.forward_stream = None
+                stage.copy_stream = None
                 waited_at_recv = []
 
                 def recv_tensor_dict(all_gather_group):

@@ -45,6 +45,8 @@ class FakeReq(SimpleNamespace):
     admit_refusal = None
     kv_sent_on_transfer_info = False
     finished_len = None
+    # Read by PD decode's in-flight prealloc cap for queued transfers.
+    extend_len = 0
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
