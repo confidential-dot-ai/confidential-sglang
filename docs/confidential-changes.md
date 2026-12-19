@@ -729,9 +729,11 @@ name; the DSV4.1 launcher watches its marker path):
 - `recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214.env` (new):
   `dsv41-b300-4x-ced.env` with the official 1214 checkpoint and two env
   values on every worker. `SGLANG_DSV41_NON_BOS_EXPERT_GUARD=1` turns on the
-  1214 non-BOS expert guard; its `auto` mode would stay off in the chart,
-  whose model path and served name do not contain `1214`, and the guard's
-  expert ids are 1214's, so the 1017 plan must not set it.
+  1214 non-BOS expert guard whatever the names: `auto` looks for `1214` in
+  the basename of the model path or served name, and the chart's model path
+  (`/mnt/c8s-data/models/<volume>`) need not have it, so it depends on the
+  served name. The guard's expert ids are 1214's, so the 1017 plan must not
+  set it.
   `SGLANG_TOOL_STRICT_LEVEL=1` gives every request with tools the DSV4.1
   tool-call structural tag (xgrammar), so a call can only name a declared tool
   and its arguments must match the tool's schema, unless the tool sets
