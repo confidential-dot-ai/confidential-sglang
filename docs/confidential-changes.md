@@ -729,13 +729,15 @@ name; the DSV4.1 launcher watches its marker path):
 - `recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214.env` (new):
   `dsv41-b300-4x-ced.env` with the official 1214 checkpoint and two env
   values on every worker. `SGLANG_DSV41_NON_BOS_EXPERT_GUARD=1` turns on the
-  1214 non-BOS expert guard whatever the names: `auto` looks for `1214` in
-  the basename of the model path or served name, and the chart's model path
-  (`/mnt/c8s-data/models/<volume>`) need not have it, so it depends on the
-  served name. The guard's expert ids are 1214's, so the 1017 plan must not
-  set it.
-  `SGLANG_TOOL_STRICT_LEVEL=1` gives every request with tools the DSV4.1
-  tool-call structural tag (xgrammar), so a call can only name a declared tool
+  1214 non-BOS expert guard. `auto` alone would depend on the names (it looks
+  for `1214` in the basename of the model path or served name, and the
+  chart's model path `/mnt/c8s-data/models/<volume>` need not have it); the
+  explicit `1` makes the plan independent of both. The guard's expert ids are
+  1214's, so the 1017 plan must not set it, and this plan must only run on
+  the 1214 checkpoint.
+  `SGLANG_TOOL_STRICT_LEVEL=1` gives requests with tools and `tool_choice`
+  auto the DSV4.1 tool-call structural tag (xgrammar; required and named
+  choices had it already), so a call can only name a declared tool
   and its arguments must match the tool's schema, unless the tool sets
   `strict: false` (xgrammar 0.2.7 treats a missing `strict` as strict; level 2
   would hold `strict: false` tools to their schema too).
