@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "confidential/helpers/wait_for_model.py"
 REVISION = "9e165c30e2704aec5d9d593cce3eebd58bbef1cb"
 REPOSITORY = "deepseek-ai/DeepSeek-V4-Flash-0731"
+ROOT_HASH = "a" * 64
 
 
 class ModelMountGateTests(unittest.TestCase):
@@ -25,6 +26,7 @@ class ModelMountGateTests(unittest.TestCase):
         self.model = self.base / "model"
         self.mountinfo = self.base / "mountinfo"
         self.mountinfo.write_text("")
+        self.sysfs = self.base / "sys"
 
     def create_model(
         self,
@@ -94,7 +96,8 @@ class ModelMountGateTests(unittest.TestCase):
         )
 
     def run_gate(self, digests: dict[str, str], timeout: int = 1,
-                 private: bool = False, child_code: str = "print('server-started')") -> subprocess.CompletedProcess[str]:
+                 private: bool = False, child_code: str = "print('server-started')",
+                 extra_args: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         command = [
             "python3", str(SCRIPT), "--path", str(self.model),
             "--timeout-seconds", str(timeout), "--poll-seconds", "0.05",
@@ -102,6 +105,8 @@ class ModelMountGateTests(unittest.TestCase):
             "--expected-revision", REVISION,
             "--revision-metadata", ".model-lock-local-manifest.json",
             "--mountinfo", str(self.mountinfo),
+            "--sysfs", str(self.sysfs),
+            *extra_args,
         ]
         for name in sorted(digests):
             command.extend(["--expected-file", f"{name}={digests[name]}"])
@@ -428,6 +433,81 @@ class ModelMountGateTests(unittest.TestCase):
         result = self.run_gate(digests)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("does not pin the model byte manifest digest", result.stderr)
+
+    def set_mapping(self, name: str = "c8s-verity-pod-dsv4", uuid: str = f"C8S-VERITY-{ROOT_HASH}-pod") -> None:
+        """The kernel's device-mapper record of the mount's device (0:77, see set_mount)."""
+        dm = self.sysfs / "dev/block/0:77/dm"
+        dm.mkdir(parents=True, exist_ok=True)
+        (dm / "name").write_text(f"{name}\n")
+        (dm / "uuid").write_text(f"{uuid}\n")
+
+    def test_pinned_verity_root_checks_the_files_without_hashing_them(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        self.set_mapping()
+        # Same size, other bytes: only a per-byte hash would notice. dm-verity checks the reads instead.
+        self.replace_file("model-00001-of-00001.safetensors", b"WEIGHTS")
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("hashing", result.stderr)
+        verified = self.events(result)[0]
+        self.assertEqual(("model_verified", 4), (verified["event"], verified["files"]))
+        self.assertIsInstance(verified["duration_ms"], int)
+
+    def test_pinned_verity_root_accepts_a_uuid_without_suffix(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        self.set_mapping(uuid=f"C8S-VERITY-{ROOT_HASH}")
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_pinned_verity_root_still_checks_sizes_and_the_file_set(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        self.set_mapping()
+        self.replace_file("model-00001-of-00001.safetensors", b"weights-and-more")
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
+        self.assertEqual("size_mismatch", self.events(result)[0]["error_class"])
+
+    def test_another_verity_root_fails_closed(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        for name, uuid in (
+            ("c8s-verity-pod-dsv4", f"C8S-VERITY-{'b' * 64}-pod"),
+            ("c8s-verity-pod-dsv4", f"C8S-VERITY-{ROOT_HASH}0"),
+            ("c8s-verity-pod-dsv4", f"C8S-VERITY-{ROOT_HASH.upper()}-pod"),
+            ("c8s-verity-pod-dsv4", f"CRYPT-VERITY-{ROOT_HASH}-pod"),
+            ("other-pod-dsv4", f"C8S-VERITY-{ROOT_HASH}-pod"),
+        ):
+            with self.subTest(name=name, uuid=uuid):
+                self.set_mapping(name, uuid)
+                result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
+                self.assertEqual(1, result.returncode)
+                self.assertEqual([{"event": "model_check_failed", "error_class": "root_mismatch", "file": None,
+                                   "expected_size": None, "got_size": None, "expected_sha256": None,
+                                   "got_sha256": None},
+                                  {"event": "worker_exit", "exit_code": 1, "signal": None}], self.events(result))
+
+    def test_pinned_verity_root_refuses_a_device_that_is_not_device_mapper(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
+        self.assertEqual(1, result.returncode)
+        self.assertIn("not on a device-mapper device", result.stderr)
+        self.assertEqual("root_mismatch", self.events(result)[0]["error_class"])
+
+    def test_pinned_verity_root_is_refused_with_a_plain_cache(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        self.set_mapping()
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH, "--plain-cache"))
+        self.assertEqual(2, result.returncode)
+        self.assertIn("not --plain-cache", result.stderr)
+
+    def test_an_invalid_verity_root_is_refused(self) -> None:
+        digests = self.create_model()
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH.upper()))
+        self.assertEqual(2, result.returncode)
 
 
 if __name__ == "__main__":

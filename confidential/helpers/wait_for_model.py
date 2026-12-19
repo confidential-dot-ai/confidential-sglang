@@ -21,7 +21,8 @@ import urllib.request
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, Iterator, Mapping
 
-# Every model file is hashed before the server starts. Hashing threads release
+# Every model file is hashed before the server starts, unless the release pins
+# the volume's dm-verity root hash (--expected-verity-root). Hashing threads release
 # the GIL inside hashlib, so parallel reads keep a large volume's check short.
 HASH_WORKERS = max(1, min(16, os.cpu_count() or 1))
 HASH_BLOCK_BYTES = 8 * 1024 * 1024
@@ -58,7 +59,7 @@ def decode_mount_path(value: str) -> str:
     return value
 
 
-def mount_record(path: Path, mountinfo: Path) -> tuple[set[str], str, str, set[str]] | None:
+def mount_record(path: Path, mountinfo: Path) -> tuple[set[str], str, str, set[str], str] | None:
     target = str(path.resolve())
     active = None
     for line in mountinfo.read_text(encoding="utf-8").splitlines():
@@ -77,8 +78,28 @@ def mount_record(path: Path, mountinfo: Path) -> tuple[set[str], str, str, set[s
                 after[0],
                 after[1],
                 set(after[2].split(",")),
+                fields[2],
             )
     return active
+
+
+def verify_verity_root(device: str, sysfs: Path, expected_root: str) -> None:
+    """Require that the mount's block device is a c8s verity mapping of the pinned root hash.
+
+    The kernel writes the device-mapper name and UUID under sysfs. C8s sets
+    the UUID of a verity mapping once, at creation, to
+    "C8S-VERITY-<root hash>-<suffix>"; the suffix only keeps the UUID unique.
+    """
+    dm = sysfs / "dev/block" / device / "dm"
+    if not dm.is_dir():
+        raise ModelMountError("the model mount is not on a device-mapper device", "root_mismatch")
+    name = (dm / "name").read_text(encoding="utf-8").strip()
+    uuid = (dm / "uuid").read_text(encoding="utf-8").strip()
+    prefix = "C8S-VERITY-"
+    if (not name.startswith("c8s-verity-") or not uuid.startswith(prefix)
+            or uuid[len(prefix):len(prefix) + 64] != expected_root
+            or uuid[len(prefix) + 64:len(prefix) + 65] not in ("", "-")):
+        raise ModelMountError("the model mount's verity mapping does not have the pinned root hash", "root_mismatch")
 
 
 def sha256_file(path: Path) -> str:
@@ -96,6 +117,12 @@ def parse_expected_file(value: str) -> tuple[str, str]:
     if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
         raise argparse.ArgumentTypeError("an expected file needs a lowercase SHA-256 value")
     return name, digest
+
+
+def parse_verity_root(value: str) -> str:
+    if SHA256_PATTERN.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError("the expected verity root must be a lowercase 64-character hex hash")
+    return value
 
 
 def verify_revision(
@@ -173,12 +200,15 @@ def list_model_files(path: Path) -> set[str]:
     return found
 
 
-def verify_every_file(path: Path, metadata_name: str, inventory: dict[str, tuple[str, int]]) -> dict[str, int]:
+def verify_every_file(path: Path, metadata_name: str, inventory: dict[str, tuple[str, int]],
+                      hash_files: bool = True) -> dict[str, int]:
     """Check every file on the volume against the pinned byte manifest.
 
     The manifest is trusted because its own SHA-256 is pinned in the
     release argv. A file that is missing, extra, of the wrong size, or of the
     wrong digest stops the worker before the server reads any weight.
+    Without hash_files, the bytes are not hashed: dm-verity checks every
+    read against the pinned root hash instead.
     """
     found = list_model_files(path)
     expected = set(inventory) | {metadata_name}
@@ -196,9 +226,13 @@ def verify_every_file(path: Path, metadata_name: str, inventory: dict[str, tuple
             raise ModelMountError(f"the model file has the wrong size: {name}", "size_mismatch", file=name,
                                   expected_size=size, got_size=got_size, expected_sha256=digest)
     total = sum(size for _digest, size in inventory.values())
+    started = time.monotonic()
+    if not hash_files:
+        print(f"model-mount: {len(inventory)} files match the manifest; dm-verity checks the bytes against "
+              "the pinned root hash", file=sys.stderr)
+        return {"files": len(inventory), "size_bytes": total, "duration_ms": int((time.monotonic() - started) * 1000)}
     done = 0
     next_report = PROGRESS_STEP
-    started = time.monotonic()
     print(
         f"model-mount: hashing {len(inventory)} files, {total} bytes, with {HASH_WORKERS} threads",
         file=sys.stderr,
@@ -280,7 +314,7 @@ def verify_once(args: argparse.Namespace) -> dict[str, int]:
     record = mount_record(path, args.mountinfo)
     if record is None:
         raise MountUnavailable("the model path is not a mount point")
-    _mount_options, _filesystem, source, _super_options = record
+    _mount_options, _filesystem, source, _super_options, device = record
     # Kubernetes can hide the host filesystem type and report rw flags for a
     # read-only c8s bind mount. Require the c8s dm-verity source and a failed
     # write probe. These are the actual integrity and write-protection checks.
@@ -291,6 +325,8 @@ def verify_once(args: argparse.Namespace) -> dict[str, int]:
             "the c8s dm-verity mapping is not attached yet "
             f"(filesystem={_filesystem}, source={source})"
         )
+    if args.expected_verity_root:
+        verify_verity_root(device, args.sysfs, args.expected_verity_root)
     verify_no_write(path)
     for name, expected in args.expected_file:
         candidate = path / name
@@ -313,7 +349,7 @@ def verify_once(args: argparse.Namespace) -> dict[str, int]:
         expected_files,
     )
     verify_index(path, inventory)
-    return verify_every_file(path, args.revision_metadata, inventory)
+    return verify_every_file(path, args.revision_metadata, inventory, hash_files=not args.expected_verity_root)
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +434,7 @@ EVENT_KEYS = {
 CHECK_ERROR_CLASSES = frozenset({
     "unavailable", "timeout", "writable", "missing", "extra", "unexpected_file", "size_mismatch",
     "digest_mismatch", "manifest_invalid", "index_invalid", "io", "root",
+    "root_mismatch",
 })
 # A file of the pinned manifest: relative, no "..", plain characters.
 MODEL_FILE_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,128}(/[A-Za-z0-9_.-]{1,128}){0,8}")
@@ -1211,10 +1248,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-file", action="append", type=parse_expected_file, default=[])
     parser.add_argument("--plain-cache", action="store_true",
                         help="the path is a read-only plain cache that fetch-model filled, not a c8s dm-verity volume")
+    parser.add_argument("--expected-verity-root", type=parse_verity_root,
+                        help="the dm-verity root hash the release pins for the c8s model volume; when set, the "
+                             "gate checks the mapping's root hash instead of hashing every byte")
     parser.add_argument("--gpu-metrics-port", type=int)
     parser.add_argument("--private-server-output", action="store_true",
                         help="accepted for compatibility; server output is always private")
     parser.add_argument("--mountinfo", type=Path, default=Path("/proc/self/mountinfo"), help=argparse.SUPPRESS)
+    parser.add_argument("--sysfs", type=Path, default=Path("/sys"), help=argparse.SUPPRESS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.timeout_seconds < 1 or args.poll_seconds <= 0:
@@ -1223,6 +1264,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("the expected revision must be a lowercase 40-character commit")
     if not args.expected_repository or "@" in args.expected_repository or args.expected_repository.startswith("/"):
         parser.error("the expected repository is invalid")
+    if args.expected_verity_root and args.plain_cache:
+        parser.error("--expected-verity-root needs a c8s dm-verity volume, not --plain-cache")
     if len(args.expected_file) < 3:
         parser.error("at least three expected model files are required")
     if args.gpu_metrics_port is not None and not 1024 <= args.gpu_metrics_port <= 65535:
