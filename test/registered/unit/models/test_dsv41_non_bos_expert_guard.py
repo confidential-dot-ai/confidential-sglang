@@ -11,6 +11,7 @@ from unittest import mock
 import torch
 
 import sglang.srt.multimodal.dsv41.vl_routing as vr
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -248,11 +249,7 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
             )
             with (
                 _temp_env(SGLANG_DSV41_NON_BOS_EXPERT_GUARD="1"),
-                mock.patch.object(
-                    vr,
-                    "get_forward",
-                    return_value=SimpleNamespace(forward_batch=decode_fb),
-                ),
+                get_forward().scoped(forward_batch=decode_fb),
             ):
                 out_dec = vr.vision_topk(moe20, logits[:2], None)
             for row in (0, 1):
@@ -297,12 +294,10 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
                 side_effect=fake_fused_gate,
             ),
         ):
-            # Case 1: Text-only batch -> single moe_fused_gate call with bias_alt=orig, bos_token_id=0
+            # Case 1: Text-only batch -> single moe_fused_gate call with bias_alt=orig, bos_token_id=0.
+            # No batch is published (graph capture, warmup), so the real accessor must read None.
             calls.clear()
-            with mock.patch.object(vr, "_batch_has_vision_tokens", return_value=False):
-                vr.vision_topk(
-                    moe, logits, input_ids, num_token_non_padded=num_non_padded
-                )
+            vr.vision_topk(moe, logits, input_ids, num_token_non_padded=num_non_padded)
             self.assertEqual(len(calls), 1)
             _, bias_used, kw = calls[0]
             self.assertEqual(bias_used[180].item(), vr._NON_BOS_MASK_PENALTY)
@@ -321,9 +316,7 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
             moe.topk.topk_config.runner_backend = SimpleNamespace(
                 is_flashinfer_mxfp4=lambda: True
             )
-            with mock.patch.object(
-                vr, "get_forward", return_value=SimpleNamespace(forward_batch=mm_fb)
-            ):
+            with get_forward().scoped(forward_batch=mm_fb):
                 out_mm = vr.vision_topk(
                     moe, logits, input_ids, num_token_non_padded=num_non_padded
                 )

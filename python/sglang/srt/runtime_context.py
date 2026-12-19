@@ -722,6 +722,9 @@ class ForwardFlags:
         # ForwardBatch.attn_tp_sequence_sharded decision, stamped by the model
         # that slices); read by the benchmark routing override.
         "attn_tp_sequence_sharded": False,
+        # The batch of the current model forward, published by ModelRunner.forward;
+        # None outside it (graph capture, warmup).
+        "forward_batch": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
