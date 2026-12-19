@@ -24,7 +24,7 @@ build is for development, not a release.
 | `/usr/local/bin/fetch-model` | Model download into a plain cache. |
 | `/usr/local/bin/sglang-pair` | Paired PD supervisor, with `pair_diagnostics.py` and `private_log_sink.py`. |
 | `/usr/local/bin/dcgm-exporter` | NVIDIA DCGM exporter, `/etc/dcgm-exporter/counters.csv`. |
-| `sglang_router` | The router wheel built from this checkout's `sgl-model-gateway` (the launcher runs it in the pod). The cluster router is the separate router image. |
+| `sglang_router` | The prebuilt router wheel image, pinned by digest and installed via `ROUTER_WHEEL` (built from this checkout's `sgl-model-gateway` by `confidential/base/router-wheel.Dockerfile`, not compiled in this image; the launcher runs it in the pod). The cluster router is the separate router image. |
 | `/opt/confidential-inference/sglang-simulator` | CPU simulator for `inference.mode: simulator`. |
 
 uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no
@@ -40,8 +40,8 @@ uid 1001, `HOME=/tmp`, nothing writable under `/opt`, no `ENTRYPOINT`, no
 | uv (build time only, bind-mounted) | `ghcr.io/astral-sh/uv@sha256:265d07...` (0.11.16) |
 | DCGM exporter | `nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85c...` (4.10.0, DCGM 4.8.0) |
 | Python | `requirements.lock`: every PyPI file hash; FlashInfer kernels by URL and SHA-256 (`flashinfer-wheels.txt`) |
-| Router wheel | Rust base by digest, `cargo --locked` (`sgl-model-gateway/Cargo.lock`) |
-| Build | BuildKit by digest, `SOURCE_DATE_EPOCH` = commit time, `rewrite-timestamp=true`, no provenance or SBOM |
+| Router wheel | Prebuilt `sglang_router` wheel image, pinned by digest (`ROUTER_WHEEL`, built from `confidential/base/router-wheel.Dockerfile` where the Rust base-by-digest and `cargo --locked` (`sgl-model-gateway/Cargo.lock`) pins live). The engine image no longer compiles Rust. CI resolves `ROUTER_WHEEL` from `confidential/base/router-wheel.digest`; changing any wheel input (Rust base, `DEBIAN_SNAPSHOT`, `maturin`, `sgl-model-gateway/`) means bumping that pin, not editing this Dockerfile — see `confidential/base/README.md`. |
+| Build | BuildKit by digest, `SOURCE_DATE_EPOCH` = commit time (the prebuilt router wheel is built with its own pinned epoch from `router-wheel.digest`), `rewrite-timestamp=true`, no provenance or SBOM |
 
 Change a Python pin in `requirements.in`, then run `lock.sh`.
 
