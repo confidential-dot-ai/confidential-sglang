@@ -47,6 +47,21 @@ class FakeReq(SimpleNamespace):
     finished_len = None
     # Read by PD decode's in-flight prealloc cap for queued transfers.
     extend_len = 0
+    sampling_params = SimpleNamespace(custom_params=None)
+    # Req's reasoning boundary & token-accounting fields.
+    initial_reasoning_state = None
+    _is_reasoning_over = False
+    _reasoning_end_idx = None
+    reasoning_tokens = 0
+    _think_end_matcher = None
+    _think_end_match_len = 0
+    _think_implicit_end_matchers = None
+    _think_implicit_end_match_lens = None
+    _think_start_match_len = 0
+
+    def mark_reasoning_over(self, end_idx: int) -> None:
+        self._is_reasoning_over = True
+        self._reasoning_end_idx = max(end_idx, 0)
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:

@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import pickle
-from typing import Any, Callable, List, Optional
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -71,17 +71,11 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
-    encode_fn: Callable[[List[Any]], bytes] = pickle.dumps,
-    decode_fn: Callable[[bytes], List[Any]] = pickle.loads,
+    codec=pickle,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
     of dist_group argument).
-
-    `encode_fn`/`decode_fn` default to pickle, matching every existing caller's
-    behavior. Pass a different codec (e.g. a msgspec-msgpack-based one) only
-    for payloads known to be safe for it -- see
-    sglang.srt.managers.io_struct.msgpack_encode_list/msgpack_decode_list.
     """
     device = torch.device(
         "cuda"
@@ -97,7 +91,7 @@ def broadcast_pyobj(
             tensor_size = torch.tensor([size_code], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
-            serialized_data = encode_fn(data)
+            serialized_data = codec.dumps(data)
             size = len(serialized_data)
 
             tensor_data = torch.ByteTensor(
@@ -119,8 +113,7 @@ def broadcast_pyobj(
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
 
-        serialized_data = bytes(tensor_data.cpu().numpy())
-        data = decode_fn(serialized_data)
+        data = codec.loads(tensor_data.cpu().numpy())
         return data
 
 
@@ -132,6 +125,7 @@ def point_to_point_pyobj(
     dst: int = 1,
     async_send: bool = False,
     tag: int = 0,
+    codec=pickle,
 ):
     """Send data from src to dst in group."""
     from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
@@ -152,7 +146,7 @@ def point_to_point_pyobj(
             if async_send:
                 p2p_works.append(P2PWork(work, tensor_size))
         else:
-            serialized_data = pickle.dumps(data)
+            serialized_data = codec.dumps(data)
             size = len(serialized_data)
             tensor_data = torch.ByteTensor(
                 np.frombuffer(serialized_data, dtype=np.uint8)
@@ -186,8 +180,7 @@ def point_to_point_pyobj(
         work = dist.irecv(tensor_data, src=src, group=group, tag=tag)
         work.wait()
 
-        serialized_data = bytes(tensor_data.cpu().numpy())
-        data = pickle.loads(serialized_data)
+        data = codec.loads(tensor_data.cpu().numpy())
         return data
 
     # Other ranks in pp_group do nothing
