@@ -1,17 +1,23 @@
 from __future__ import annotations
 
-import base64
 import io
 import json
 import os
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.parse import unquote, urlparse
 
 import msgspec
 import numpy as np
 import torch
 from PIL import Image
 from transformers.image_processing_utils import BatchFeature
+
+from sglang.srt.multimodal.media_io import (
+    download_remote_media,
+    get_image_bytes,
+    media_url_timeout,
+    read_local_media_file,
+)
 
 IMAGE_PREPROCESSING = {
     "patch_size": 40,
@@ -35,6 +41,9 @@ class HydratedVisionTokenSpan(msgspec.Struct, frozen=True):
 
 
 def _load_image_bytes(image: bytes | str | os.PathLike | Image.Image) -> bytes:
+    # Request images reach this loader, so every URL and path goes through
+    # media_io: the server's media URL policy (no private hosts, domain
+    # allowlist, redirects, size cap) and local-file allowlist apply here too.
     if isinstance(image, (bytes, bytearray, memoryview)):
         return bytes(image)
     if isinstance(image, Image.Image):
@@ -44,20 +53,21 @@ def _load_image_bytes(image: bytes | str | os.PathLike | Image.Image) -> bytes:
             pixels.save(buffer, format="PNG")
         return buffer.getvalue()
     if isinstance(image, os.PathLike):
-        return Path(image).read_bytes()
+        return read_local_media_file(os.fspath(image))
     if not isinstance(image, str):
         raise TypeError("Expected image bytes, a PIL image, a path, or an image URL")
     if image.startswith("data:"):
-        header, separator, payload = image.partition(",")
+        header, separator, _ = image.partition(",")
         if not separator or ";base64" not in header:
             raise ValueError("Expected a base64 data URI")
-        return base64.b64decode(payload, validate=True)
+        return get_image_bytes(image)
     if image.startswith(("http://", "https://")):
-        with urlopen(image, timeout=30) as response:
-            return response.read()
-    if "://" in image and not image.startswith("file://"):
+        return download_remote_media(image, timeout=media_url_timeout(30))
+    if image.startswith("file://"):
+        return read_local_media_file(unquote(urlparse(image).path))
+    if "://" in image:
         raise ValueError("Unsupported image URL scheme")
-    return Path(image.removeprefix("file://")).read_bytes()
+    return read_local_media_file(image)
 
 
 def _decode_rgb(image_bytes: bytes) -> np.ndarray:

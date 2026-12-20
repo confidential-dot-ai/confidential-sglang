@@ -39,9 +39,9 @@ SOURCE_HASHES = {
     "srt/multimodal/processors/dots_note_omni_video_core/preprocess.py":
         "63c70d1cf7ea1e73a1070934c01a07bc59898dcbf1a2c49554b4273747336143",
     "srt/multimodal/inkling2/image_processing.py":
-        "98840bba1aa282dca28063e4ed206656323fb542ede5bf7f01a4df0c863b0a3b",
+        "0e17713cab88a760472f17328023be7dade457d8b4acf95e345f2841783a6631",
     "srt/multimodal/inkling2/processor.py":
-        "82fc470b656addb5baa313bbac970da944b93421067cd5a7ff856dc1d2124a25",
+        "8d39c881a3e989491b64f6084b46bc945f0d9f03c09426f59415c02d476eb21b",
 }
 
 INLINE_ONLY = "Media URLs and paths are not supported; send media inline as a data: URL or base64"
