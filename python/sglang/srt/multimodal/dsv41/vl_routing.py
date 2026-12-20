@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 
@@ -22,16 +23,21 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
 )
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.runtime_context import get_forward, get_model, get_serving
 from sglang.srt.utils import is_cuda
+
+logger = logging.getLogger(__name__)
 
 # Non-BOS MoE router guard for DeepSeek-V4.1-Flash-1214.
 # Masks the 22 BOS-spine massive-activation experts (0.143% of 15,360 routed
 # experts across 19 layers in L15..L37; L0..L14, L17, L19, L32, L36, and L38..L39
 # untouched) for all non-BOS tokens (input_ids != bos_token_id), while keeping
 # BOS (pos 0, token_id == bos_token_id) 100% untouched so attention sinks remain
-# intact. Excludes L36 E370 (high-reuse delimiter expert) to prevent delimiter->digit
-# logprob spikes and long-context NLL drift.
+# intact. Excludes L36's E370 (high-reuse delimiter expert) to prevent delimiter->digit
+# logprob spikes and long-context NLL drift; expert ids are per layer.
+# Without per-row token ids BOS cannot be told apart: decode then masks every row
+# and extend keeps the original bias (unguarded).
 _NON_BOS_MASK_PENALTY = -10000.0
 _NON_BOS_GUARD_NUM_EXPERTS = 384
 _NON_BOS_GUARD_NUM_LAYERS = 40
@@ -72,17 +78,10 @@ def _is_dsv41_1214_checkpoint(
     return False
 
 
-def _resolve_non_bos_guard_enabled(gate) -> bool:
-    mode = (envs.SGLANG_DSV41_NON_BOS_EXPERT_GUARD.get() or "").strip().lower()
-    if mode in ("0", "false", "off", ""):
-        return False
-    if mode in ("1", "true", "on"):
-        return True
-    if mode != "auto":
-        raise ValueError(
-            "SGLANG_DSV41_NON_BOS_EXPERT_GUARD must be auto, 0/false/off, or 1/true/on; "
-            f"got {mode!r}"
-        )
+_logged_guard_states: set[tuple] = set()
+
+
+def _model_identity() -> tuple[str | None, str | None]:
     try:
         model_path = get_model().model_path
     except ValueError:
@@ -91,12 +90,53 @@ def _resolve_non_bos_guard_enabled(gate) -> bool:
         served_model_name = get_serving().served_model_name
     except ValueError:
         served_model_name = None
-    auto_key = (model_path, served_model_name)
+    return model_path, served_model_name
+
+
+def _log_guard_state(mode: str, enabled: bool, identity: tuple) -> None:
+    key = (mode, enabled, identity)
+    if key in _logged_guard_states:
+        return
+    _logged_guard_states.add(key)
+    model_path, served_model_name = identity
+    if mode != "auto" and not _is_dsv41_1214_checkpoint(*identity):
+        logger.warning(
+            "DSV4.1 non-BOS expert guard forced on, but neither model path %r nor "
+            "served name %r names a 1214 checkpoint; its expert table is 1214-only.",
+            model_path,
+            served_model_name,
+        )
+        return
+    logger.info(
+        "DSV4.1 non-BOS expert guard %s (SGLANG_DSV41_NON_BOS_EXPERT_GUARD=%s, "
+        "model path %r, served name %r, %d guarded layers).",
+        "enabled" if enabled else "disabled",
+        mode,
+        model_path,
+        served_model_name,
+        len(_DSV41_1214_NON_BOS_EXPERT_MASK) if enabled else 0,
+    )
+
+
+def _resolve_non_bos_guard_enabled(gate) -> bool:
+    mode = (envs.SGLANG_DSV41_NON_BOS_EXPERT_GUARD.get() or "").strip().lower()
+    if mode in ("0", "false", "off", ""):
+        return False
+    if mode in ("1", "true", "on"):
+        _log_guard_state(mode, True, _model_identity())
+        return True
+    if mode != "auto":
+        raise ValueError(
+            "SGLANG_DSV41_NON_BOS_EXPERT_GUARD must be auto, 0/false/off, or 1/true/on; "
+            f"got {mode!r}"
+        )
+    auto_key = _model_identity()
     cached = getattr(gate, "_dsv41_non_bos_auto_cache", None)
     if cached is not None and cached[0] == auto_key:
         return cached[1]
-    enabled = _is_dsv41_1214_checkpoint(model_path, served_model_name)
+    enabled = _is_dsv41_1214_checkpoint(*auto_key)
     gate._dsv41_non_bos_auto_cache = (auto_key, enabled)
+    _log_guard_state(mode, enabled, auto_key)
     return enabled
 
 
@@ -117,6 +157,17 @@ def non_bos_expert_guard_active(moe) -> bool:
     if bias is None or bias.shape != (_NON_BOS_GUARD_NUM_EXPERTS,):
         return False
     return _resolve_non_bos_guard_enabled(moe.gate)
+
+
+def routes_through_vision_topk(moe) -> bool:
+    """Whether ``moe`` must route through ``vision_topk``: it has the VL image bias,
+    or it is a guarded layer (also without the VL bias, e.g. --language-model-only)."""
+    if moe.is_hash:
+        return False
+    return (
+        moe.gate.e_score_correction_bias_vl is not None
+        or non_bos_expert_guard_active(moe)
+    )
 
 
 def _get_non_bos_masked_biases(moe, correction_bias, correction_bias_vl):
@@ -147,36 +198,33 @@ def _get_non_bos_masked_biases(moe, correction_bias, correction_bias_vl):
     return bias_non_bos, bias_vl_non_bos
 
 
-def _batch_has_vision_tokens() -> bool:
+def _published_forward_batch():
+    # ModelRunner.forward publishes the eager batch; the prefill graph runner
+    # publishes its capture batch only through set_forward_batch.
     fb = get_forward().forward_batch
+    if fb is not None:
+        return fb
+    try:
+        return get_forward_batch()
+    except RuntimeError:
+        return None
+
+
+def _guard_routes_image_rows() -> bool:
+    """Decided by forward mode, never by batch contents: a captured prefill graph
+    replays image batches, and under DP gather every rank routes the same global
+    tokens (is_extend_in_batch is max-reduced over the DP group). Decode graphs
+    (no batch published) keep the single kernel; their tokens are not image
+    placeholders."""
+    fb = _published_forward_batch()
     if fb is None:
         return False
-    if not fb.forward_mode.is_extend():
-        return False
-    return bool(fb.contains_image_inputs() or fb.contains_video_inputs())
+    return fb.forward_mode.is_extend_without_speculative() or fb.is_extend_in_batch
 
 
-def _live_bos_row_indices(
-    input_ids: torch.Tensor,
-    bos_token_id: int,
-    num_token_non_padded: torch.Tensor | None,
-    dp_real_rows: torch.Tensor | None = None,
-) -> torch.Tensor:
-    bos_mask = input_ids == bos_token_id
-    if num_token_non_padded is not None:
-        row_ids = torch.arange(input_ids.shape[0], device=input_ids.device)
-        bos_mask = bos_mask & (row_ids < num_token_non_padded)
-    if (
-        dp_real_rows is not None
-        and dp_real_rows.numel() > 0
-        and input_ids.shape[0] % dp_real_rows.numel() == 0
-    ):
-        row_ids = torch.arange(input_ids.shape[0], device=input_ids.device)
-        slot_rows = input_ids.shape[0] // dp_real_rows.numel()
-        bos_mask = bos_mask & (
-            (row_ids % slot_rows) < dp_real_rows[row_ids // slot_rows]
-        )
-    return bos_mask.nonzero(as_tuple=True)[0]
+def _guard_masks_rows_without_ids() -> bool:
+    fb = _published_forward_batch()
+    return fb is None or not fb.forward_mode.is_extend()
 
 
 def vision_topk(
@@ -234,32 +282,31 @@ def vision_topk(
 
         if masked_pair is not None and input_ids is not None:
             bias_non_bos, bias_vl_non_bos = masked_pair
-            if not _batch_has_vision_tokens() or bias_vl_non_bos is None:
-                # Text-only prefill, decode, and target-verify (incl. all CUDA graphs):
-                # single native moe_route_warp kernel with zero extra latency.
-                # Non-BOS tokens use bias_non_bos; BOS (token_id == bos_token_id) uses
-                # the original untouched correction_bias.
-                weights, indices = moe_fused_gate(
-                    logits,
-                    bias_non_bos,
-                    topk=config.top_k,
-                    scoring_func="sqrtsoftplus",
-                    num_fused_shared_experts=num_shared_topk_slots,
-                    bias_alt=correction_bias,
-                    input_ids=input_ids,
-                    bias_alt_token_id=bos_token_id,
-                    renormalize=config.renormalize and config.top_k > 1,
-                    renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
-                    routed_scaling_factor=config.routed_scaling_factor,
-                    apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
-                    num_token_non_padded=num_token_non_padded,
-                    packed_out=packed_topk,
-                    sqrtsoftplus_log1p=True,
+            # Non-BOS rows use bias_non_bos; BOS rows keep the untouched correction_bias.
+            weights, indices = moe_fused_gate(
+                logits,
+                bias_non_bos,
+                topk=config.top_k,
+                scoring_func="sqrtsoftplus",
+                num_fused_shared_experts=num_shared_topk_slots,
+                bias_alt=correction_bias,
+                input_ids=input_ids,
+                bias_alt_token_id=bos_token_id,
+                renormalize=config.renormalize and config.top_k > 1,
+                renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
+                routed_scaling_factor=config.routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
+                num_token_non_padded=num_token_non_padded,
+                packed_out=packed_topk,
+                sqrtsoftplus_log1p=True,
+            )
+            if bias_vl_non_bos is not None and _guard_routes_image_rows():
+                # Image rows (never BOS) take bias_vl_non_bos from a second kernel;
+                # a row select, so capture and DP gather need no host branch.
+                image_packed = (
+                    torch.empty_like(packed_topk) if packed_topk is not None else None
                 )
-            else:
-                # Multimodal prefill (eager): mask non-BOS on both text & vision biases,
-                # then restore exact original bias on live (non-padded) BOS rows.
-                weights, indices = moe_fused_gate(
+                image_weights, image_indices = moe_fused_gate(
                     logits,
                     bias_non_bos,
                     topk=config.top_k,
@@ -273,54 +320,22 @@ def vision_topk(
                     routed_scaling_factor=config.routed_scaling_factor,
                     apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
                     num_token_non_padded=num_token_non_padded,
-                    packed_out=packed_topk,
+                    packed_out=image_packed,
                     sqrtsoftplus_log1p=True,
                 )
-                fb = get_forward().forward_batch
-                get_dp_real_rows = (
-                    getattr(fb, "moe_dp_real_rows", None) if fb is not None else None
-                )
-                dp_real_rows = (
-                    get_dp_real_rows()
-                    if callable(get_dp_real_rows)
-                    else get_dp_real_rows
-                )
-                bos_idx = _live_bos_row_indices(
-                    input_ids, bos_token_id, num_token_non_padded, dp_real_rows
-                )
-                if bos_idx.numel() > 0:
-                    bos_packed = (
-                        torch.empty(
-                            (bos_idx.numel(), config.top_k),
-                            dtype=torch.int32,
-                            device=logits.device,
-                        )
-                        if packed_topk is not None
-                        else None
-                    )
-                    bos_w, bos_i = moe_fused_gate(
-                        logits.index_select(0, bos_idx),
-                        correction_bias,
-                        topk=config.top_k,
-                        scoring_func="sqrtsoftplus",
-                        num_fused_shared_experts=num_shared_topk_slots,
-                        renormalize=config.renormalize and config.top_k > 1,
-                        renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
-                        routed_scaling_factor=config.routed_scaling_factor,
-                        apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
-                        packed_out=bos_packed,
-                        sqrtsoftplus_log1p=True,
-                    )
-                    weights.index_copy_(0, bos_idx, bos_w)
-                    indices.index_copy_(0, bos_idx, bos_i)
-                    if packed_topk is not None and bos_packed is not None:
-                        packed_topk.index_copy_(0, bos_idx, bos_packed)
+                is_image = (input_ids == moe.config.image_token_id)[:, None]
+                weights = torch.where(is_image, image_weights, weights)
+                indices = torch.where(is_image, image_indices, indices)
+                if packed_topk is not None:
+                    packed_topk = torch.where(is_image, image_packed, packed_topk)
         else:
             gate_bias = correction_bias
-            if masked_pair is not None and input_ids is None:
-                fb = get_forward().forward_batch
-                if fb is not None and not fb.forward_mode.is_extend():
-                    gate_bias = masked_pair[0]
+            if (
+                masked_pair is not None
+                and input_ids is None
+                and _guard_masks_rows_without_ids()
+            ):
+                gate_bias = masked_pair[0]
             weights, indices = moe_fused_gate(
                 logits,
                 gate_bias,
@@ -328,7 +343,8 @@ def vision_topk(
                 scoring_func="sqrtsoftplus",
                 num_fused_shared_experts=num_shared_topk_slots,
                 bias_alt=correction_bias_vl,
-                input_ids=input_ids,
+                # moe_fused_gate requires bias_alt whenever it gets ids.
+                input_ids=input_ids if correction_bias_vl is not None else None,
                 bias_alt_token_id=moe.config.image_token_id,
                 renormalize=config.renormalize and config.top_k > 1,
                 renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
@@ -353,10 +369,8 @@ def vision_topk(
     scores = F.softplus(logits.float()).sqrt()
     if input_ids is None:
         bias = correction_bias
-        if masked_pair is not None:
-            fb = get_forward().forward_batch
-            if fb is not None and not fb.forward_mode.is_extend():
-                bias = masked_pair[0]
+        if masked_pair is not None and _guard_masks_rows_without_ids():
+            bias = masked_pair[0]
     elif masked_pair is not None:
         bias_non_bos, bias_vl_non_bos = masked_pair
         non_bos_bias = (

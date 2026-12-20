@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import unittest
 from contextlib import contextmanager
@@ -11,6 +12,8 @@ from unittest import mock
 import torch
 
 import sglang.srt.multimodal.dsv41.vl_routing as vr
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
 from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -255,23 +258,17 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
             for row in (0, 1):
                 self.assertNotIn(180, out_dec.topk_ids[row].tolist())
 
-    def test_cuda_dispatch_single_kernel_and_multimodal_bos_restore(self):
-        moe = _make_fake_moe(layer_id=20)
-        # 6 rows = 2 DP slots x 3 rows/slot.
-        # Slot 0: rows 0 (live BOS), 1 (live text), 2 (DP padded zero -> MUST NOT restore BOS)
-        # Slot 1: rows 3 (live image), 4 (live BOS), 5 (trailing padded zero -> MUST NOT restore BOS)
-        logits = torch.randn(6, 384, dtype=torch.float32)
-        input_ids = torch.tensor([0, 42, 0, 129264, 0, 0], dtype=torch.int32)
-        num_non_padded = torch.tensor(5, dtype=torch.int32)
-        dp_real_rows = torch.tensor([2, 2], dtype=torch.int64)
-
+    def _run_cuda_dispatch(self, moe, logits, input_ids, num_non_padded, scope):
+        """Run vision_topk's CUDA branch with a fake fused gate; return (calls, out)."""
         calls = []
 
         def fake_fused_gate(scores, bias, **kwargs):
-            calls.append((scores.shape, bias, kwargs))
+            calls.append(kwargs)
             m = scores.shape[0]
-            w = torch.ones((m, kwargs["topk"]), dtype=torch.float32)
-            tag = 180 if bias[180].item() > -1000.0 else 7
+            # Tag rows by which bias the kernel's alt slot carries.
+            alt = kwargs.get("bias_alt")
+            tag = 7 if alt is moe.gate.e_score_correction_bias else 9
+            w = torch.full((m, kwargs["topk"]), float(tag))
             idx = torch.full((m, kwargs["topk"]), tag, dtype=torch.int32)
             if kwargs.get("packed_out") is not None:
                 kwargs["packed_out"].fill_(tag)
@@ -293,50 +290,145 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
                 "sglang.kernels.ops.moe.moe_fused_gate.moe_fused_gate",
                 side_effect=fake_fused_gate,
             ),
+            scope(),
         ):
-            # Case 1: Text-only batch -> single moe_fused_gate call with bias_alt=orig, bos_token_id=0.
-            # No batch is published (graph capture, warmup), so the real accessor must read None.
-            calls.clear()
-            vr.vision_topk(moe, logits, input_ids, num_token_non_padded=num_non_padded)
-            self.assertEqual(len(calls), 1)
-            _, bias_used, kw = calls[0]
-            self.assertEqual(bias_used[180].item(), vr._NON_BOS_MASK_PENALTY)
-            self.assertIs(kw["bias_alt"], moe.gate.e_score_correction_bias)
-            self.assertEqual(kw["bias_alt_token_id"], 0)
+            out = vr.vision_topk(
+                moe, logits, input_ids, num_token_non_padded=num_non_padded
+            )
+        return calls, out
 
-            # Case 2: Multimodal prefill -> restores ONLY live BOS rows 0 and 4
-            # (excludes DP-padded row 2 and trailing-padded row 5)
-            calls.clear()
-            mm_fb = SimpleNamespace(
-                forward_mode=SimpleNamespace(is_extend=lambda: True),
-                contains_image_inputs=lambda: True,
-                contains_video_inputs=lambda: False,
-                moe_dp_real_rows=lambda: dp_real_rows,
+    def test_cuda_dispatch_image_rows_do_not_depend_on_batch_contents(self):
+        """Image rows must get the masked VL bias in every extend forward, also when
+        no eager batch is published (prefill CUDA graph capture, which later replays
+        image batches) and when this DP rank decodes while another rank extends."""
+        moe = _make_fake_moe(layer_id=20)
+        moe.topk.topk_config.runner_backend = SimpleNamespace(
+            is_flashinfer_mxfp4=lambda: True
+        )
+        logits = torch.randn(4, 384, dtype=torch.float32)
+        input_ids = torch.tensor([0, 42, 129264, 0], dtype=torch.int32)
+        num_non_padded = torch.tensor(3, dtype=torch.int32)
+
+        def batch(mode, is_extend_in_batch):
+            return SimpleNamespace(
+                forward_mode=mode, is_extend_in_batch=is_extend_in_batch
             )
-            moe.topk.topk_config.runner_backend = SimpleNamespace(
-                is_flashinfer_mxfp4=lambda: True
-            )
-            with get_forward().scoped(forward_batch=mm_fb):
-                out_mm = vr.vision_topk(
-                    moe, logits, input_ids, num_token_non_padded=num_non_padded
+
+        extend = batch(ForwardMode.EXTEND, True)
+        decode_dp_extend = batch(ForwardMode.DECODE, True)
+        decode = batch(ForwardMode.DECODE, False)
+        verify = batch(ForwardMode.TARGET_VERIFY, False)
+
+        three_bias_scopes = {
+            "eager extend": lambda: get_forward().scoped(forward_batch=extend),
+            "prefill graph capture": lambda: set_forward_batch(extend),
+            "decode rank, DP group extends": lambda: get_forward().scoped(
+                forward_batch=decode_dp_extend
+            ),
+        }
+        for name, scope in three_bias_scopes.items():
+            with self.subTest(name):
+                calls, out = self._run_cuda_dispatch(
+                    moe, logits, input_ids, num_non_padded, scope
                 )
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][2]["bias_alt_token_id"], 129264)
-            self.assertEqual(
-                calls[0][2]["bias_alt"][180].item(), vr._NON_BOS_MASK_PENALTY
+                self.assertEqual(len(calls), 2)
+                text_kw, image_kw = calls
+                self.assertEqual(text_kw["bias_alt_token_id"], 0)
+                self.assertEqual(image_kw["bias_alt_token_id"], 129264)
+                self.assertEqual(
+                    image_kw["bias_alt"][180].item(), vr._NON_BOS_MASK_PENALTY
+                )
+                # Only the image row takes the image kernel; BOS keeps the text kernel.
+                for row, tag in ((0, 7), (1, 7), (2, 9), (3, 7)):
+                    self.assertEqual(out.topk_ids[row, 0].item(), tag)
+                    self.assertEqual(out.packed_topk_ids[row, 0].item(), tag)
+
+        single_kernel_scopes = {
+            "decode graph capture": contextlib.nullcontext,
+            "eager decode": lambda: get_forward().scoped(forward_batch=decode),
+            "target verify": lambda: get_forward().scoped(forward_batch=verify),
+        }
+        for name, scope in single_kernel_scopes.items():
+            with self.subTest(name):
+                calls, _ = self._run_cuda_dispatch(
+                    moe, logits, input_ids, num_non_padded, scope
+                )
+                self.assertEqual(len(calls), 1)
+                self.assertIs(calls[0]["bias_alt"], moe.gate.e_score_correction_bias)
+                self.assertEqual(calls[0]["bias_alt_token_id"], 0)
+
+    def test_language_model_only_layers_keep_the_guard(self):
+        """Without the VL bias (--language-model-only) guarded layers must still
+        route through vision_topk, and its fused gate must not get ids without
+        an alternate bias."""
+        moe = _make_fake_moe(layer_id=20)
+        moe.is_hash = False
+        moe.gate.e_score_correction_bias_vl = None
+        unguarded = _make_fake_moe(layer_id=19)
+        unguarded.is_hash = False
+        unguarded.gate.e_score_correction_bias_vl = None
+        with _temp_env(SGLANG_DSV41_NON_BOS_EXPERT_GUARD="1"):
+            self.assertTrue(vr.routes_through_vision_topk(moe))
+            self.assertFalse(vr.routes_through_vision_topk(unguarded))
+            moe.is_hash = True
+            self.assertFalse(vr.routes_through_vision_topk(moe))
+            moe.is_hash = False
+        with _temp_env(SGLANG_DSV41_NON_BOS_EXPERT_GUARD="0"):
+            self.assertFalse(vr.routes_through_vision_topk(moe))
+
+        input_ids = torch.tensor([0, 42], dtype=torch.int32)
+        logits = torch.randn(2, 384, dtype=torch.float32)
+        extend = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, is_extend_in_batch=True
+        )
+        calls, out = self._run_cuda_dispatch(
+            moe,
+            logits,
+            input_ids,
+            None,
+            lambda: get_forward().scoped(forward_batch=extend),
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["bias_alt_token_id"], 0)
+
+        # Fake EP skips the mask; the plain gate then has no alternate bias.
+        fake_ep = SimpleNamespace(ep_dispatch_algorithm="fake")
+        with (
+            mock.patch.object(
+                vr,
+                "transform_select_experts_inputs",
+                side_effect=lambda l, b, _i: (l, b),
+            ),
+            mock.patch.object(moe.topk, "routing_inputs", return_value=(None, fake_ep)),
+        ):
+            calls, _ = self._run_cuda_dispatch(
+                moe, logits, input_ids, None, contextlib.nullcontext
             )
-            self.assertEqual(calls[1][0], (2, 384))
-            self.assertIs(calls[1][1], moe.gate.e_score_correction_bias)
-            for row, expected_tag in (
-                (0, 180),
-                (1, 7),
-                (2, 7),
-                (3, 7),
-                (4, 180),
-                (5, 7),
-            ):
-                self.assertEqual(out_mm.topk_ids[row, 0].item(), expected_tag)
-                self.assertEqual(out_mm.packed_topk_ids[row, 0].item(), expected_tag)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(calls[0]["bias_alt"])
+        self.assertIsNone(calls[0]["input_ids"])
+
+    def test_forced_guard_on_a_non_1214_checkpoint_warns(self):
+        moe = _make_fake_moe(layer_id=20)
+        vr._logged_guard_states.clear()
+        with (
+            _temp_env(SGLANG_DSV41_NON_BOS_EXPERT_GUARD="1"),
+            mock.patch.object(
+                vr,
+                "get_model",
+                return_value=SimpleNamespace(
+                    model_path="deepseek-ai/DeepSeek-V4.1-Flash-1017"
+                ),
+            ),
+            mock.patch.object(
+                vr,
+                "get_serving",
+                return_value=SimpleNamespace(served_model_name=None),
+            ),
+            self.assertLogs(vr.logger, level="WARNING") as logs,
+        ):
+            self.assertTrue(vr.non_bos_expert_guard_active(moe))
+        self.assertIn("1214-only", logs.output[0])
 
     def test_mega_gate_skips_only_guarded_layers(self):
         import sglang.srt.layers.moe.mega_gate as mg

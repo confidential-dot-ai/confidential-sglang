@@ -936,6 +936,7 @@ class TestTopKRoutingInputs(CustomTestCase):
             _enable_a2a_moe=False,
             _fuse_shared_experts_inside_sbo=False,
             is_hash=False,
+            config=SimpleNamespace(model_type="deepseek_v3"),
             topk=self._router(output_format=TopKOutputFormat.BYPASSED),
         )
         with (
@@ -958,6 +959,13 @@ class TestTopKRoutingInputs(CustomTestCase):
             self.assertTrue(
                 deepseek_v2.DeepseekV2MoE._can_dual_stream_graph(moe, self.hidden)
             )
+            # Its in-kernel routing cannot apply the 1214 guard's per-token bias.
+            with patch.object(
+                deepseek_v2, "non_bos_expert_guard_active", return_value=True
+            ):
+                self.assertFalse(
+                    deepseek_v2.DeepseekV2MoE._can_dual_stream_graph(moe, self.hidden)
+                )
             with get_exec().moe.override(init_expert_location="reverse"):
                 self.assertFalse(
                     deepseek_v2.DeepseekV2MoE._can_dual_stream_graph(moe, self.hidden)
