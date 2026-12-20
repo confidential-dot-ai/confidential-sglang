@@ -58,6 +58,9 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     draft_uses_compressed_kv_attention,
     resolve_runtime_config,
 )
+from sglang.srt.speculative.dspark_components.dspark_device_grammar import (
+    DsparkDeviceGrammar,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     make_next_draft_input,
@@ -579,6 +582,20 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         self._need_mamba_verify_commit = False
+        self._device_grammar = (
+            DsparkDeviceGrammar(
+                device=self.device,
+                resolve_pool_size=lambda: (
+                    self.target_worker.model_runner.req_to_token_pool.size
+                ),
+                max_states=envs.SGLANG_DEVICE_FSM_ARENA_STATES.get(),
+                max_edges=envs.SGLANG_DEVICE_FSM_ARENA_EDGES.get(),
+                max_masks=envs.SGLANG_DEVICE_FSM_ARENA_MASKS.get(),
+            )
+            if get_exec().kernel.grammar_backend == "device_fsm"
+            and envs.SGLANG_DSPARK_DEVICE_GRAMMAR.get()
+            else None
+        )
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -946,6 +963,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
+            if self._device_grammar is not None:
+                self._device_grammar.note_extend(batch.reqs)
             return self._forward_prefill(
                 batch,
                 on_publish,
@@ -980,6 +999,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         plan.apply(batch, "target", rank, local_only=target_local_only)
         self._verify_planner.note_non_decode_step()
         self._observers.note_prefill_step()
+        if self._device_grammar is not None:
+            self._device_grammar.note_extend(batch.reqs)
         return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
     def _forward_prefill(
@@ -1182,6 +1203,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         bs = len(batch.seq_lens)
         device = self.device
         prefix_lens = batch.seq_lens
+        if self._device_grammar is not None:
+            self._device_grammar.begin_decode_step()
 
         self._observers.begin_step()
 
@@ -1294,12 +1317,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
 
+        device_grammar_step = self._plan_device_grammar(
+            batch=batch, oracle_window=oracle_window
+        )
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
         )
-        # Must stay ahead of the target verify launch below.
+        # Must stay ahead of the target verify launch below. A device grammar
+        # step masks on the GPU, so the host tree is only for custom logit processors.
         host_tree = (
-            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
+            HostVerifyTree.from_block(verify_ids_2d)
+            if verify.needs_host_tree
+            and (device_grammar_step is None or facts.custom_logit_processor)
+            else None
         )
 
         fold_eligible = (
@@ -1366,6 +1396,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs=bs,
                     run_compact=run_compact,
                 )
+        if device_grammar_step is not None:
+            # Same (bs * chain_len) row layout as the host verify mask, over the
+            # full vocab; verify.adjust below runs the remaining stages.
+            self._device_grammar.mask(
+                device_grammar_step,
+                logits=logits_output.gather_vocab_shard(),
+                chain_tokens=verify_ids_2d,
+                barrier=self.target_worker.sampling_barrier,
+            )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
@@ -1401,6 +1440,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             oracle_window=oracle_window,
         )
         accept = verify.commit(accept, logits_output=logits_output)
+        if device_grammar_step is not None:
+            self._device_grammar.commit(
+                device_grammar_step,
+                out_tokens=accept.tokens,
+                commit_lens=accept.accept_lens,
+            )
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
@@ -1518,6 +1563,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
         )
+
+    def _plan_device_grammar(self, *, batch, oracle_window):
+        """This step's device-resident grammar rows, or None for the host path."""
+        if self._device_grammar is None or not batch.has_grammar:
+            return None
+        # Oracle rows and simulated acceptance commit tokens no mask chose.
+        if oracle_window is not None or self._simulated_num_correct_drafts is not None:
+            return self._device_grammar.skip_step()
+        return self._device_grammar.plan(batch.reqs)
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into

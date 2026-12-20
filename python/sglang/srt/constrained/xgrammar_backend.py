@@ -651,32 +651,39 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             return InvalidGrammarObject(str(e))
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="regex"))
 
+    @staticmethod
+    def normalize_structural_tag(key_string: str) -> Union[StructuralTag, str]:
+        """The structural tag as xgrammar compiles it: legacy tags converted,
+        missing json_schema fields filled with an empty schema."""
+        # TODO(dark): it's REALLY stupid to construct object from string and decode it again
+        structural_tag = json.loads(key_string)
+        if is_legacy_structural_tag(structural_tag):
+            XGrammarGrammarBackend._sanitize_structural_tag_structures(structural_tag)
+            tags = [
+                StructuralTagItem(
+                    begin=structure["begin"],
+                    schema=json.dumps(structure["schema"]),
+                    end=structure["end"],
+                )
+                for structure in structural_tag["structures"]
+            ]
+            new_tag = StructuralTag.from_legacy_structural_tag(
+                tags, structural_tag["triggers"]
+            )
+            new_tag.format.at_least_one = structural_tag.get("at_least_one", False)
+            return new_tag
+        format_dict = structural_tag.get("format")
+        if isinstance(format_dict, dict):
+            XGrammarGrammarBackend._sanitize_structural_format(format_dict)
+            structural_tag["format"] = format_dict
+            return json.dumps(structural_tag)
+        return key_string
+
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         try:
-            # TODO(dark): it's REALLY stupid to construct object from string and decode it again
-            structural_tag = json.loads(key_string)
-            if is_legacy_structural_tag(structural_tag):
-                self._sanitize_structural_tag_structures(structural_tag)
-                tags = [
-                    StructuralTagItem(
-                        begin=structure["begin"],
-                        schema=json.dumps(structure["schema"]),
-                        end=structure["end"],
-                    )
-                    for structure in structural_tag["structures"]
-                ]
-                new_tag = StructuralTag.from_legacy_structural_tag(
-                    tags, structural_tag["triggers"]
-                )
-                new_tag.format.at_least_one = structural_tag.get("at_least_one", False)
-                ctx = self.grammar_compiler.compile_structural_tag(new_tag)
-            else:
-                format_dict = structural_tag.get("format")
-                if isinstance(format_dict, dict):
-                    self._sanitize_structural_format(format_dict)
-                    structural_tag["format"] = format_dict
-                    key_string = json.dumps(structural_tag)
-                ctx = self.grammar_compiler.compile_structural_tag(key_string)
+            ctx = self.grammar_compiler.compile_structural_tag(
+                self.normalize_structural_tag(key_string)
+            )
         except (RuntimeError, json.decoder.JSONDecodeError) as e:
             logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))

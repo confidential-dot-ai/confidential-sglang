@@ -151,9 +151,9 @@ def phase_argv(name, args, out):
                 "--gpus", str(args.gpus), "--gpu-model", args.gpu_model, "--topology", args.topology,
                 "--image", args.image, *bands, *oracle, *metrics,
                 "--output", out.replace(".json", ".jsonl"), "--out", out, *extra]
-    if name == "overload":
-        return ["overload.py", *ep, "--out", out, *extra]
     unsupported = ["--unsupported-params", args.unsupported_params] if args.unsupported_params else []
+    if name == "overload":
+        return ["overload.py", *ep, *unsupported, "--out", out, *extra]
     if name == "soak":
         return ["soak.py", *ep, *unsupported, "--minutes", str(args.soak_minutes), "--concurrency", str(args.sessions),
                 "--max-prompt-tokens", str(min(80000, args.context_length - 8192)), "--out", out, *extra]

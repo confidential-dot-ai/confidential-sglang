@@ -1,7 +1,7 @@
 # Confidential changes to this fork
 
 This file lists every change made to confidential-sglang for the
-confidential-inference images, and why. Newest first. Detailed provenance
+confidential-inference images, and why. Entries are appended, oldest first. Detailed provenance
 (source commits, SHA-256 of each moved file, policy reviews) is in the notes
 it links to.
 
@@ -688,6 +688,16 @@ name; the DSV4.1 launcher watches its marker path):
   fails the pair), `test_pair_progress.py` (a second prefill's progress file
   follows the first's ranks; fails without the change).
 
+## Router TLS prefers X25519MLKEM768 (2026-12-03)
+
+- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
+  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
+  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
+  `confidential/router/CHANGES.md`.
+- In the pinned recipes only the `--service-discovery` Kubernetes API link
+  uses TLS: discovery registers workers as `http://<pod IP>:<port>`. ring
+  stays linked through other crates but is no longer the installed provider.
+
 ## Router: service discovery without a kubeconfig (2026-12-07)
 
 - `sgl-model-gateway/src/service_discovery.rs`: the discovery client is built
@@ -696,13 +706,6 @@ name; the DSV4.1 launcher watches its marker path):
   with `--service-discovery` needs all four, so confidential-inference must
   set them in its chart before it pins a record with this router. Details and
   tests: `confidential/router/README.md`, "Kubernetes client".
-
-## Router TLS prefers X25519MLKEM768 (2026-12-03)
-
-- rustls uses the aws-lc-rs provider with `prefer-post-quantum` instead of
-  ring, which has no ML-KEM: the `--service-discovery` Kubernetes client, the
-  TLS listener and the worker TLS client offer X25519MLKEM768 first. Details:
-  `confidential/router/CHANGES.md`.
 
 ## Pillow 13.0.0 in the engine image (2026-12-07)
 
@@ -723,3 +726,58 @@ name; the DSV4.1 launcher watches its marker path):
   (`resize_passes`) and GPU (`materialize_image_gpu`) paths width first. A
   new processor that calls PIL's resize directly must be checked against
   Pillow 13 first.
+
+## dsv41-b300-4x-ced-1214: 4x B300 plan for DeepSeek-V4.1-Flash-1214 (2026-12-18)
+
+- `recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214.env` (new):
+  `dsv41-b300-4x-ced.env` with the official 1214 checkpoint and two env
+  values on every worker. `SGLANG_DSV41_NON_BOS_EXPERT_GUARD=1` turns on the
+  1214 non-BOS expert guard. `auto` alone would depend on the names (it looks
+  for `1214` in the basename of the model path or served name, and the
+  chart's model path `/mnt/c8s-data/models/<volume>` need not have it); the
+  explicit `1` makes the plan independent of both. The guard's expert ids are
+  1214's, so the 1017 plan must not set it, and this plan must only run on
+  the 1214 checkpoint.
+  `SGLANG_TOOL_STRICT_LEVEL=1` gives requests with tools and `tool_choice`
+  auto the DSV4.1 tool-call structural tag (xgrammar; required and named
+  choices had it already), so a call can only name a declared tool
+  and its arguments must match the tool's schema, unless the tool sets
+  `strict: false` (xgrammar 0.2.7 treats a missing `strict` as strict; level 2
+  would hold `strict: false` tools to their schema too).
+- Baked as `/opt/sglang/layouts/dsv41-b300-4x-ced-1214.json`; the 1017 plan
+  `dsv41-b300-4x-ced` is unchanged.
+- Tests: `test_build_layouts.py` (the 1214 plan equals its base plus exactly
+  those two values on all three workers; the base carries neither) and
+  `test_deepseekv41_detector.py` `TestDeepSeekV41ToolStrictLevel` (with
+  `tool_choice` auto: no grammar at level 0; at level 1 a valid call and plain
+  text pass, and a missing, extra or mistyped argument and an undeclared tool
+  fail; a `strict: false` tool takes an extra argument at level 1, not at
+  level 2).
+- Strict tool calls checked on CPU with xgrammar 0.2.7 and the DSV4.1
+  tokenizer: valid calls and plain text are accepted; an unknown tool, an
+  unknown or missing required parameter, a non-integer integer, an enum value
+  outside the set and an empty calls block are rejected. Not GPU-run.
+
+## Engine apt: our copy of the snapshot first (2026-12-19)
+
+- `confidential/engine/Dockerfile`: apt reads the pinned snapshot through a
+  mirror list: our copy of it first (filled by confidential-os-builder's
+  `bin/mirror-apt-snapshot`, the same signed `InRelease`, indices and `.deb`s),
+  `snapshot.ubuntu.com` at the same timestamp second, file by file. A
+  `snapshot.ubuntu.com` outage no longer fails the engine build once our copy
+  holds the engine's packages. apt checks the Ubuntu signature and every hash
+  as before, so the installed files are the same; only the `RUN` line in the
+  image history changes.
+
+## dsv41-b300-4x-ced-1214-dfsm: the 1214 plan on the device_fsm grammar backend (2026-12-19)
+
+- `recipes/deepseek-v41/launcher/launch.py`: `--grammar-backend {xgrammar,device_fsm}`
+  sets every worker's `--grammar-backend`; unset, the workers keep SGLang's
+  default (xgrammar) and their commands do not change.
+- `recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214-dfsm.env` (new):
+  `dsv41-b300-4x-ced-1214.env` with `DSV41_EXTRA_ARGS=--grammar-backend device_fsm`,
+  baked as `/opt/sglang/layouts/dsv41-b300-4x-ced-1214-dfsm.json`. The 1214 plan
+  is unchanged, so a deployment picks either.
+- Tests: `test_launch.py` (the flag reaches all three workers, and only when
+  set), `test_build_layouts.py` (the -dfsm plan is the 1214 plan plus that
+  flag on every worker, same env). device_fsm is CPU-tested only; not GPU-run.

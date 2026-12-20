@@ -47,6 +47,7 @@ def test_every_env_profile_has_a_layout():
     assert LAYOUTS == [
         "dsv41", "dsv41-1m", "dsv41-1m-ced", "dsv41-262k", "dsv41-b200-1m",
         "dsv41-b300-1m", "dsv41-b300-1m-ced", "dsv41-b300-4x-ced",
+        "dsv41-b300-4x-ced-1214", "dsv41-b300-4x-ced-1214-dfsm",
     ]
 
 
@@ -116,3 +117,35 @@ def test_revision_is_required_without_git(tmp_path):
     )
     assert completed.returncode != 0
     assert "revision" in completed.stderr
+
+
+def test_1214_plan_differs_from_its_base_only_by_the_1214_env(built):
+    """The 1214 plan is the 4x B300 CED plan plus the non-BOS guard and strict tool
+    calls on every worker; the 1017 plan must carry neither (the guard's expert ids
+    are 1214's)."""
+    first, _ = built
+    base = json.loads((first / "dsv41-b300-4x-ced.json").read_text())["plan"]
+    plan = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
+    added = {"SGLANG_DSV41_NON_BOS_EXPERT_GUARD": "1", "SGLANG_TOOL_STRICT_LEVEL": "1"}
+    assert len(plan["workers"]) == len(base["workers"]) == 3
+    for worker, base_worker in zip(plan["workers"], base["workers"]):
+        assert worker["command"] == base_worker["command"]
+        for key in added:
+            assert key not in base_worker["env"]
+        assert worker["env"] == {**base_worker["env"], **added}
+
+
+def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
+    """The -dfsm plan is the 1214 plan with --grammar-backend device_fsm on every
+    worker; the 1214 plan keeps SGLang's default backend."""
+    first, _ = built
+    base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
+    plan = json.loads((first / "dsv41-b300-4x-ced-1214-dfsm.json").read_text())["plan"]
+    assert len(plan["workers"]) == len(base["workers"]) == 3
+    for worker, base_worker in zip(plan["workers"], base["workers"]):
+        assert "--grammar-backend" not in base_worker["command"]
+        command = list(worker["command"])
+        i = command.index("--grammar-backend")
+        assert command[i + 1] == "device_fsm"
+        assert command[:i] + command[i + 2:] == base_worker["command"]
+        assert worker["env"] == base_worker["env"]

@@ -19,6 +19,16 @@ To use Outlines, simply add `--grammar-backend outlines` when launching the serv
 To use llguidance, add `--grammar-backend llguidance`  when launching the server.
 If no backend is specified, XGrammar will be used as the default.
 
+### device_fsm (experimental)
+
+`--grammar-backend device_fsm` compiles each grammar to a token-level DFA whose masks and transitions live on the GPU. Its device path only runs under DSpark speculative decoding (`SGLANG_DSPARK_DEVICE_GRAMMAR`); elsewhere the same tables are used from the host like any other backend.
+
+- Regex and JSON schema (via outlines-core) compile on device, and so does any EBNF or structural tag xgrammar can parse whose language is regular, which includes strict tool-call tags. The EBNF path parses xgrammar's printed grammar, so it is tied to the pinned xgrammar version.
+- Anything else goes to the host backend in `SGLANG_DEVICE_FSM_HOST_FALLBACK` (`xgrammar` by default, `none` rejects it): any-JSON, recursive EBNF or schemas, `Regex(json_string=true)` inside EBNF, grammars over the state bounds, and any device compile error.
+- Special tokens are never allowed by a device grammar (xgrammar allows BOS inside structural-tag free text).
+- With `--enable-strict-thinking` and excluded thinking tokens or a thinking budget, every DSpark step takes the host bitmask path.
+- Each DSpark worker allocates its device arena on the first grammar step: about `ARENA_STATES * 8 + ARENA_EDGES * 12 + ARENA_MASKS * ceil(vocab / 32) * 4` bytes, about 160 MiB at the defaults and a 129K vocabulary.
+
 For better output quality, **It's advisable to explicitly include instructions in the prompt to guide the model to generate the desired format.** For example, you can specify, 'Please generate the output in the following JSON format: ...'.
 
 

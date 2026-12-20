@@ -12,6 +12,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.deepseek_recipe_renderer import load_deepseek_recipe
@@ -435,6 +436,61 @@ class TestDeepSeekV41StringArgumentRoundTrip(CustomTestCase):
             for call in detector.parse_streaming_increment(char, self.tools).calls:
                 arguments += call.parameters or ""
         self.assertEqual(json.loads(arguments), {"query": self.query, "limit": 2})
+
+
+@unittest.skipUnless(
+    "deepseek_v4_1_xml" in get_args(JSONSchemaFormat.model_fields["style"].annotation),
+    "Requires XGrammar's DeepSeek V4.1 XML style",
+)
+class TestDeepSeekV41ToolStrictLevel(CustomTestCase):
+    """SGLANG_TOOL_STRICT_LEVEL with tool_choice auto and tools as clients send
+    them (no `strict`): level 1 holds each call to its tool's schema unless the
+    tool sets `strict: false`; level 2 holds that tool to its schema too."""
+
+    _render = staticmethod(TestDeepSeekV41ParameterGrammar._render)
+
+    def _constraint(self, level, tools):
+        with envs.SGLANG_TOOL_STRICT_LEVEL.override(level):
+            return FunctionCallParser(tools, "deepseekv41").get_structure_constraint(
+                "auto"
+            )
+
+    def _grammar(self, level, tools):
+        constraint = self._constraint(level, tools)
+        self.assertIsNotNone(constraint)
+        self.assertEqual(constraint[0], "structural_tag")
+        return xgr.Grammar.from_structural_tag(constraint[1])
+
+    def test_level_0_builds_no_grammar(self):
+        self.assertIsNone(self._constraint(0, _tools()))
+
+    def test_level_1_holds_calls_to_the_schema(self):
+        grammar = self._grammar(1, _tools())
+        self.assertTrue(_is_grammar_accept_string(grammar, "It is sunny."))
+        self.assertTrue(
+            _is_grammar_accept_string(grammar, self._render({"city": "Paris"}))
+        )
+        for arguments in ({}, {"city": 42}, {"city": "Paris", "extra": True}):
+            with self.subTest(arguments=arguments):
+                self.assertFalse(
+                    _is_grammar_accept_string(grammar, self._render(arguments))
+                )
+        self.assertFalse(
+            _is_grammar_accept_string(
+                grammar, self._render({"city": "Paris"}, name="undeclared")
+            )
+        )
+
+    def test_strict_false_opts_out_below_level_2(self):
+        extra = self._render({"city": "Paris", "extra": True})
+        for level, accepted in ((1, True), (2, False)):
+            tools = _tools()
+            tools[0].function.strict = False
+            with self.subTest(level=level):
+                self.assertEqual(
+                    _is_grammar_accept_string(self._grammar(level, tools), extra),
+                    accepted,
+                )
 
 
 if __name__ == "__main__":

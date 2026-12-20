@@ -463,6 +463,7 @@ class TestRouterFromArgsKitchenSink:
             connect_timeout_secs=5,
             pool_max_idle_per_host=100,
             tcp_keepalive_secs=15,
+            http2_max_concurrent_streams=256,
             enable_wasm=True,
         )
         router = Router.from_args(args)

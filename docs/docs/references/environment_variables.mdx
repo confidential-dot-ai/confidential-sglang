@@ -325,6 +325,13 @@ SGLang supports various environment variables that can be used to configure its 
 | --- | --- | --- |
 | `SGLANG_GRAMMAR_POLL_INTERVAL` | Poll interval (seconds) for asynchronous grammar compilation. | `0.005` |
 | `SGLANG_GRAMMAR_MAX_POLL_ITERATIONS` | Maximum poll iterations before grammar compilation is treated as stuck. | `10000` |
+| `SGLANG_DEVICE_FSM_HOST_FALLBACK` | `device_fsm`: backend for grammars a token DFA cannot express or that fail to compile on device; `none` rejects them. | `xgrammar` |
+| `SGLANG_DEVICE_FSM_MAX_CHAR_STATES` | `device_fsm`: character-DFA states above which a regex or schema goes to the fallback; EBNF and structural tags may use 4x this many token states. | `4096` |
+| `SGLANG_DEVICE_FSM_COMPILE_DEVICE` | `device_fsm`: where EBNF and structural tags are lifted to token tables; `auto` is the scheduler's GPU when there is one. | `auto` |
+| `SGLANG_DSPARK_DEVICE_GRAMMAR` | `device_fsm`: DSpark masks and advances grammar state on the GPU; off uses the host bitmask path. | `true` |
+| `SGLANG_DEVICE_FSM_ARENA_STATES` | `device_fsm`: device arena states per DSpark worker (8 bytes each). | `65536` |
+| `SGLANG_DEVICE_FSM_ARENA_EDGES` | `device_fsm`: device arena explicit transitions per DSpark worker (12 bytes each). | `8388608` |
+| `SGLANG_DEVICE_FSM_ARENA_MASKS` | `device_fsm`: device arena distinct mask rows per DSpark worker (ceil(vocab / 32) * 4 bytes each). | `4096` |
 
 ## Scheduler & Batching
 
