@@ -53,10 +53,10 @@ EVENTS = {
 } | {
     # The model gate's own events (fetch-model, wait-for-model), forwarded.
     "model_fetch_started", "model_fetch_retry", "model_fetch_complete", "model_fetch_failed",
-    "model_verified", "model_check_failed",
+    "model_verified", "model_prefetched", "model_check_failed",
 }
 GATE_EVENTS = {"model_fetch_started", "model_fetch_retry", "model_fetch_complete", "model_fetch_failed",
-               "model_verified", "model_check_failed"}
+               "model_verified", "model_prefetched", "model_check_failed"}
 NUMBER_FIELDS = {"rank", "code", "count", "bytes", "queue_depth", "sequence", "duration_ms",
                  "age_ms", "gpu_pending_ms", "thread", "frame", "line", "rejected",
                  "created_ns", "started_ns", "completed_ns", "timeout_ms",
@@ -74,7 +74,7 @@ STRING_FIELDS = {
     "host": re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?"),
     "error_class": re.compile(r"http_error|connection|timeout|size_mismatch|digest_mismatch|io|manifest_digest"
                               r"|manifest_invalid|unsafe_path|unavailable|writable|missing|extra|unexpected_file"
-                              r"|index_invalid|root|range_unsupported"),
+                              r"|index_invalid|root|root_mismatch|range_unsupported"),
     "expected_sha256": re.compile(r"[0-9a-f]{64}"),
     "got_sha256": re.compile(r"[0-9a-f]{64}"),
 }
