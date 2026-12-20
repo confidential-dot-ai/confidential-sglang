@@ -443,3 +443,21 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   handler refuses it under PD. Pin moved for `http` `7616cce5…1f14`; `launch`
   unchanged.
 - `harden_media.py`: pinned media files unchanged.
+
+## Upstream merge to dbcd43ea55 (2026-12-20)
+
+- `harden_dist.py`: `engine.py` moves the per-node rank ranges into
+  `utils.device.local_worker_rank_ranges` (#58432, no behavior change);
+  `common/conn.py` drops late transfer info for rooms already cleared
+  (`_closed_rooms`, `_record_transfer_info`; the fork's index log notes the
+  received indices after it). The bootstrap/engine/network/text edits still
+  apply once. Pins moved for engine `61a8fcb8…2edc` and conn `bf39915e…eb9`;
+  bootstrap, network, disagg_service and decode unchanged.
+- `harden_http.py`: `http_server.py` hands the web search backend to
+  `/v1/responses` too (#57387, native web_search and web_fetch). No new route;
+  the backend stays off unless `SGLANG_WEB_SEARCH_PROVIDER` is set. Pin moved
+  for `http` `97c7cf40…3f51`; `launch` unchanged.
+- `harden_media.py`: `dots_note_omni_video_core/preprocess.py` imports
+  torchcodec lazily inside `_make_video_decoder` (#59526); the inline-container
+  edits still apply once. Pin moved to `3405dc17…cb6`; other media files
+  unchanged.

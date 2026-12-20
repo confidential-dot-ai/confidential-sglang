@@ -37,7 +37,7 @@ SOURCE_HASHES = {
     "srt/multimodal/processors/bailing_mm.py":
         "c1fa80e0c093b14ab7094bf58e0db85cb463858bc0fca44729a9384f2965af70",
     "srt/multimodal/processors/dots_note_omni_video_core/preprocess.py":
-        "63c70d1cf7ea1e73a1070934c01a07bc59898dcbf1a2c49554b4273747336143",
+        "3405dc176c82c4dec676e711705c2d0b2b70c2473832b8c2c29a707990982cb6",
     "srt/multimodal/inkling2/image_processing.py":
         "98840bba1aa282dca28063e4ed206656323fb542ede5bf7f01a4df0c863b0a3b",
     "srt/multimodal/inkling2/processor.py":

@@ -15,14 +15,14 @@ import hashlib
 from pathlib import Path
 
 # The reviewed confidential-sglang source (fork main with the DeepSeek-V4.1 1M
-# line, merged with upstream 758f380d58); every file of a tree must match.
+# line, merged with upstream dbcd43ea55); every file of a tree must match.
 FORK_HASHES = {
     "bootstrap": "e83a2ad90b74f4b5bff11730c27dfcc352e8df8f12f92731dde88822387294ac",
-    "engine": "67a3e295a3076fa0c3574ef7d625ba9b2ff6f1e214e079ad171dc302c1fb2f5d",
+    "engine": "61a8fcb8387ea760afda600410b632e5eda5c2730c387751d50e2637fad52edc",
     "network": "806bd271701198f1d636871e958a16228fdd037ae4aad64d65eb81cc34923e5e",
     "disagg_service": "4f6fd14d8c45b3d6e79d73771e6b75ef761bc593f5e6131ee4708ba157f8c275",
     "decode": "f3628f2fe538ea20bad674bcb8ab73ba11d1739794b2e7a800d63cfa9443b1a3",
-    "conn": "844912e5a1f5f57e88e53e604ac28597537624565cc4248c9aa53138de3dbeba",
+    "conn": "bf39915e5bfc622bc7341b07039db4b42cca299fd0c9cf30bab571d1ce898eb9",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
 PATHS = {"bootstrap": "srt/distributed/bootstrap.py", "engine": "srt/entrypoints/engine.py",
