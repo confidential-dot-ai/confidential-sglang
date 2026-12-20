@@ -234,7 +234,12 @@ class TestInkling2MediaPolicy(CustomTestCase):
 
     def test_private_and_loopback_urls_are_refused_before_any_fetch(self):
         configure_media_url_security([])
-        with patch("urllib.request.urlopen") as urlopen:
+        # Every remote media fetch goes through this session's get().
+        session = MagicMock()
+        with patch(
+            "sglang.srt.multimodal.media_io.get_mm_http_session",
+            return_value=session,
+        ):
             for url in (
                 "http://127.0.0.1/a.png",
                 "http://169.254.169.254/latest/meta-data/",
@@ -246,7 +251,7 @@ class TestInkling2MediaPolicy(CustomTestCase):
                     self.assertRaisesRegex(ValueError, "non-public"),
                 ):
                     _load_inkling2_image_bytes(url)
-        urlopen.assert_not_called()
+        session.get.assert_not_called()
 
     def test_inline_images_are_unchanged(self):
         configure_media_url_security([], allow_local_files=False)
