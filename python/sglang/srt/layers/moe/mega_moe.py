@@ -35,7 +35,10 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
-from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.multimodal.dsv41.vl_routing import (
+    routes_through_vision_topk,
+    vision_topk,
+)
 from sglang.srt.utils import is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -419,10 +422,7 @@ def _run_mega_routed(
     elif num_tokens > 0:
         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
         topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        if (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        ):
+        if routes_through_vision_topk(moe):
             topk_output = vision_topk(
                 moe,
                 router_logits,

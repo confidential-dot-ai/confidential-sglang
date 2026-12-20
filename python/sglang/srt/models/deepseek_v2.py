@@ -220,6 +220,7 @@ from sglang.srt.models.deepseek_common.utils import (
 from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.dsv41.vl_routing import (
     non_bos_expert_guard_active,
+    routes_through_vision_topk,
     vision_topk,
 )
 from sglang.srt.runtime_context import (
@@ -1065,6 +1066,8 @@ class DeepseekV2MoE(nn.Module):
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
             and not is_expert_remapping_enabled()
             and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
+            # trtllm routing has no per-token bias; guarded layers need vision_topk.
+            and not non_bos_expert_guard_active(self)
         )
 
     def forward(
@@ -1114,13 +1117,12 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
-        use_vision_topk = (
-            self.gate.e_score_correction_bias_vl is not None and not self.is_hash
-        )
+        use_vision_topk = routes_through_vision_topk(self)
         if use_vision_topk and _is_hip:
-            use_vision_topk = _hip_moe.batch_has_images(
-                forward_batch
-            ) or non_bos_expert_guard_active(self)
+            use_vision_topk = non_bos_expert_guard_active(self) or (
+                self.gate.e_score_correction_bias_vl is not None
+                and _hip_moe.batch_has_images(forward_batch)
+            )
         if not self._enable_a2a_moe:
             if self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
@@ -1613,11 +1615,7 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            if (
-                self.gate.e_score_correction_bias_vl is not None
-                and not self.is_hash
-                and non_bos_expert_guard_active(self)
-            ):
+            if not self.is_hash and non_bos_expert_guard_active(self):
                 topk_output = vision_topk(self, router_logits, input_ids_global)
             else:
                 topk_kwargs = (
@@ -2011,11 +2009,7 @@ class DeepseekV2MoE(nn.Module):
             with get_global_expert_distribution_recorder().with_current_layer(
                 self.layer_id
             ):
-                if (
-                    self.gate.e_score_correction_bias_vl is not None
-                    and not self.is_hash
-                    and non_bos_expert_guard_active(self)
-                ):
+                if not self.is_hash and non_bos_expert_guard_active(self):
                     state.topk_output = vision_topk(
                         self, router_logits, state.forward_batch.input_ids
                     )
@@ -2489,18 +2483,18 @@ class DeepseekV2AttentionMLA(
                 not get_attn_tp_context().input_scattered
                 and hidden_states[0].shape[0] == 0
             ):
-                assert not self.o_proj.reduce_results, (
-                    "short-circuiting allreduce will lead to hangs"
-                )
+                assert (
+                    not self.o_proj.reduce_results
+                ), "short-circuiting allreduce will lead to hangs"
                 return hidden_states[0]
         else:
             if (
                 not get_attn_tp_context().input_scattered
                 and hidden_states.shape[0] == 0
             ):
-                assert not self.o_proj.reduce_results, (
-                    "short-circuiting allreduce will lead to hangs"
-                )
+                assert (
+                    not self.o_proj.reduce_results
+                ), "short-circuiting allreduce will lead to hangs"
                 return hidden_states, None, forward_batch, None
 
         attn_forward_method = self.dispatch_attn_forward_method(forward_batch)
