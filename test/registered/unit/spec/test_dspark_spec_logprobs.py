@@ -319,7 +319,9 @@ class TestSpecDecodeLogprobAssembly(unittest.TestCase):
         proc = SimpleNamespace(
             logprob_result_processor=SchedulerLogprobResultProcessor,
             model_config=SimpleNamespace(
-                think_end_ids=None, self_opened_think_start_ids=None
+                think_end_ids=None,
+                self_opened_think_start_ids=None,
+                request_selectable_think_end_id_sequences=None,
             ),
         )
         proc._maybe_update_reasoning_tokens = lambda r, t: (
