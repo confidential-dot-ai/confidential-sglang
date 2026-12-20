@@ -1121,11 +1121,12 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
         error: Optional[Exception] = None,
     ):
         # Compile errors can quote the request's grammar (rule names, literals,
-        # triggers): logs get only the error class; the reason stays with the request.
-        log_reason = reason if error is None else type(error).__name__
+        # triggers), and the scheduler logs an invalid grammar's message: only
+        # the error class leaves this function. Error-free reasons are fixed text.
+        safe_reason = reason if error is None else type(error).__name__
         if self.fallback_backend is not None:
             logger.info(
-                "device_fsm: %s compiles on the host fallback (%s)", kind, log_reason
+                "device_fsm: %s compiles on the host fallback (%s)", kind, safe_reason
             )
             dispatch = {
                 "json": self.fallback_backend.dispatch_json,
@@ -1134,7 +1135,7 @@ class DeviceFSMGrammarBackend(BaseGrammarBackend):
                 "structural_tag": self.fallback_backend.dispatch_structural_tag,
             }[kind]
             return dispatch(key_string)
-        return InvalidGrammarObject(f"device_fsm cannot compile {kind}: {reason}")
+        return InvalidGrammarObject(f"device_fsm cannot compile {kind}: {safe_reason}")
 
     def _compile_regex(self, regex: str, kind: str, key_string: str):
         try:

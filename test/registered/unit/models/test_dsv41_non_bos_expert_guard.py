@@ -304,6 +304,20 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
             self.assertIs(kw["bias_alt"], moe.gate.e_score_correction_bias)
             self.assertEqual(kw["bias_alt_token_id"], 0)
 
+            # Case 1b: a published text-only prefill takes the same single call.
+            calls.clear()
+            text_fb = SimpleNamespace(
+                forward_mode=SimpleNamespace(is_extend=lambda: True),
+                contains_image_inputs=lambda: False,
+                contains_video_inputs=lambda: False,
+            )
+            with get_forward().scoped(forward_batch=text_fb):
+                vr.vision_topk(
+                    moe, logits, input_ids, num_token_non_padded=num_non_padded
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][2]["bias_alt_token_id"], 0)
+
             # Case 2: Multimodal prefill -> restores ONLY live BOS rows 0 and 4
             # (excludes DP-padded row 2 and trailing-padded row 5)
             calls.clear()
@@ -337,6 +351,39 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
             ):
                 self.assertEqual(out_mm.topk_ids[row, 0].item(), expected_tag)
                 self.assertEqual(out_mm.packed_topk_ids[row, 0].item(), expected_tag)
+
+    def test_model_runner_publishes_the_batch_only_during_its_forward(self):
+        """The guard reads the batch from get_forward(); the runner must publish it
+        for the forward and clear it after, also when the forward raises."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        runner = object.__new__(ModelRunner)
+        runner.forward_pass_id = 0
+        runner.msprobe_debugger = None
+        runner.is_draft_worker = False
+        runner.canary_manager = None
+        runner._reset_new_request_rows = lambda: None
+        seen = []
+
+        class _Stop(Exception):
+            pass
+
+        def forward_raw(*_args):
+            seen.append(get_forward().forward_batch)
+            raise _Stop
+
+        runner._forward_raw = forward_raw
+        batch = SimpleNamespace(
+            apply_deprecated_skip_attn_backend_init=lambda _: None,
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+        )
+        self.assertIsNone(get_forward().forward_batch)
+        with self.assertRaises(_Stop):
+            runner.forward(batch)
+        self.assertEqual(seen, [batch])
+        self.assertIsNone(get_forward().forward_batch)
 
     def test_mega_gate_skips_only_guarded_layers(self):
         import sglang.srt.layers.moe.mega_gate as mg

@@ -28,8 +28,8 @@ root rule, expanding each rule reference against its continuation:
 ``TagDispatch`` (free text that dispatches on trigger strings, forbids exclude
 strings, and is how triggered tags and xml string values are expressed) becomes
 an Aho-Corasick automaton over the trigger and exclude bytes. Lookahead
-assertions ``(= ...)`` are dropped: xgrammar derives them from the rule's
-context, so they never narrow the language there.
+assertions ``(= ...)`` are dropped: the pinned xgrammar's matcher does not
+narrow acceptance with them either (pinned by a unit test against xgrammar).
 
 The NFA is determinized over byte classes and minimized (Moore refinement).
 Character classes and strings are Unicode code points encoded as UTF-8, like

@@ -545,6 +545,16 @@ class TestDeviceFSMGrammarBackend(CustomTestCase):
         fallback.dispatch_regex.assert_called_once_with(sentinel)
         self.assertNotIn("SECRET", "\n".join(logs.output))
 
+    def test_rejected_grammar_message_carries_no_request_text(self):
+        """Without a fallback the scheduler logs the invalid grammar's message, so
+        it must name only the kind and error class, never the request's rules."""
+        g = self._backend().dispatch_ebnf(
+            'root ::= zSECRETz\nzSECRETz ::= "(" zSECRETz ")" | "a"'
+        )
+        self.assertIsInstance(g, InvalidGrammarObject)
+        self.assertIn("NotRegularGrammar", g.error_message)
+        self.assertNotIn("SECRET", g.error_message)
+
     def test_uncompilable_regex_returns_invalid_object(self):
         # No token spells 'z': the start state can never complete.
         self.assertIsInstance(
@@ -947,6 +957,33 @@ class TestEBNFToByteDFA(CustomTestCase):
             compile_ebnf_to_byte_dfa(
                 str(xgrammar.Grammar.from_ebnf('root ::= "(" root ")" | "x"'))
             )
+
+    def test_lookahead_is_dropped_exactly_like_xgrammar(self):
+        """The compiler drops (= ...) because the pinned xgrammar does not narrow
+        acceptance with it; if xgrammar starts to, the two disagree here."""
+        import xgrammar
+
+        from sglang.srt.constrained.device_fsm_ebnf import compile_ebnf_to_byte_dfa
+
+        ebnf = 'root ::= a [a-z]\na ::= "x" (= "b")'
+        grammar = xgrammar.Grammar.from_ebnf(ebnf)
+        self.assertIn("(=", str(grammar))
+        dfa = compile_ebnf_to_byte_dfa(str(grammar))
+        vocab = [chr(c) for c in range(ord("a"), ord("z") + 1)] + ["</s>"]
+        info = xgrammar.TokenizerInfo(
+            vocab, vocab_type=xgrammar.VocabType.RAW, stop_token_ids=[len(vocab) - 1]
+        )
+        compiled = xgrammar.GrammarCompiler(info).compile_grammar(grammar)
+
+        def xgrammar_accepts(text):
+            matcher = xgrammar.GrammarMatcher(compiled)
+            return all(matcher.accept_token(vocab.index(c)) for c in text) and (
+                matcher.accept_token(len(vocab) - 1)
+            )
+
+        for text in ("xb", "xc", "x", "yb"):
+            self.assertEqual(dfa.accepts(text.encode()), xgrammar_accepts(text), text)
+        self.assertTrue(dfa.accepts(b"xc"))
 
     def test_negated_class_is_exact_over_unicode(self):
         from sglang.srt.constrained.device_fsm_ebnf import compile_ebnf_to_byte_dfa

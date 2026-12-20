@@ -1402,7 +1402,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DEVICE_FSM_HOST_FALLBACK</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>device_fsm</code>: backend for grammars a token DFA cannot express or that fail to compile on device; <code>none</code> rejects them.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>device_fsm</code>: backend for grammars a token DFA cannot express or that fail to compile on device; <code>none</code> rejects them. If xgrammar cannot load the tokenizer, the fallback is off as with <code>none</code> (startup warning).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>xgrammar</code></td>
     </tr>
     <tr>
