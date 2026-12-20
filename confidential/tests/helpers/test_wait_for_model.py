@@ -450,9 +450,63 @@ class ModelMountGateTests(unittest.TestCase):
         result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertNotIn("hashing", result.stderr)
-        verified = self.events(result)[0]
+        verified, prefetched = self.events(result)[:2]
         self.assertEqual(("model_verified", 4), (verified["event"], verified["files"]))
         self.assertIsInstance(verified["duration_ms"], int)
+        # Then every manifest file is read once (16 threads), before the server starts.
+        self.assertEqual(("model_prefetched", 4, verified["size_bytes"]),
+                         (prefetched["event"], prefetched["files"], prefetched["size_bytes"]))
+        self.assertIsInstance(prefetched["duration_ms"], int)
+        self.assertIn("with 16 threads", result.stderr)
+
+    def test_prefetch_reads_every_manifest_file_before_the_server_starts(self) -> None:
+        digests = self.create_model(extra_files={"nested/tokenizer.model": b"t" * (9 * 1024 * 1024)})
+        self.set_mount()
+        self.set_mapping()
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH, "--prefetch-threads", "2"))
+        self.assertEqual(0, result.returncode, result.stderr)
+        events = self.events(result)
+        self.assertEqual(["model_verified", "model_prefetched"], [event["event"] for event in events[:2]])
+        self.assertEqual(events[0]["size_bytes"], events[1]["size_bytes"])
+        self.assertIn("reading 5 files", result.stderr)
+        self.assertIn("with 2 threads", result.stderr)
+
+    def test_prefetch_threads_zero_skips_the_read(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        self.set_mapping()
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH, "--prefetch-threads", "0"))
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("model_prefetched", [event["event"] for event in self.events(result)])
+        self.assertNotIn("reading", result.stderr)
+
+    def test_byte_mode_does_not_prefetch(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        result = self.run_gate(digests)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("model_prefetched", [event["event"] for event in self.events(result)])
+
+    def test_a_read_error_during_prefetch_fails_closed_with_the_file(self) -> None:
+        digests = self.create_model()
+        self.set_mount()
+        self.set_mapping()
+        # An unreadable file stands in for a block dm-verity refuses (EIO).
+        self.model.chmod(0o755)
+        (self.model / "model-00001-of-00001.safetensors").chmod(0o000)
+        self.model.chmod(0o555)
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH))
+        self.assertEqual(1, result.returncode)
+        events = self.events(result)
+        self.assertEqual("model_verified", events[0]["event"])
+        self.assertEqual(("model_check_failed", "io", "model-00001-of-00001.safetensors"),
+                         (events[1]["event"], events[1]["error_class"], events[1]["file"]))
+        self.assertEqual({"event": "worker_exit", "exit_code": 1, "signal": None}, events[-1])
+
+    def test_negative_prefetch_threads_are_refused(self) -> None:
+        digests = self.create_model()
+        result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH, "--prefetch-threads", "-1"))
+        self.assertEqual(2, result.returncode)
 
     def test_pinned_verity_root_accepts_a_uuid_without_suffix(self) -> None:
         digests = self.create_model()

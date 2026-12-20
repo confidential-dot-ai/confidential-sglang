@@ -27,6 +27,10 @@ from typing import BinaryIO, Callable, Iterable, Iterator, Mapping
 HASH_WORKERS = max(1, min(16, os.cpu_count() or 1))
 HASH_BLOCK_BYTES = 8 * 1024 * 1024
 PROGRESS_STEP = 0.1
+# Without hashing (--expected-verity-root), the gate still reads every model
+# file once, in parallel, so the server's loader (a few threads) reads from the
+# guest page cache instead of the dm-verity disk.
+PREFETCH_THREADS = 16
 
 
 class ModelMountError(ValueError):
@@ -269,6 +273,37 @@ def verify_every_file(path: Path, metadata_name: str, inventory: dict[str, tuple
     return {"files": len(inventory), "size_bytes": total, "duration_ms": int((time.monotonic() - started) * 1000)}
 
 
+def prefetch_file(path: Path, name: str) -> None:
+    buffer = bytearray(HASH_BLOCK_BYTES)
+    try:
+        with (path / name).open("rb", buffering=0) as stream:
+            while stream.readinto(buffer):
+                pass
+    except OSError as error:
+        # On a dm-verity volume, a block that fails its hash reads as EIO.
+        raise ModelMountError(f"the model file could not be read: {name} ({error.strerror})", "io", file=name) from error
+
+
+def prefetch_files(path: Path, inventory: dict[str, tuple[str, int]], threads: int) -> dict[str, int]:
+    """Read every manifest file once and discard the bytes, to fill the page cache."""
+    total = sum(size for _digest, size in inventory.values())
+    print(f"model-mount: reading {len(inventory)} files, {total} bytes, with {threads} threads", file=sys.stderr)
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+        order = sorted(inventory, key=lambda name: inventory[name][1], reverse=True)
+        futures = [pool.submit(prefetch_file, path, name) for name in order]
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    duration = time.monotonic() - started
+    print(f"model-mount: read every model file ({duration:.0f}s)", file=sys.stderr)
+    return {"files": len(inventory), "size_bytes": total, "duration_ms": int(duration * 1000)}
+
+
 def verify_index(path: Path, inventory: dict[str, tuple[str, int]] | None = None) -> None:
     """Check the shard index, or the one weight file of an unsharded model."""
     index = path / "model.safetensors.index.json"
@@ -309,7 +344,8 @@ def verify_no_write(path: Path) -> None:
         raise ModelMountError("the model mount permits writes", "writable")
 
 
-def verify_once(args: argparse.Namespace) -> dict[str, int]:
+def verify_once(args: argparse.Namespace) -> tuple[dict[str, int], dict[str, tuple[str, int]]]:
+    """Check the mount; return the model_verified fields and the manifest's files."""
     path = args.path.resolve()
     record = mount_record(path, args.mountinfo)
     if record is None:
@@ -349,7 +385,8 @@ def verify_once(args: argparse.Namespace) -> dict[str, int]:
         expected_files,
     )
     verify_index(path, inventory)
-    return verify_every_file(path, args.revision_metadata, inventory, hash_files=not args.expected_verity_root)
+    verified = verify_every_file(path, args.revision_metadata, inventory, hash_files=not args.expected_verity_root)
+    return verified, inventory
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +465,8 @@ EVENT_KEYS = {
     "jit_compile": frozenset({"event", "cache", "files", "kernels"}),
     # The model check before the server starts (sglang-pair forwards both).
     "model_verified": frozenset({"event", "files", "size_bytes", "duration_ms"}),
+    # --expected-verity-root: every model file read once into the page cache.
+    "model_prefetched": frozenset({"event", "files", "size_bytes", "duration_ms"}),
     "model_check_failed": frozenset({"event", "error_class", "file", "expected_size", "got_size",
                                      "expected_sha256", "got_sha256"}),
 }
@@ -508,7 +547,7 @@ def valid_event(event: object) -> bool:
             and nullable(event["exception"], EXCEPTION_PATTERN)
             and nullable(event["location"], LOCATION_PATTERN)
         )
-    if name == "model_verified":
+    if name in ("model_verified", "model_prefetched"):
         return all(integer(event[key]) and event[key] >= 0 for key in ("files", "size_bytes", "duration_ms"))
     if name == "model_check_failed":
         file = event["file"]
@@ -1251,6 +1290,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-verity-root", type=parse_verity_root,
                         help="the dm-verity root hash the release pins for the c8s model volume; when set, the "
                              "gate checks the mapping's root hash instead of hashing every byte")
+    parser.add_argument("--prefetch-threads", type=int, default=PREFETCH_THREADS,
+                        help="with --expected-verity-root: read every model file with this many threads before the "
+                             "server starts, so its loader reads from the page cache (0: do not read)")
     parser.add_argument("--gpu-metrics-port", type=int)
     parser.add_argument("--private-server-output", action="store_true",
                         help="accepted for compatibility; server output is always private")
@@ -1266,6 +1308,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("the expected repository is invalid")
     if args.expected_verity_root and args.plain_cache:
         parser.error("--expected-verity-root needs a c8s dm-verity volume, not --plain-cache")
+    if not 0 <= args.prefetch_threads <= 256:
+        parser.error("the prefetch threads must be between 0 and 256")
     if len(args.expected_file) < 3:
         parser.error("at least three expected model files are required")
     if args.gpu_metrics_port is not None and not 1024 <= args.gpu_metrics_port <= 65535:
@@ -1314,7 +1358,7 @@ def main() -> int:
     last_error = "the model mount is unavailable"
     while True:
         try:
-            verified = verify_once(args)
+            verified, inventory = verify_once(args)
             break
         except MountUnavailable as error:
             last_error = str(error)
@@ -1333,6 +1377,14 @@ def main() -> int:
         time.sleep(min(args.poll_seconds, max(0.0, deadline - time.monotonic())))
     print(f"model-mount: verified {args.path}", file=sys.stderr)
     write_event({"event": "model_verified", **verified})
+    if args.expected_verity_root and args.prefetch_threads:
+        try:
+            prefetched = prefetch_files(args.path.resolve(), inventory, args.prefetch_threads)
+        except ModelMountError as error:
+            print(f"model-mount: rejected: {error}", file=sys.stderr)
+            check_failed(error.error_class, error)
+            return start_failure()
+        write_event({"event": "model_prefetched", **prefetched})
     if args.gpu_metrics_port is not None:
         try:
             # NVIDIA dcgm-exporter with an embedded DCGM host engine; it sees

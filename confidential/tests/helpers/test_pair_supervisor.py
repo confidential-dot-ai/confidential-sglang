@@ -402,6 +402,7 @@ events = [
     {"event": "model_fetch_complete", "host": "models.example.invalid", "downloaded": 83, "kept": 0,
      "size_bytes": 510299999999, "duration_ms": 900000},
     {"event": "model_verified", "files": 83, "size_bytes": 510299999999, "duration_ms": 120000},
+    {"event": "model_prefetched", "files": 83, "size_bytes": 510299999999, "duration_ms": 215000},
     # Refused whole: a field outside the contract, a URL as a file, a role, an event the gate does not have.
     {"event": "model_fetch_failed", "error_class": "http_error", "url": "http://FAKE-PROMPT-DO-NOT-LOG"},
     {"event": "model_check_failed", "error_class": "missing", "file": "../FAKE-KEY-DO-NOT-LOG"},
@@ -422,6 +423,8 @@ class GateAndReadyEventTests(unittest.TestCase):
                   "file": "model-00001-of-00046.safetensors", "expected_size": 7, "got_size": 7,
                   "expected_sha256": "a" * 64, "got_sha256": "b" * 64}
         self.assertEqual({**failed, "role": "pair"}, pair.gate_event(failed))
+        self.assertEqual({"event": "model_check_failed", "role": "pair", "error_class": "root_mismatch"},
+                         pair.gate_event({"event": "model_check_failed", "error_class": "root_mismatch"}))
         # Null fields are left out.
         self.assertEqual({"event": "model_check_failed", "role": "pair", "error_class": "timeout"},
                          pair.gate_event({"event": "model_check_failed", "error_class": "timeout", "file": None}))
@@ -500,6 +503,8 @@ class GateAndReadyEventTests(unittest.TestCase):
                  "kept": 0, "size_bytes": 510299999999, "duration_ms": 900000},
                 {"event": "model_verified", "role": "pair", "files": 83, "size_bytes": 510299999999,
                  "duration_ms": 120000},
+                {"event": "model_prefetched", "role": "pair", "files": 83, "size_bytes": 510299999999,
+                 "duration_ms": 215000},
             ], gate)
             ready = [strip(record) for record in records if record["event"] == "worker_ready"]
             self.assertEqual(["decode", "prefill"] if parallel else ["prefill", "decode"],
