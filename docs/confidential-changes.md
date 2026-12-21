@@ -781,3 +781,43 @@ name; the DSV4.1 launcher watches its marker path):
 - Tests: `test_launch.py` (the flag reaches all three workers, and only when
   set), `test_build_layouts.py` (the -dfsm plan is the 1214 plan plus that
   flag on every worker, same env). device_fsm is CPU-tested only; not GPU-run.
+
+## CP2 checkpoints: 2-bit CP Engram tables in place of the fp8 ones (2026-12-21)
+
+- A CP2 checkpoint is a DeepSeek-V4.1 checkpoint whose Engram lookup tables
+  (`layers.{L}.engram.embed.{weight,scale}`) are replaced by 2-bit CP trellis
+  tables: `config.json` declares `quantization_config.engram_embed_quant: "cp2"`,
+  and `cp2_index.json`, `cp2_tlut.safetensors` and the CP2 row shards sit beside
+  the weights. Every other tensor, including the Engram layers' `q_weight`,
+  `k_weight` and `wkv.*`, is the base checkpoint's, byte for byte. The weight
+  index lists neither the fp8 tables nor the CP2 shards.
+- `recipes/deepseek-v41/launcher/pack_engram_cp2.py` (new) builds one from a base
+  checkpoint and a CP2 table directory: base files hard-linked, the Engram shards
+  rewritten without the two tables (bytes copied, not decoded), index and config
+  derived, the CP2 files added; tables whose layers or shapes differ from the
+  checkpoint's are refused.
+- `python/sglang/srt/layers/engram.py`, `engram_cp2.py`: on a CP2 checkpoint the
+  Engram layer owns no fp8 parameters and looks every row up in CP2, from the model
+  directory (`SGLANG_DSV41_ENGRAM_CP2_DIR` still overrides). A host
+  (`SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD=k/n`) also reads the other hosts' shards,
+  its own in place, and maps them only after it serves its own (mapping earlier
+  deadlocks the hosts); a reader (`..._READ_SHARDS=n`) maps every host's shard; a
+  worker with neither keeps the whole table in its own GPU memory. CPU staging is
+  refused. An fp8 checkpoint with a CP2 directory behaves as before (hosts look up
+  in fp8, only readers use CP2).
+- `launch.py --engram-cp2`: prefill i gets `HOST_SHARD=i/num_prefill`, decode
+  `READ_SHARDS=num_prefill`, CPU staging and the host table off; it overrides the
+  layout build's `--cpu-engram-staging` / `--resident-engram-pid` and needs TP1
+  prefills. Preflight fails when the flag and the checkpoint's
+  `engram_embed_quant` disagree, counts no Engram host RAM, and skips the host
+  mapping probe. `hold_engram_cache.py` marks ready at once (`mode=none`) on a
+  CP2 checkpoint instead of failing on a missing fp8 table.
+- `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan with `--engram-cp2`; the
+  worker commands are the 1214 plan's, only the Engram env differs.
+- Tests: `test_engram_cp2_export.py` (a host maps its tables only once it serves;
+  shard addresses; a CP2 checkpoint builds no fp8 tables in any role, refuses CPU
+  staging), `test_engram_table_format.py`, `test_launch.py`,
+  `test_hold_engram_cache.py`, `test_pack_engram_cp2.py`, `test_build_layouts.py`.
+  CPU only. On GPU only decode has read CP2 (2026-12-16, 4x B300, prefill on fp8:
+  GPQA Diamond 91.41% vs 91.67%); prefill on CP2 and this plan are not GPU-run.
+

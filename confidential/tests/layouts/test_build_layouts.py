@@ -47,7 +47,8 @@ def test_every_env_profile_has_a_layout():
     assert LAYOUTS == [
         "dsv41", "dsv41-1m", "dsv41-1m-ced", "dsv41-262k", "dsv41-b200-1m",
         "dsv41-b300-1m", "dsv41-b300-1m-ced", "dsv41-b300-4x-ced",
-        "dsv41-b300-4x-ced-1214", "dsv41-b300-4x-ced-1214-dfsm",
+        "dsv41-b300-4x-ced-1214", "dsv41-b300-4x-ced-1214-cp2",
+        "dsv41-b300-4x-ced-1214-dfsm",
     ]
 
 
@@ -149,3 +150,21 @@ def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
         assert command[i + 1] == "device_fsm"
         assert command[:i] + command[i + 2:] == base_worker["command"]
         assert worker["env"] == base_worker["env"]
+
+
+def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
+    """The -cp2 plan runs the 1214 workers unchanged but for the Engram tables: each
+    prefill hosts its CP2 shard, decode reads both, and fp8 staging is off."""
+    first, _ = built
+    base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
+    plan = json.loads((first / "dsv41-b300-4x-ced-1214-cp2.json").read_text())["plan"]
+    off = {"SGLANG_DSV41_ENGRAM_CPU_STAGING": "0", "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0"}
+    roles = [
+        {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "0/2"},
+        {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "1/2"},
+        {"SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2"},
+    ]
+    assert len(plan["workers"]) == len(base["workers"]) == 3
+    for worker, base_worker, role in zip(plan["workers"], base["workers"], roles):
+        assert worker["command"] == base_worker["command"]
+        assert worker["env"] == {**base_worker["env"], **off, **role}

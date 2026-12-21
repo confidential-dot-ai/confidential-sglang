@@ -267,6 +267,31 @@ class TestLaunch(unittest.TestCase):
     def args(self, *extra):
         return launch.parser().parse_args(["--model", "/missing/checkpoint", *extra])
 
+    def test_engram_cp2_hosts_one_shard_per_prefill_and_decode_reads_all(self):
+        """A CP2 checkpoint has no fp8 tables: the layout build's staging and holder
+        flags must not reach the workers, and the shards must tile the prefills."""
+        plan = launch.build_plan(
+            self.args(
+                "--engram-cp2", "--cpu-engram-staging", "--split-cuda-graphs",
+                "--resident-engram-pid", "1", "--num-prefill", "2", "--ced-split",
+                "--prefill-tp", "1", "--decode-tp", "2", "--gpus", "0,1,2,3",
+            )
+        )
+        prefills = [w for w in plan["workers"] if "prefill" in w["name"]]
+        decodes = [w for w in plan["workers"] if "decode" in w["name"]]
+        self.assertEqual(
+            [w["env"].get("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD") for w in prefills],
+            ["0/2", "1/2"],
+        )
+        for worker in plan["workers"]:
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
+            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+        for worker in decodes:
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
+            self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", worker["env"])
+        with self.assertRaisesRegex(ValueError, "TP1 PP1"):
+            launch.validate(self.args("--engram-cp2", "--prefill-tp", "2"))
+
     def test_staging_disables_graphs_in_both_workers(self):
         plan = launch.build_plan(self.args("--cpu-engram-staging"))
         for worker in plan["workers"]:
@@ -1820,6 +1845,12 @@ class TestLaunch(unittest.TestCase):
             (path / "config.json").write_text(json.dumps(fp4_config))
             result = launch.checkpoint_budget(path)
             self.assertEqual(result["engram_bytes_per_instance"], 300 * (128 + 8))
+            # CP2: 2 bits per value and one bf16 scale per row.
+            cp2_config = dict(config, quantization_config=dict(engram_embed_quant="cp2"))
+            (path / "config.json").write_text(json.dumps(cp2_config))
+            result = launch.checkpoint_budget(path)
+            self.assertEqual(result["engram_quant"], "cp2")
+            self.assertEqual(result["engram_bytes_per_instance"], 300 * (64 + 2))
             (path / "config.json").write_text(json.dumps(config))
             index = dict(
                 metadata={"total_size": 100},

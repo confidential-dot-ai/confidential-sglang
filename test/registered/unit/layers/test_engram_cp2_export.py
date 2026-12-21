@@ -1,5 +1,6 @@
-"""The unix-socket export of CP2 Engram host shards: the fds sent over it map the
-host's GPU memory read-write, so only same-uid peers on a private path get them."""
+"""CP2 Engram tables: the unix-socket export of host shards (the fds sent over it map
+the host's GPU memory read-write, so only same-uid peers on a private path get them),
+and how a CP2 checkpoint's workers find their rows."""
 
 import os
 import socket
@@ -10,9 +11,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.environ import envs
-from sglang.srt.layers import engram_cp2
-from sglang.srt.layers.engram_cp2 import Cp2Host, Cp2ShardInfo, _recv_header
+from sglang.srt.layers import engram, engram_cp2
+from sglang.srt.layers.engram_cp2 import (
+    Cp2Host,
+    Cp2ShardInfo,
+    Cp2Table,
+    _recv_header,
+    cp2_finish_layer,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -88,6 +97,136 @@ class TestEngramCp2Export(unittest.TestCase):
         self.assertEqual(os.fstat(fds[0]).st_ino, os.stat(self.backing).st_ino)
         for fd in fds:
             os.close(fd)
+
+
+class _FakeTable:
+    def __init__(self, layer_id):
+        self.layer_id = layer_id
+        self.calls = []
+
+    def connect(self, label, own=None):
+        self.calls.append(("connect", label, own))
+
+    def load(self, label):
+        self.calls.append(("load", label))
+
+
+class TestEngramCp2Checkpoint(unittest.TestCase):
+    def test_a_host_maps_its_tables_only_once_it_serves(self):
+        """Mapping waits for every host and a host serves only after its last layer:
+        a host that maps a table before then deadlocks with the other hosts."""
+        host = SimpleNamespace(pending=[], shards={}, serving=False)
+
+        def add_layer(layer_id, num_rows, dim, expected_layers, directory):
+            host.shards[layer_id] = f"shard-{layer_id}"
+            host.serving = len(host.shards) == expected_layers
+            return host
+
+        tables = {1: _FakeTable(1), 14: _FakeTable(14)}
+        with (
+            patch.object(engram_cp2, "cp2_host_shard", return_value=(0, 2)),
+            patch.object(engram_cp2, "cp2_host_add_layer", side_effect=add_layer),
+        ):
+            for layer_id in (1, 14):
+                if layer_id == 14:
+                    self.assertEqual(tables[1].calls, [])
+                cp2_finish_layer(
+                    table=tables[layer_id],
+                    layer_id=layer_id,
+                    num_rows=8,
+                    dim=256,
+                    expected_layers=2,
+                    directory=Path("/t"),
+                    label=f"layer {layer_id}",
+                )
+        for layer_id, table in tables.items():
+            self.assertEqual(
+                table.calls, [("connect", f"layer {layer_id}", f"shard-{layer_id}")]
+            )
+        self.assertEqual(host.pending, [])
+        # A worker with no host role reads (or loads) as soon as the layer is in.
+        reader = _FakeTable(1)
+        with patch.object(engram_cp2, "cp2_host_shard", return_value=None):
+            cp2_finish_layer(
+                table=reader,
+                layer_id=1,
+                num_rows=8,
+                dim=256,
+                expected_layers=2,
+                directory=Path("/t"),
+                label="layer 1",
+            )
+        self.assertEqual(reader.calls, [("load", "layer 1")])
+
+    def test_shard_addresses_resolve_global_rows_to_each_shards_own_bytes(self):
+        """The gather kernel adds global_row * row bytes to a shard's bias: the bias must
+        land global row r on byte (r - row_start) of that shard's codes and scales."""
+        table = Cp2Table.__new__(Cp2Table)
+        table.num_rows, table.dim = 10, 256
+        table.tlut = torch.zeros(512, 2)
+        code_bytes = 256 // 4
+        own, peer = (6, 4, 1 << 40), (0, 6, 1 << 41)
+        table._bind("layer 1", [own, peer])
+        self.assertEqual(table.starts.tolist(), [0, 6])
+        for (row_start, rows, base), code_bias, scale_bias in zip(
+            (peer, own), table.code_bias.tolist(), table.scale_bias.tolist()
+        ):
+            for r in (row_start, row_start + rows - 1):
+                self.assertEqual(
+                    code_bias + r * code_bytes, base + (r - row_start) * code_bytes
+                )
+                self.assertEqual(
+                    scale_bias + r * 2, base + rows * code_bytes + (r - row_start) * 2
+                )
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            table._bind("layer 1", [own])
+
+    def test_a_cp2_checkpoint_never_builds_fp8_tables(self):
+        """Without fp8 tables in the checkpoint, every role must look up in CP2 and own
+        no weight/scale parameters (the loader would expect fp8 tensors for them)."""
+        made = []
+
+        def table(layer_id, num_rows, dim, *, directory, num_shards):
+            made.append(num_shards)
+            return SimpleNamespace()
+
+        def build():
+            return engram.EngramEmbedding(
+                12,
+                256,
+                1,
+                column_bounds=(0, 12),
+                cp2_checkpoint=True,
+                num_engram_layers=2,
+            )
+
+        parallel = SimpleNamespace(tp_size=1, tp_rank=0)
+        with (
+            patch.object(engram, "get_parallel", return_value=parallel),
+            patch.object(
+                engram, "get_model", return_value=SimpleNamespace(model_path="/ckpt")
+            ),
+            patch.object(engram, "Cp2Table", side_effect=table),
+            patch.object(
+                engram, "cp2_table_dir", side_effect=lambda d: Path(d or "/env")
+            ),
+            envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.override(False),
+        ):
+            for host, readers, shards in ((None, 0, 0), ("1/2", 0, 2), (None, 2, 2)):
+                with (
+                    self.subTest(host=host, readers=readers),
+                    envs.SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD.override(host),
+                    envs.SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS.override(readers),
+                ):
+                    embed = build()
+                    self.assertEqual(made[-1], shards)
+                    self.assertEqual(embed.cp2_dir, Path("/ckpt"))
+                    self.assertEqual(list(embed.parameters()), [])
+            with (
+                envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.override(True),
+                self.assertRaisesRegex(ValueError, "SGLANG_DSV41_ENGRAM_CPU_STAGING"),
+            ):
+                build()
 
 
 if __name__ == "__main__":

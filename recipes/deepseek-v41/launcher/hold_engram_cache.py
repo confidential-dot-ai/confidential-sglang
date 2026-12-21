@@ -13,7 +13,9 @@ Two modes, logged as `mode=locked` or `mode=populated`:
   under memory pressure in between.
 
 --lock auto (default) tries locked and falls back to populated; --lock required
-fails if mlock is refused; --lock off skips mlock. Read-only mappings avoid
+fails if mlock is refused; --lock off skips mlock. A CP2 checkpoint
+(engram_embed_quant "cp2") has no host-side tables: the holder reports
+`mode=none` and only marks ready. Read-only mappings avoid
 copy-on-write allocation when pages fault. Stopping this process releases the
 locks and mappings; checkpoint files are never modified.
 """
@@ -95,6 +97,28 @@ class Shard:
                 pass
 
 
+def _engram_quant(model: Path) -> str:
+    path = model / "config.json"
+    if not path.is_file():
+        return "fp8"  # The holder itself needs only the weight index.
+    config = json.loads(path.read_text())
+    quant = (config.get("quantization_config") or {}).get("engram_embed_quant") or "fp8"
+    return str(quant).lower()
+
+
+def _mark_ready(ready_file) -> None:
+    if ready_file:
+        staging = ready_file.with_suffix(".tmp")
+        staging.write_text(f"{os.getpid()}\n")
+        staging.replace(ready_file)
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        if address.startswith("@"):
+            address = "\0" + address[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(b"READY=1", address)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", type=Path, required=True)
@@ -114,6 +138,11 @@ def main():
     args = parser.parse_args()
     if args.ready_file:
         args.ready_file.unlink(missing_ok=True)
+    if _engram_quant(args.model) == "cp2":
+        print("READY: mode=none: CP2 Engram tables load onto the prefill GPUs", flush=True)
+        _mark_ready(args.ready_file)
+        while True:
+            signal.pause()
     index = json.loads((args.model / "model.safetensors.index.json").read_text())
     files = sorted({v for k, v in index["weight_map"].items() if ".engram.embed." in k})
     if not files:
@@ -161,16 +190,7 @@ def main():
         f"CPU page cache, {resident} resident, {time.monotonic() - started:.1f} s",
         flush=True,
     )
-    if args.ready_file:
-        staging = args.ready_file.with_suffix(".tmp")
-        staging.write_text(f"{os.getpid()}\n")
-        staging.replace(args.ready_file)
-    address = os.environ.get("NOTIFY_SOCKET")
-    if address:
-        if address.startswith("@"):
-            address = "\0" + address[1:]
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-            sock.sendto(b"READY=1", address)
+    _mark_ready(args.ready_file)
     if mode == "locked" or args.refresh_seconds <= 0:
         while True:
             signal.pause()

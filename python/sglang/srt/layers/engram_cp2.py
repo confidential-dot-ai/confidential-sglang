@@ -8,10 +8,19 @@ e.g. the decode TP ranks) map every host's shard and decode rows in place
 the readers spend none of their own memory on them. A POSIX fd reaches a reader whose
 CUDA_VISIBLE_DEVICES excludes the host's GPU.
 
-The tables come from SGLANG_DSV41_ENGRAM_CP2_DIR: cp2_index.json lists each layer's
-row shards (safetensors with `layers.{L}.engram.embed.cp2_codes` uint16 [rows, dim // 8]
-and `...cp2_scale` bf16 [rows]), and cp2_tlut.safetensors holds the [512, 2] lookup
-table. A host shard in device memory is the codes of its rows followed by their scales.
+cp2_index.json lists each layer's row shards (safetensors with
+`layers.{L}.engram.embed.cp2_codes` uint16 [rows, dim // 8] and `...cp2_scale` bf16
+[rows]), and cp2_tlut.safetensors holds the [512, 2] lookup table. A host shard in
+device memory is the codes of its rows followed by their scales.
+
+Two sources of tables:
+- A CP2 checkpoint (quantization_config.engram_embed_quant = "cp2") ships them in the
+  model directory in place of the fp8 `engram.embed` tensors. Every worker looks its
+  rows up in CP2: a host also reads the other hosts' shards (its own in place), and a
+  worker with neither role keeps the whole table in its own GPU memory.
+- With an fp8 checkpoint, SGLANG_DSV41_ENGRAM_CP2_DIR names them; hosts keep looking up
+  in their fp8 tables and only readers use CP2.
+SGLANG_DSV41_ENGRAM_CP2_DIR, when set, overrides the model directory in both cases.
 """
 
 from __future__ import annotations
@@ -78,11 +87,15 @@ def cp2_shard_range(num_rows: int, shard: int, num_shards: int) -> tuple[int, in
     return num_rows * shard // num_shards, num_rows * (shard + 1) // num_shards
 
 
-def _table_dir() -> Path:
-    raw = envs.SGLANG_DSV41_ENGRAM_CP2_DIR.get()
+def cp2_table_dir(checkpoint_dir: Optional[str] = None) -> Path:
+    """SGLANG_DSV41_ENGRAM_CP2_DIR, else the CP2 checkpoint's own directory."""
+    raw = envs.SGLANG_DSV41_ENGRAM_CP2_DIR.get() or checkpoint_dir
     if not raw:
         raise ValueError("CP2 Engram tables need SGLANG_DSV41_ENGRAM_CP2_DIR")
-    return Path(raw)
+    path = Path(raw)
+    if not (path / "cp2_index.json").is_file():
+        raise ValueError(f"engram cp2: {path} has no cp2_index.json")
+    return path
 
 
 def _socket_dir() -> Path:
@@ -170,6 +183,19 @@ def _copy_rows(
                 scales[a - start : b - start].copy_(scale_slice[src])
 
 
+def _load_device_rows(
+    raw: torch.Tensor, directory: Path, entry: dict, start: int, end: int, dim: int
+) -> None:
+    """Fill the device byte buffer `raw` with global rows [start, end) of a layer:
+    their codes, then their bf16 scales (the layout engram_cp2_gather_peer reads)."""
+    rows = end - start
+    code_bytes = cp2_code_bytes(dim)
+    codes = raw[: rows * code_bytes].view(torch.uint16).view(rows, dim // 8)
+    scales = raw[rows * code_bytes : rows * (code_bytes + 2)].view(torch.bfloat16)
+    _copy_rows(directory, entry, start, end, codes, scales)
+    torch.cuda.synchronize()
+
+
 class _HostShard:
     """One layer's CP2 row shard in exportable device memory (CUDA VMM, POSIX fd)."""
 
@@ -200,15 +226,9 @@ class _HostShard:
         self.size = align_up(max(1, nbytes), gran)
         self._reservation = VmmReservation(self.size, prop, device_id, alignment=gran)
         self.handle = self._reservation.map(0, self.size, retain_handle=True)
-        raw = tensor_from_pointer(
-            self._reservation.base, self.size, device_id=device_id
-        )
-        codes = (
-            raw[: self.rows * code_bytes].view(torch.uint16).view(self.rows, dim // 8)
-        )
-        scales = raw[self.rows * code_bytes : nbytes].view(torch.bfloat16)
-        _copy_rows(directory, entry, self.row_start, row_end, codes, scales)
-        torch.cuda.synchronize()
+        self.base = self._reservation.base
+        raw = tensor_from_pointer(self.base, self.size, device_id=device_id)
+        _load_device_rows(raw, directory, entry, self.row_start, row_end, dim)
 
     def info(self) -> Cp2ShardInfo:
         return Cp2ShardInfo(
@@ -236,13 +256,20 @@ class _HostShard:
 class Cp2Host:
     """This process's CP2 host shards; serves them once every Engram layer is in."""
 
-    def __init__(self, k: int, n: int, dim: int, expected_layers: int):
+    def __init__(self, k: int, n: int, dim: int, expected_layers: int, directory: Path):
         self.k, self.n, self.dim = k, n, dim
         self.expected_layers = expected_layers
-        self.directory = _table_dir()
+        self.directory = directory
         self.index = load_cp2_index(self.directory)
         self.shards: dict[int, _HostShard] = {}
         self._server: Optional[socket.socket] = None
+        # This host's own CP2 tables: mapped only once it serves, since mapping waits
+        # for every host and a host serves only after all its layers are loaded.
+        self.pending: list[tuple["Cp2Table", str]] = []
+
+    @property
+    def serving(self) -> bool:
+        return self._server is not None
 
     def add_layer(self, layer_id: int, num_rows: int) -> None:
         if layer_id in self.shards:
@@ -311,14 +338,39 @@ _host: Optional[Cp2Host] = None
 
 
 def cp2_host_add_layer(
-    layer_id: int, num_rows: int, dim: int, expected_layers: int
-) -> None:
+    layer_id: int, num_rows: int, dim: int, expected_layers: int, directory: Path
+) -> Cp2Host:
     """Load this worker's shard of one layer; the last layer starts the export."""
     global _host
     k, n = cp2_host_shard()
     if _host is None:
-        _host = Cp2Host(k, n, dim, expected_layers)
+        _host = Cp2Host(k, n, dim, expected_layers, directory)
     _host.add_layer(layer_id, num_rows)
+    return _host
+
+
+def cp2_finish_layer(
+    *,
+    table: Optional["Cp2Table"],
+    layer_id: int,
+    num_rows: int,
+    dim: int,
+    expected_layers: int,
+    directory: Optional[Path],
+    label: str,
+) -> None:
+    """After one Engram layer loads: host its shard (when this worker is a host) and
+    make its CP2 table, if it has one, ready to look up."""
+    if cp2_host_shard() is not None:
+        host = cp2_host_add_layer(layer_id, num_rows, dim, expected_layers, directory)
+        if table is not None:
+            host.pending.append((table, label))
+        if host.serving:
+            for pending, pending_label in host.pending:
+                pending.connect(pending_label, own=host.shards[pending.layer_id])
+            host.pending.clear()
+    elif table is not None:
+        table.load(label)
 
 
 def _read_header(conn: socket.socket, path: Path) -> tuple[_Cp2Header, list[int]]:
@@ -368,15 +420,18 @@ def _recv_header(shard: int, timeout_s: float) -> tuple[_Cp2Header, list[int]]:
 
 
 class _Reader:
-    """Every host shard mapped into this process (one connection per host)."""
+    """Every host shard mapped into this process (one connection per host), but
+    `own_shard`, which this process hosts and reads in place."""
 
-    def __init__(self, num_shards: int, dim: int):
+    def __init__(self, num_shards: int, dim: int, own_shard: Optional[int] = None):
         from sglang.srt.utils.cuda_vmm_utils import import_and_map_alloc
 
         timeout = envs.SGLANG_DSV41_ENGRAM_CP2_CONNECT_TIMEOUT_S.get()
         device_id = torch.cuda.current_device()
         self.layers: dict[int, list[tuple[Cp2ShardInfo, int]]] = {}
         for k in range(num_shards):
+            if k == own_shard:
+                continue
             header, fds = _recv_header(k, timeout)
             try:
                 if (header.format, header.shard, header.num_shards, header.dim) != (
@@ -410,19 +465,24 @@ class _Reader:
 _reader: Optional[_Reader] = None
 
 
-class Cp2PeerTable:
-    """A reader's view of one layer: every host shard of it, decoded in place."""
+class Cp2Table:
+    """One layer's CP2 table as this worker looks it up: every host shard of it, read
+    in place over NVLink (`num_shards` > 0), or the whole table in this worker's own
+    GPU memory (`num_shards` 0)."""
 
-    def __init__(self, layer_id: int, num_rows: int, dim: int):
+    def __init__(
+        self, layer_id: int, num_rows: int, dim: int, directory: Path, num_shards: int
+    ):
         self.layer_id = layer_id
         self.num_rows = num_rows
         self.dim = dim
-        self.num_shards = cp2_read_shards()
-        directory = _table_dir()
-        _layer_entry(load_cp2_index(directory), layer_id, num_rows, dim)
+        self.num_shards = num_shards
+        self.directory = directory
+        self._entry = _layer_entry(load_cp2_index(directory), layer_id, num_rows, dim)
         self.tlut = load_cp2_tlut(
             directory, torch.device("cuda", torch.cuda.current_device())
         )
+        self._local: Optional[torch.Tensor] = None
         self.code_bias: Optional[torch.Tensor] = None
         self.scale_bias: Optional[torch.Tensor] = None
         self.starts: Optional[torch.Tensor] = None
@@ -431,44 +491,74 @@ class Cp2PeerTable:
     def ready(self) -> bool:
         return self.starts is not None
 
-    def connect(self, label: str) -> None:
-        """Map every host's shard of this layer; waits until the hosts publish."""
+    def load(self, label: str) -> None:
+        """Read the hosts' shards, or with no hosts load the whole table here."""
+        if self.num_shards:
+            self.connect(label)
+            return
+        t0 = time.perf_counter()
+        nbytes = self.num_rows * (cp2_code_bytes(self.dim) + 2)
+        self._local = torch.empty(nbytes, dtype=torch.uint8, device=self.tlut.device)
+        _load_device_rows(
+            self._local, self.directory, self._entry, 0, self.num_rows, self.dim
+        )
+        self._bind(label, [(0, self.num_rows, self._local.data_ptr())])
+        logger.info(
+            "engram cp2 %s: whole table on this GPU, %.2f GiB in %.1f s",
+            label,
+            nbytes / 2**30,
+            time.perf_counter() - t0,
+        )
+
+    def connect(self, label: str, own: Optional[_HostShard] = None) -> None:
+        """Map every host's shard of this layer; waits until the hosts publish.
+        `own` is this worker's hosted shard, read in place."""
         global _reader
         if self.ready:
             return
+        own_shard = cp2_host_shard()[0] if own is not None else None
         if _reader is None:
-            _reader = _Reader(self.num_shards, self.dim)
-        shards = sorted(
-            _reader.layers.get(self.layer_id, []), key=lambda s: s[0].row_start
-        )
+            _reader = _Reader(self.num_shards, self.dim, own_shard=own_shard)
+        sources = [
+            (info.row_start, info.rows, base)
+            for info, base in _reader.layers.get(self.layer_id, [])
+        ]
+        if own is not None:
+            sources.append((own.row_start, own.rows, own.base))
+        self._bind(label, sources)
+        logger.info("engram cp2 %s: %d shards over NVLink", label, len(sources))
+
+    def _bind(self, label: str, sources: list[tuple[int, int, int]]) -> None:
+        """Address rows through `sources`: (first global row, rows, base address of
+        that shard's codes-then-scales buffer), which must tile [0, num_rows)."""
+        sources = sorted(sources)
         expect = 0
-        for info, _ in shards:
-            if info.row_start != expect:
+        for row_start, rows, _ in sources:
+            if row_start != expect:
                 raise ValueError(
-                    f"engram cp2 {label}: host shards leave rows [{expect}, "
-                    f"{info.row_start}) uncovered"
+                    f"engram cp2 {label}: shards leave rows [{expect}, "
+                    f"{row_start}) uncovered"
                 )
-            expect = info.row_start + info.rows
+            expect = row_start + rows
         if expect != self.num_rows:
             raise ValueError(
-                f"engram cp2 {label}: host shards cover {expect} of {self.num_rows} rows"
+                f"engram cp2 {label}: shards cover {expect} of {self.num_rows} rows"
             )
-        padded = 1 << max(0, (len(shards) - 1).bit_length())
+        padded = 1 << max(0, (len(sources) - 1).bit_length())
         code_bytes = cp2_code_bytes(self.dim)
         int64_max = torch.iinfo(torch.int64).max
         starts, code_bias, scale_bias = [], [], []
-        for info, base in shards:
-            starts.append(info.row_start)
-            code_bias.append(base - info.row_start * code_bytes)
-            scale_bias.append(base + info.rows * code_bytes - info.row_start * 2)
-        starts += [int64_max] * (padded - len(shards))
-        code_bias += [0] * (padded - len(shards))
-        scale_bias += [0] * (padded - len(shards))
+        for row_start, rows, base in sources:
+            starts.append(row_start)
+            code_bias.append(base - row_start * code_bytes)
+            scale_bias.append(base + rows * code_bytes - row_start * 2)
+        starts += [int64_max] * (padded - len(sources))
+        code_bias += [0] * (padded - len(sources))
+        scale_bias += [0] * (padded - len(sources))
         device = self.tlut.device
         self.code_bias = torch.tensor(code_bias, dtype=torch.int64, device=device)
         self.scale_bias = torch.tensor(scale_bias, dtype=torch.int64, device=device)
         self.starts = torch.tensor(starts, dtype=torch.int64, device=device)
-        logger.info("engram cp2 reader %s: %d shards over NVLink", label, len(shards))
 
     def lookup(self, indices: torch.Tensor) -> torch.Tensor:
         flat = indices.reshape(-1, indices.shape[-1])
