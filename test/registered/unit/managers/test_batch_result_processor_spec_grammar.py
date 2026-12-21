@@ -312,6 +312,7 @@ class TestDisaggHandoffGrammar(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[req],
             req_pool_indices=torch.tensor([0]),
+            req_pool_indices_cpu=torch.tensor([0]),
             tree_cache=None,
             device="cpu",
             spec_algorithm=SpeculativeAlgorithm.NONE,
