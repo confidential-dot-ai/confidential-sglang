@@ -3,8 +3,8 @@ tables replaced by 2-bit CP (trellis) tables.
 
     pack_engram_cp2.py --base DIR --cp2 DIR --out DIR
 
-Every base file is kept byte for byte (hard-linked when on the same mount, else
-copied) except:
+Every base file, subdirectories included, is kept byte for byte (hard-linked
+when on the same mount, else copied) except:
 
 - the Engram shards, rewritten without `layers.{L}.engram.embed.{weight,scale}`;
   the other Engram tensors (q_weight, k_weight, wkv.*) stay in them;
@@ -12,8 +12,8 @@ copied) except:
 - config.json, with quantization_config.engram_embed_quant = "cp2".
 
 The CP2 files (cp2_index.json, cp2_tlut.safetensors, the shards cp2_index.json
-names, and cp2_config.json / cp2_stats.json / cp2.py / README.md when present) are
-added beside them. The weight index does not list the CP2 shards: the weight
+names, and cp2_config.json / cp2_stats.json / cp2.py when present) are added beside
+them. The weight index does not list the CP2 shards: the weight
 loader skips them, and SGLang's Engram layer reads them through cp2_index.json
 (python/sglang/srt/layers/engram_cp2.py).
 """
@@ -28,7 +28,7 @@ INDEX = "model.safetensors.index.json"
 CONFIG = "config.json"
 CP2_FORMAT = "cp2-hyb-L16-K2-V2-Q9-tailbiting"
 CP2_REQUIRED = ("cp2_index.json", "cp2_tlut.safetensors")
-CP2_OPTIONAL = ("cp2_config.json", "cp2_stats.json", "cp2.py", "README.md")
+CP2_OPTIONAL = ("cp2_config.json", "cp2_stats.json", "cp2.py")
 TABLE_SUFFIXES = (".engram.embed.weight", ".engram.embed.scale")
 
 
@@ -70,8 +70,9 @@ def cp2_files(cp2_index: dict, cp2_dir: Path) -> list[str]:
     return names
 
 
-def place(src: Path, dst: Path) -> None:
+def place(src, dst) -> None:
     """Hard link src to dst when possible, else copy it."""
+    src, dst = Path(src), Path(dst)
     if dst.exists():
         if dst.stat().st_size == src.stat().st_size:
             return
@@ -143,7 +144,9 @@ def pack(base: Path, cp2_dir: Path, out: Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
 
     for src in sorted(base.iterdir()):
-        if src.is_file() and src.name not in (CONFIG, INDEX, *rewritten):
+        if src.is_dir():
+            shutil.copytree(src, out / src.name, copy_function=place, dirs_exist_ok=True)
+        elif src.name not in (CONFIG, INDEX, *rewritten):
             place(src, out / src.name)
     dropped = 0
     for name in rewritten:

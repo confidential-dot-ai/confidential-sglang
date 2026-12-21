@@ -70,6 +70,9 @@ def write_base(base: Path) -> None:
         "quantization_config": {"quant_method": "fp8"},
     }))
     (base / "tokenizer.json").write_text("{}")
+    (base / "README.md").write_text("base card")
+    (base / "encoding").mkdir()
+    (base / "encoding" / "encoding_dsv4.py").write_text("# chat encoding")
 
 
 def write_cp2(cp2: Path, rows: int = ROWS) -> None:
@@ -81,6 +84,7 @@ def write_cp2(cp2: Path, rows: int = ROWS) -> None:
         (cp2 / s["file"]).write_bytes(b"codes")
     (cp2 / "cp2_tlut.safetensors").write_bytes(b"tlut")
     (cp2 / "cp2_stats.json").write_text("{}")
+    (cp2 / "README.md").write_text("cp2 card")
     (cp2 / "cp2_index.json").write_text(json.dumps({
         "format": pack_engram_cp2.CP2_FORMAT,
         "tlut": "cp2_tlut.safetensors",
@@ -113,7 +117,10 @@ class TestPackEngramCp2(unittest.TestCase):
         meta, tensors = read_safetensors(self.out / "model-2.safetensors")
         self.assertEqual(meta, {"format": "pt"})
         self.assertEqual(tensors, {"layers.1.engram.q_weight": Q_WEIGHT})
-        for name in ("model-1.safetensors", "tokenizer.json"):
+        # The base's subdirectories come along, and its model card is not replaced.
+        self.assertEqual((self.out / "README.md").read_text(), "base card")
+        self.assertEqual((self.out / "encoding" / "encoding_dsv4.py").read_text(), "# chat encoding")
+        for name in ("model-1.safetensors", "tokenizer.json", "encoding/encoding_dsv4.py"):
             self.assertEqual(os.stat(self.out / name).st_ino, os.stat(self.base / name).st_ino)
         for name in ("cp2_index.json", "cp2_tlut.safetensors", "cp2_stats.json",
                      "engram-cp2-L1-00-of-02.safetensors",
