@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -9,10 +11,15 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "confidential/helpers/wait_for_model.py"
+SPEC = importlib.util.spec_from_file_location("wait_for_model_prefetch", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+wfm = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(wfm)
 REVISION = "9e165c30e2704aec5d9d593cce3eebd58bbef1cb"
 REPOSITORY = "deepseek-ai/DeepSeek-V4-Flash-0731"
 ROOT_HASH = "a" * 64
@@ -562,6 +569,68 @@ class ModelMountGateTests(unittest.TestCase):
         digests = self.create_model()
         result = self.run_gate(digests, extra_args=("--expected-verity-root", ROOT_HASH.upper()))
         self.assertEqual(2, result.returncode)
+
+
+class PrefetchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name)
+        self.addCleanup(setattr, wfm, "PREFETCH_RANGE_BYTES", wfm.PREFETCH_RANGE_BYTES)
+        wfm.PREFETCH_RANGE_BYTES = 1024
+
+    def model(self, sizes: dict[str, int]) -> dict[str, tuple[str, int]]:
+        for name, size in sizes.items():
+            (self.path / name).write_bytes(b"w" * size)
+        return {name: ("0" * 64, size) for name, size in sizes.items()}
+
+    def test_a_large_file_is_read_in_ranges_by_every_thread(self) -> None:
+        inventory = self.model({"big.safetensors": 8 * 1024 + 100, "small.json": 10})
+        calls = []
+        # Every thread must take a range before any finishes: one thread cannot read the whole file.
+        barrier = threading.Barrier(4, timeout=5)
+        read = wfm.prefetch_range
+
+        def recording(path, name, offset, length):
+            calls.append((name, offset, length, threading.get_ident()))
+            if len(calls) <= 4:
+                barrier.wait()
+            read(path, name, offset, length)
+
+        with mock.patch.object(wfm, "prefetch_range", recording):
+            result = wfm.prefetch_files(self.path, inventory, 4)
+        self.assertEqual({"files": 2, "size_bytes": 8 * 1024 + 110}, {k: result[k] for k in ("files", "size_bytes")})
+        big = sorted((offset, length) for name, offset, length, _thread in calls if name == "big.safetensors")
+        self.assertEqual([(offset, 1024) for offset in range(0, 8 * 1024, 1024)] + [(8 * 1024, 100)], big)
+        self.assertEqual([("small.json", 0, 10)], [call[:3] for call in calls if call[0] == "small.json"])
+        self.assertEqual(4, len({thread for name, _o, _l, thread in calls if name == "big.safetensors"}))
+
+    def test_a_range_reads_exactly_its_bytes(self) -> None:
+        self.model({"weights": 5000})
+        offsets = []
+        real = os.preadv
+
+        def preadv(descriptor, buffers, offset):
+            offsets.append((offset, len(buffers[0])))
+            return real(descriptor, buffers, offset)
+
+        with mock.patch.object(wfm, "HASH_BLOCK_BYTES", 600), mock.patch.object(wfm.os, "preadv", preadv):
+            wfm.prefetch_range(self.path, "weights", 1024, 1024)
+        self.assertEqual([(1024, 600), (1624, 424)], offsets)
+
+    def test_a_read_error_inside_a_file_fails_closed_with_its_name(self) -> None:
+        inventory = self.model({"big.safetensors": 4 * 1024, "small.json": 10})
+        real = os.preadv
+
+        def preadv(descriptor, buffers, offset):
+            if offset == 2 * 1024:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real(descriptor, buffers, offset)
+
+        with mock.patch.object(wfm.os, "preadv", preadv):
+            with self.assertRaises(wfm.ModelMountError) as raised:
+                wfm.prefetch_files(self.path, inventory, 2)
+        self.assertEqual(("io", "big.safetensors"), (raised.exception.error_class, raised.exception.details["file"]))
 
 
 if __name__ == "__main__":
