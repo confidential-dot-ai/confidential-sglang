@@ -18,9 +18,9 @@ IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 SOURCE_HASHES = {
     "srt/multimodal/media_io.py": "6b888e43bf3731bd1c8f8c9b008098e7ff2a0db03420072abff1e7186a72b1c8",
     "srt/utils/video_decoder.py": "93f805f0e34501cfd2f29e1b8a7a2213adb35ca3358794ef84c661df65876519",
-    "srt/multimodal/cache/identity.py": "2210bf5df04cbd2763a795cc676c2d30e13ff3652591d5845fbbce1f1f662d93",
+    "srt/multimodal/cache/identity.py": "52f280a541545e3e4faa063d0c2970313fb97f45addab2893a2c6e9ef8ce6d81",
     "srt/multimodal/processors/mimo_v2.py":
-        "bb961f922ceca55cbc8d9c9b311dc393fbc7d33ca1865ea483720479af5fb544",
+        "e2b076188663031d69c1f320a1dce3884bd355061f8921f10bd36bb94655175c",
     "srt/multimodal/processors/mimo_audio.py":
         "a5b82934dd6d1e37aae71c85d533107cdd05bd6a4dd8486bf483bcbc4a86b281",
     "srt/multimodal/processors/moss_vl.py":
@@ -256,8 +256,8 @@ def _resolve_image(image):
 ''',
     },
     "srt/multimodal/cache/identity.py": {
-        "_read_media_bytes": '''\
-def _read_media_bytes(media: str | bytes) -> bytes:
+        "read_media_bytes": '''\
+def read_media_bytes(media: str | bytes) -> bytes:
     from sglang.srt.multimodal.media_io import inline_media_bytes
 
     return inline_media_bytes(media)

@@ -461,3 +461,22 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   torchcodec lazily inside `_make_video_decoder` (#59526); the inline-container
   edits still apply once. Pin moved to `3405dc17…cb6`; other media files
   unchanged.
+
+## Upstream merge to 9900208af4 (2026-12-21)
+
+- `harden_dist.py`: `bootstrap.py` keeps the oneCCL Arc all-reduce path off
+  under the XPU monokernels (#49165); `engine.py` sets
+  `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0` on XPU (#58110) and bumps the FlashInfer
+  version check to 0.7.8 (#58892); `decode.py` re-bootstraps a retracted PD
+  request under a fresh room derived from (room, rid) and settles pending
+  results before retraction (#59736); it keeps
+  the fork's CED tail path. No new listener; the text edits still apply once.
+  Pins moved for bootstrap `e28be8e8…7319`, engine `1c0bd410…f4b6` and decode
+  `56f965e9…c1d2`; network, disagg_service and conn unchanged.
+- `harden_http.py`: pinned files unchanged.
+- `harden_media.py`: `cache/identity.py` renames `_read_media_bytes` to the
+  public `read_media_bytes` (now also used by `media_artifacts/base.py`) and
+  adds BLAKE3 batch-only identities; the definition replacement follows the new
+  name, so every caller gets the inline-only loader. `mimo_v2.py` moves video
+  validation into `_validate_video_input` (no I/O change). Pins moved for
+  identity and mimo_v2; other media files unchanged.

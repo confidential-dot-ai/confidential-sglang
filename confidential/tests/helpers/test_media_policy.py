@@ -33,7 +33,7 @@ COMMON = "srt/multimodal/media_io.py"
 LOADERS = {
     COMMON: ("load_image", "get_image_bytes", "_normalize_video_input", "get_video_bytes",
              "load_audio", "download_remote_media", "get_mm_http_session"),
-    "srt/multimodal/cache/identity.py": ("_read_media_bytes",),
+    "srt/multimodal/cache/identity.py": ("read_media_bytes",),
     "srt/multimodal/processors/mimo_v2.py": ("MiMoProcessor.has_audio_track", "MiMoProcessor.fetch_image"),
     "srt/multimodal/processors/mimo_audio.py": ("MiMoAudioPipeline.preprocess_audio",),
     "srt/multimodal/processors/moss_vl.py": ("MossVLImageProcessor._normalize_video_string",),
