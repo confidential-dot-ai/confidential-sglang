@@ -814,6 +814,10 @@ name; the DSV4.1 launcher watches its marker path):
   CP2 checkpoint instead of failing on a missing fp8 table.
 - `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan with `--engram-cp2`; the
   worker commands are the 1214 plan's, only the Engram env differs.
+  The prefills map each other's shards while loading, so the pair must start its
+  workers together (sglang-pair `parallelStart: true`); with the default one-by-one
+  start the first prefill waits for the second until the startup timeout (seen on
+  4x B300, 2026-12-21).
 - Tests: `test_engram_cp2_export.py` (a host maps its tables only once it serves;
   shard addresses; a CP2 checkpoint builds no fp8 tables in any role, refuses CPU
   staging), `test_engram_table_format.py`, `test_launch.py`,
