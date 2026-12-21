@@ -31,6 +31,7 @@ PROGRESS_STEP = 0.1
 # file once, in parallel, so the server's loader (a few threads) reads from the
 # guest page cache instead of the dm-verity disk.
 PREFETCH_THREADS = 16
+PREFETCH_RANGE_BYTES = 256 * 1024 * 1024
 
 
 class ModelMountError(ValueError):
@@ -273,25 +274,40 @@ def verify_every_file(path: Path, metadata_name: str, inventory: dict[str, tuple
     return {"files": len(inventory), "size_bytes": total, "duration_ms": int((time.monotonic() - started) * 1000)}
 
 
-def prefetch_file(path: Path, name: str) -> None:
+def prefetch_range(path: Path, name: str, offset: int, length: int) -> None:
+    """Read one range of a model file and discard the bytes."""
     buffer = bytearray(HASH_BLOCK_BYTES)
     try:
-        with (path / name).open("rb", buffering=0) as stream:
-            while stream.readinto(buffer):
-                pass
+        descriptor = os.open(path / name, os.O_RDONLY)
+        try:
+            end = offset + length
+            while offset < end:
+                view = memoryview(buffer)[:min(len(buffer), end - offset)]
+                count = os.preadv(descriptor, [view], offset)
+                if not count:
+                    return
+                offset += count
+        finally:
+            os.close(descriptor)
     except OSError as error:
         # On a dm-verity volume, a block that fails its hash reads as EIO.
         raise ModelMountError(f"the model file could not be read: {name} ({error.strerror})", "io", file=name) from error
 
 
 def prefetch_files(path: Path, inventory: dict[str, tuple[str, int]], threads: int) -> dict[str, int]:
-    """Read every manifest file once and discard the bytes, to fill the page cache."""
+    """Read every manifest file once and discard the bytes, to fill the page cache.
+
+    The files are cut into PREFETCH_RANGE_BYTES ranges in one queue, so every
+    thread keeps reading until the last range, also inside the largest files.
+    """
     total = sum(size for _digest, size in inventory.values())
     print(f"model-mount: reading {len(inventory)} files, {total} bytes, with {threads} threads", file=sys.stderr)
     started = time.monotonic()
+    ranges = [(name, offset, min(PREFETCH_RANGE_BYTES, size - offset))
+              for name, (_digest, size) in sorted(inventory.items(), key=lambda item: item[1][1], reverse=True)
+              for offset in range(0, size, PREFETCH_RANGE_BYTES)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
-        order = sorted(inventory, key=lambda name: inventory[name][1], reverse=True)
-        futures = [pool.submit(prefetch_file, path, name) for name in order]
+        futures = [pool.submit(prefetch_range, path, *item) for item in ranges]
         try:
             for future in concurrent.futures.as_completed(futures):
                 future.result()
