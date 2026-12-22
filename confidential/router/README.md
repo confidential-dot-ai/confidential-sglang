@@ -159,5 +159,6 @@ chose. The API server stays outside the trust boundary.
 Discovery therefore registers a pod only if its `podIP` is an IP address that
 a pod can have: not unspecified, loopback, link-local, multicast or broadcast,
 and not an address of the API server. When the server URL names a host,
-discovery resolves it each time a pod watch starts and pauses until it
-resolves.
+discovery resolves it once, pausing until it resolves, and the client connects
+only to the first address it resolved to. A change of the API server address
+takes effect when the router restarts.

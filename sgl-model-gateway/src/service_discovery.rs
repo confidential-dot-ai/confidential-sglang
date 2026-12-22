@@ -405,11 +405,17 @@ async fn api_server_addresses(cluster_url: &http::Uri) -> anyhow::Result<Vec<IpA
         return Ok(vec![ip.to_canonical()]);
     }
     let port = cluster_url.port_u16().unwrap_or(443);
-    let addresses: Vec<IpAddr> = tokio::net::lookup_host((host, port))
+    let addresses = tokio::net::lookup_host((host, port))
         .await
-        .with_context(|| format!("cannot resolve the API server host {host}"))?
-        .map(|address| address.ip().to_canonical())
-        .collect();
+        .with_context(|| format!("cannot resolve the API server host {host}"))?;
+    resolved_addresses(host, addresses.map(|address| address.ip()))
+}
+
+fn resolved_addresses(
+    host: &str,
+    addresses: impl Iterator<Item = IpAddr>,
+) -> anyhow::Result<Vec<IpAddr>> {
+    let addresses: Vec<IpAddr> = addresses.map(|ip| ip.to_canonical()).collect();
     anyhow::ensure!(
         !addresses.is_empty(),
         "the API server host {host} resolves to no address"
@@ -417,17 +423,33 @@ async fn api_server_addresses(cluster_url: &http::Uri) -> anyhow::Result<Vec<IpA
     Ok(addresses)
 }
 
-/// The API server addresses for one watcher run, or None after waiting
-/// `retry` when they cannot be resolved: discovery does not watch without them.
-async fn resolve_api_server(cluster_url: &http::Uri, retry: Duration) -> Option<Arc<Vec<IpAddr>>> {
-    match api_server_addresses(cluster_url).await {
-        Ok(addresses) => Some(Arc::new(addresses)),
-        Err(err) => {
-            error!("Service discovery paused: {err:#}");
-            time::sleep(retry).await;
-            None
+/// `cluster_url` with its host replaced by `ip`.
+fn pinned_url(cluster_url: &http::Uri, ip: IpAddr) -> anyhow::Result<http::Uri> {
+    let port = cluster_url.port_u16().unwrap_or(443);
+    let mut parts = cluster_url.clone().into_parts();
+    parts.authority = Some(SocketAddr::new(ip, port).to_string().parse()?);
+    Ok(http::Uri::from_parts(parts)?)
+}
+
+/// `config` pinned to one address of its API server, and all the addresses
+/// its host resolves to. The client dials only the pinned address, so the
+/// addresses hold for the life of discovery. Waits `retry` between attempts
+/// until the host resolves.
+async fn pin_api_server(
+    mut config: kube::Config,
+    retry: Duration,
+) -> anyhow::Result<(kube::Config, Vec<IpAddr>)> {
+    let addresses = loop {
+        match api_server_addresses(&config.cluster_url).await {
+            Ok(addresses) => break addresses,
+            Err(err) => {
+                error!("Service discovery paused: {err:#}");
+                time::sleep(retry).await;
+            }
         }
-    }
+    };
+    config.cluster_url = pinned_url(&config.cluster_url, addresses[0])?;
+    Ok((config, addresses))
 }
 
 /// The pod's discovery info, or None when `PodInfo::from_pod` refuses it or,
@@ -477,8 +499,6 @@ pub async fn start_service_discovery(
     crate::app_context::install_crypto_provider();
 
     let client_config = KubeApiConnection::from_env()?.client_config()?;
-    let api_server = client_config.cluster_url.clone();
-    let client = Client::try_from(client_config)?;
 
     // Log the appropriate selectors based on mode
     if config.pd_mode {
@@ -529,6 +549,18 @@ pub async fn start_service_discovery(
     }
 
     let handle = task::spawn(async move {
+        let (client, api_server_addresses) =
+            match pin_api_server(client_config, config.check_interval)
+                .await
+                .and_then(|(client_config, addresses)| {
+                    Ok((Client::try_from(client_config)?, Arc::new(addresses)))
+                }) {
+                Ok(pinned) => pinned,
+                Err(err) => {
+                    error!("Service discovery stopped: {err:#}");
+                    return;
+                }
+            };
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
 
         let pods: Api<Pod> = if let Some(namespace) = &config.namespace {
@@ -550,12 +582,12 @@ pub async fn start_service_discovery(
             {
                 let router_config = config_arc.clone();
                 let router_pods = pods.clone();
-                let router_api_server = api_server.clone();
+                let router_api_server_addresses = Arc::clone(&api_server_addresses);
                 tokio::spawn(async move {
                     start_router_discovery(
                         router_config,
                         router_pods,
-                        router_api_server,
+                        router_api_server_addresses,
                         cluster_state,
                         mesh_port,
                     )
@@ -574,11 +606,6 @@ pub async fn start_service_discovery(
         const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 
         loop {
-            let Some(api_server_addresses) =
-                resolve_api_server(&api_server, config_arc.check_interval).await
-            else {
-                continue;
-            };
             let watcher_config = Config::default();
             let watcher_stream = watcher(pods.clone(), watcher_config).applied_objects();
 
@@ -605,13 +632,14 @@ pub async fn start_service_discovery(
             let tracked_pods_clone2 = Arc::clone(&tracked_pods_clone);
             let app_context_clone = Arc::clone(&app_context);
             let config_clone2 = Arc::clone(&config_arc);
+            let api_server_addresses_clone = Arc::clone(&api_server_addresses);
 
             match filtered_stream
                 .try_for_each(move |pod| {
                     let tracked_pods_inner = Arc::clone(&tracked_pods_clone2);
                     let app_context_inner = Arc::clone(&app_context_clone);
                     let config_inner = Arc::clone(&config_clone2);
-                    let api_server_addresses = Arc::clone(&api_server_addresses);
+                    let api_server_addresses = Arc::clone(&api_server_addresses_clone);
 
                     async move {
                         let pod_info = discovered_pod(&pod, &config_inner, &api_server_addresses);
@@ -887,7 +915,7 @@ async fn handle_pod_deletion(
 async fn start_router_discovery(
     config: Arc<ServiceDiscoveryConfig>,
     pods: Api<Pod>,
-    api_server: http::Uri,
+    api_server_addresses: Arc<Vec<IpAddr>>,
     cluster_state: ClusterState,
     default_mesh_port: u16,
 ) {
@@ -897,11 +925,6 @@ async fn start_router_discovery(
     const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 
     loop {
-        let Some(api_server_addresses) =
-            resolve_api_server(&api_server, config.check_interval).await
-        else {
-            continue;
-        };
         let watcher_config = Config::default();
         let watcher_stream = watcher(pods.clone(), watcher_config).applied_objects();
 
@@ -927,12 +950,13 @@ async fn start_router_discovery(
 
         let config_clone2 = Arc::clone(&config);
         let cluster_state_clone2 = cluster_state.clone();
+        let api_server_addresses_clone = Arc::clone(&api_server_addresses);
 
         match filtered_stream
             .try_for_each(move |pod| {
                 let config_inner = Arc::clone(&config_clone2);
                 let cluster_state_inner = cluster_state_clone2.clone();
-                let api_server_addresses = Arc::clone(&api_server_addresses);
+                let api_server_addresses = Arc::clone(&api_server_addresses_clone);
 
                 async move {
                     let pod_info = discovered_pod(&pod, &config_inner, &api_server_addresses);
@@ -1967,6 +1991,59 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
             .unwrap();
         assert!(!addresses.is_empty());
         assert!(addresses.iter().all(IpAddr::is_loopback), "{addresses:?}");
+    }
+
+    #[tokio::test]
+    async fn test_api_server_addresses_without_an_address_are_refused() {
+        assert!(api_server_addresses(&"/api".parse().unwrap())
+            .await
+            .is_err());
+        assert!(resolved_addresses("kubernetes-api", std::iter::empty()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_pin_api_server_dials_a_refused_address() {
+        for (url, want_port, want_path) in [
+            ("https://localhost:6443/base", 6443, "/base"),
+            ("https://10.43.0.1", 443, "/"),
+            ("https://[fd00::1]:6443/base", 6443, "/base"),
+        ] {
+            let mut config = kube::Config::new(url.parse().unwrap());
+            config.tls_server_name = Some("kubernetes.default.svc".to_string());
+            let (pinned, addresses) = pin_api_server(config, Duration::ZERO).await.unwrap();
+
+            let url_ip = pinned.cluster_url.host().unwrap().trim_matches(['[', ']']);
+            let ip: IpAddr = url_ip.parse().unwrap();
+            assert!(addresses.contains(&ip), "{url}: {ip} not in {addresses:?}");
+            assert_eq!(pinned.cluster_url.port_u16(), Some(want_port), "{url}");
+            assert_eq!(pinned.cluster_url.path(), want_path, "{url}");
+            assert_eq!(
+                pinned.tls_server_name.as_deref(),
+                Some("kubernetes.default.svc")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pin_api_server_waits_until_the_host_resolves() {
+        let config = kube::Config::new("/api".parse().unwrap());
+        let pinned = time::timeout(
+            Duration::from_millis(500),
+            pin_api_server(config, Duration::from_millis(10)),
+        )
+        .await;
+        assert!(
+            pinned.is_err(),
+            "discovery started without the API server addresses"
+        );
+    }
+
+    #[test]
+    fn test_watchers_take_pods_through_discovered_pod() {
+        let source = include_str!("service_discovery.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("PodInfo::from_pod(").count(), 1);
+        assert_eq!(code.matches("discovered_pod(&pod, ").count(), 2);
     }
 
     #[test]
