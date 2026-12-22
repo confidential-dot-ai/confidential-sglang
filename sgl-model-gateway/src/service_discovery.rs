@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -91,7 +92,7 @@ pub enum PodType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PodInfo {
     pub name: String,
-    pub ip: String,
+    pub ip: IpAddr,
     pub status: String,
     pub is_ready: bool,
     pub pod_type: Option<PodType>,
@@ -158,7 +159,7 @@ impl PodInfo {
     pub fn from_pod(pod: &Pod, config: Option<&ServiceDiscoveryConfig>) -> Option<Self> {
         let name = pod.metadata.name.clone()?;
         let status = pod.status.clone()?;
-        let pod_ip = status.pod_ip?;
+        let ip = pod_address(&name, &status.pod_ip?)?;
 
         let is_ready = if let Some(conditions) = &status.conditions {
             conditions
@@ -254,7 +255,7 @@ impl PodInfo {
 
         Some(PodInfo {
             name,
-            ip: pod_ip,
+            ip,
             status: pod_status,
             is_ready,
             pod_type,
@@ -271,7 +272,12 @@ impl PodInfo {
 
     pub fn worker_url(&self, port: u16) -> String {
         // Default to http:// prefix; workflow will detect actual protocol (HTTP vs gRPC)
-        format!("http://{}:{}", self.ip, port)
+        format!("http://{}", SocketAddr::new(self.ip, port))
+    }
+
+    /// The router mesh address of a router pod.
+    pub fn mesh_address(&self, default_port: u16) -> String {
+        SocketAddr::new(self.ip, self.mesh_port.unwrap_or(default_port)).to_string()
     }
 
     /// The workers this pod serves. A pair pod (PD mode, pair_ports) serves a
@@ -312,6 +318,37 @@ impl PodInfo {
             labels: HashMap::new(),
         }]
     }
+}
+
+/// The address of a pod's `podIP`, or None (with a warning) when it is not an
+/// IP address or is one no pod can have: the control plane that reports it is
+/// not trusted, and the router sends worker requests to it.
+fn pod_address(name: &str, pod_ip: &str) -> Option<IpAddr> {
+    let Ok(ip) = pod_ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) else {
+        let shown: String = pod_ip.chars().take(64).collect();
+        warn!("Pod {name} refused: podIP {shown:?} is not an IP address");
+        return None;
+    };
+    let refused = match ip {
+        IpAddr::V4(ip) => {
+            ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_multicast()
+        }
+    };
+    if refused {
+        warn!("Pod {name} refused: podIP {ip} cannot be a pod address");
+        return None;
+    }
+    Some(ip)
 }
 
 /// The Kubernetes API server of service discovery and the files that
@@ -825,8 +862,7 @@ async fn start_router_discovery(
 
                     if let Some(pod_info) = pod_info {
                         if pod_info.is_router {
-                            let mesh_port = pod_info.mesh_port.unwrap_or(default_mesh_port);
-                            let node_address = format!("{}:{}", pod_info.ip, mesh_port);
+                            let node_address = pod_info.mesh_address(default_mesh_port);
 
                             if pod.metadata.deletion_timestamp.is_some() {
                                 // Pod is being deleted, mark node as Down
@@ -1340,7 +1376,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         );
         let pod_info = PodInfo::from_pod(&k8s_pod, None).unwrap();
         assert_eq!(pod_info.name, "test-pod");
-        assert_eq!(pod_info.ip, "10.0.0.1");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.1");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert!(pod_info.pod_type.is_none());
@@ -1354,7 +1390,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "prefill-pod");
-        assert_eq!(pod_info.ip, "10.0.0.1");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.1");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Prefill));
@@ -1368,7 +1404,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "decode-pod");
-        assert_eq!(pod_info.ip, "10.0.0.2");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.2");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Decode));
@@ -1383,7 +1419,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "regular-pod");
-        assert_eq!(pod_info.ip, "10.0.0.3");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.3");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Regular));
@@ -1397,7 +1433,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "unknown-pod");
-        assert_eq!(pod_info.ip, "10.0.0.4");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.4");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Regular));
@@ -1474,7 +1510,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
     fn test_pod_info_is_healthy() {
         let healthy_pod = PodInfo {
             name: "p1".into(),
-            ip: "1.1.1.1".into(),
+            ip: "1.1.1.1".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: None,
@@ -1487,7 +1523,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let not_ready_pod = PodInfo {
             name: "p2".into(),
-            ip: "1.1.1.2".into(),
+            ip: "1.1.1.2".parse().unwrap(),
             status: "Running".into(),
             is_ready: false,
             pod_type: None,
@@ -1500,7 +1536,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let not_running_pod = PodInfo {
             name: "p3".into(),
-            ip: "1.1.1.3".into(),
+            ip: "1.1.1.3".parse().unwrap(),
             status: "Pending".into(),
             is_ready: true,
             pod_type: None,
@@ -1516,7 +1552,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
     fn test_pod_info_equality_with_pod_type() {
         let pod1 = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1528,7 +1564,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod2 = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1540,7 +1576,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod3 = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
@@ -1560,7 +1596,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Pending".into(),
             is_ready: false,
             pod_type: None,
@@ -1589,7 +1625,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: None,
@@ -1750,13 +1786,106 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         assert!(tracked_pods.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn test_pod_ip_that_is_not_an_ip_address_refuses_the_pod() {
+        let long = "1".repeat(10_000);
+        for ip in [
+            "10.0.0.1:8080",
+            "10.0.0.1/v1",
+            "10.0.0.1#x",
+            "10.0.0.1?x",
+            "user@10.0.0.1",
+            "worker.example",
+            "[fd00::1]",
+            "[fd00::1]:8080",
+            "fe80::1%eth0",
+            "010.0.0.1",
+            " 10.0.0.1",
+            "",
+            long.as_str(),
+        ] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            assert!(PodInfo::from_pod(&pod, None).is_none(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn test_pod_ip_that_cannot_be_a_pod_refuses_the_pod() {
+        for ip in [
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            assert!(PodInfo::from_pod(&pod, None).is_none(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn test_worker_urls_bracket_ipv6_pod_addresses() {
+        for (ip, url) in [
+            ("10.0.0.1", "http://10.0.0.1:8080"),
+            ("fd00::7", "http://[fd00::7]:8080"),
+        ] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            let workers = PodInfo::from_pod(&pod, None).unwrap().workers(8080, false);
+            assert_eq!(workers.len(), 1);
+            assert_eq!(workers[0].url, url);
+        }
+
+        let pod = create_pair_k8s_pod(
+            "pair-a",
+            "fd00::7",
+            &[
+                (PD_PREFILL_PORT_ANNOTATION, "8041"),
+                (PD_DECODE_PORT_ANNOTATION, "8043"),
+            ],
+        );
+        let workers = PodInfo::from_pod(&pod, Some(&create_pair_config()))
+            .unwrap()
+            .workers(8080, true);
+        let urls: Vec<&str> = workers.iter().map(|worker| worker.url.as_str()).collect();
+        assert_eq!(urls, ["http://[fd00::7]:8041", "http://[fd00::7]:8043"]);
+    }
+
+    #[test]
+    fn test_mesh_address_brackets_ipv6_router_addresses() {
+        let mut config = ServiceDiscoveryConfig::default();
+        config.router_selector = HashMap::from([("app".to_string(), "regular-worker".to_string())]);
+        for (ip, port, want) in [
+            ("10.0.0.9", None, "10.0.0.9:39527"),
+            ("fd00::9", None, "[fd00::9]:39527"),
+            ("fd00::9", Some("40000"), "[fd00::9]:40000"),
+        ] {
+            let mut pod = create_regular_k8s_pod("router-0", ip);
+            if let Some(port) = port {
+                pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
+                    config.router_mesh_port_annotation.clone(),
+                    port.to_string(),
+                )]));
+            }
+            let pod_info = PodInfo::from_pod(&pod, Some(&config)).unwrap();
+            assert!(pod_info.is_router);
+            assert_eq!(pod_info.mesh_address(39527), want);
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_pd_pod_event_prefill_pod() {
         let app_context = create_test_app_context().await;
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "prefill-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1790,7 +1919,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "decode-pod".into(),
-            ip: "1.2.3.5".into(),
+            ip: "1.2.3.5".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
@@ -1824,7 +1953,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "test-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1861,7 +1990,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "untracked-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
@@ -1893,7 +2022,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "regular-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Regular),
@@ -1928,7 +2057,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "prefill-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1962,7 +2091,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "decode-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
