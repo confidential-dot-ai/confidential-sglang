@@ -32,6 +32,7 @@ class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
     admit_state = None
+    session = None
 
     def __init__(
         self,
