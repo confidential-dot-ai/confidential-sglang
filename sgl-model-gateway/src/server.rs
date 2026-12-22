@@ -1134,10 +1134,7 @@ pub fn build_app(
 /// connection carries the whole gateway, so the advertised
 /// SETTINGS_MAX_CONCURRENT_STREAMS caps cluster-wide request concurrency; both
 /// bind paths route through here so the cap can only be set in one place.
-fn apply_http2_limits<A: axum_server::Address, T>(
-    server: &mut axum_server::Server<A, T>,
-    max_concurrent_streams: u32,
-) {
+fn apply_http2_limits<A: axum_server::Address, T>(server: &mut axum_server::Server<A, T>, max_concurrent_streams: u32) {
     server
         .http_builder()
         .http2()
@@ -1793,6 +1790,7 @@ mod image_admission_tests {
     }
 }
 
+
 #[cfg(test)]
 mod http2_limit_tests {
     use std::{
@@ -1881,10 +1879,7 @@ mod http2_limit_tests {
         })
         .await;
         serve.abort();
-        assert!(
-            joined.is_ok(),
-            "the h2 client interaction did not finish within 10s"
-        );
+        assert!(joined.is_ok(), "the h2 client interaction did not finish within 10s");
 
         let observed = peak.load(Ordering::SeqCst);
         // The cap is the upper bound and is what regresses if the helper stops

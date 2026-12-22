@@ -2369,28 +2369,20 @@ mod upstream_cancel_tests {
         take_request_arrivals(idle_port);
 
         for stream in [false, true, false, true] {
-            let resp =
-                tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(send(stream)))
-                    .await
-                    .unwrap_or_else(|_| panic!("stream={stream}: timed out"))
-                    .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(send(stream)))
+                .await
+                .unwrap_or_else(|_| panic!("stream={stream}: timed out"))
+                .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "stream={stream}");
             let _ = resp.into_body().collect().await;
         }
-        assert_eq!(
-            take_request_arrivals(idle_port).len(),
-            4,
-            "every request ends on the idle prefill"
-        );
+        assert_eq!(take_request_arrivals(idle_port).len(), 4, "every request ends on the idle prefill");
         assert!(
             take_request_arrivals(busy_port).len() <= 4,
             "the busy prefill sees a request at most once"
         );
         let (_, busy_failures_after) = breaker_counts(&busy);
-        assert_eq!(
-            busy_failures_after, busy_failures_before,
-            "a 429 is not a worker fault"
-        );
+        assert_eq!(busy_failures_after, busy_failures_before, "a 429 is not a worker fault");
 
         clear_fail_status_code(busy_port);
         ctx.shutdown().await;
@@ -2454,23 +2446,12 @@ mod upstream_cancel_tests {
                 .await
                 .unwrap_or_else(|_| panic!("stream={stream}: timed out"))
                 .unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::TOO_MANY_REQUESTS,
-                "stream={stream}"
-            );
-            assert!(
-                resp.headers().contains_key("retry-after"),
-                "stream={stream}"
-            );
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
+            assert!(resp.headers().contains_key("retry-after"), "stream={stream}");
             let _ = resp.into_body().collect().await;
         }
         for port in ports {
-            assert_eq!(
-                take_request_arrivals(port).len(),
-                2,
-                "prefill {port}: one try per request"
-            );
+            assert_eq!(take_request_arrivals(port).len(), 2, "prefill {port}: one try per request");
             clear_fail_status_code(port);
         }
         ctx.shutdown().await;
@@ -3226,10 +3207,7 @@ mod upstream_cancel_tests {
                 0,
                 "stream={stream}: a 4xx is a client fault; the breaker must not record a failure"
             );
-            assert!(
-                worker.is_available(),
-                "stream={stream}: the worker must stay available"
-            );
+            assert!(worker.is_available(), "stream={stream}: the worker must stay available");
             clear_fail_status_code(worker_port);
             ctx.shutdown().await;
         }
@@ -3264,36 +3242,19 @@ mod upstream_cancel_tests {
                     .body(Body::from(serde_json::to_string(&payload).unwrap()))
                     .unwrap();
                 let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
                 assert_eq!(
-                    resp.status(),
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "stream={stream}"
-                );
-                assert_eq!(
-                    resp.headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok()),
+                    resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
                     Some("7"),
                     "stream={stream}"
                 );
                 let _ = resp.into_body().collect().await;
             }
 
-            assert_eq!(
-                take_request_arrivals(worker_port).len(),
-                5,
-                "stream={stream}: a 429 is not retried"
-            );
+            assert_eq!(take_request_arrivals(worker_port).len(), 5, "stream={stream}: a 429 is not retried");
             let (_s_post, f_post) = breaker_counts(&worker);
-            assert_eq!(
-                f_post - f_pre,
-                0,
-                "stream={stream}: a 429 is not a worker fault"
-            );
-            assert!(
-                worker.is_available(),
-                "stream={stream}: the worker must stay available"
-            );
+            assert_eq!(f_post - f_pre, 0, "stream={stream}: a 429 is not a worker fault");
+            assert!(worker.is_available(), "stream={stream}: the worker must stay available");
             clear_fail_status_code(worker_port);
             ctx.shutdown().await;
         }
@@ -3312,11 +3273,7 @@ mod upstream_cancel_tests {
                 for chat in [false, true] {
                     let (prefill_port, decode_port, router_port) = (port, port + 1, port - 16000);
                     port += 2;
-                    let failing_port = if failing == "prefill" {
-                        prefill_port
-                    } else {
-                        decode_port
-                    };
+                    let failing_port = if failing == "prefill" { prefill_port } else { decode_port };
                     set_fail_status_code(failing_port, 400);
                     let config = RouterConfig::builder()
                         .prefill_decode_mode(
@@ -3340,11 +3297,9 @@ mod upstream_cancel_tests {
                     } else {
                         decode_config.fail_rate = 1.0;
                     }
-                    let ctx = AppTestContext::new_with_config(
-                        config,
-                        vec![prefill_config, decode_config],
-                    )
-                    .await;
+                    let ctx =
+                        AppTestContext::new_with_config(config, vec![prefill_config, decode_config])
+                            .await;
                     let app = ctx.create_app().await;
                     let prefill = pin_worker(&ctx, &format!("http://127.0.0.1:{}", prefill_port));
                     let decode = pin_worker(&ctx, &format!("http://127.0.0.1:{}", decode_port));
@@ -3354,14 +3309,11 @@ mod upstream_cancel_tests {
                     let label = format!("failing={failing} stream={stream} chat={chat}");
                     for _ in 0..5 {
                         let (uri, payload) = if chat {
-                            (
-                                "/v1/chat/completions",
-                                json!({
-                                    "model": "mock-model",
-                                    "messages": [{"role": "user", "content": "x"}],
-                                    "stream": stream
-                                }),
-                            )
+                            ("/v1/chat/completions", json!({
+                                "model": "mock-model",
+                                "messages": [{"role": "user", "content": "x"}],
+                                "stream": stream
+                            }))
                         } else {
                             ("/generate", json!({ "text": "x", "stream": stream }))
                         };
@@ -3372,11 +3324,7 @@ mod upstream_cancel_tests {
                             .body(Body::from(serde_json::to_string(&payload).unwrap()))
                             .unwrap();
                         let resp = app.clone().oneshot(req).await.unwrap();
-                        assert!(
-                            resp.status().is_client_error(),
-                            "{label}: got {}",
-                            resp.status()
-                        );
+                        assert!(resp.status().is_client_error(), "{label}: got {}", resp.status());
                         let _ = resp.into_body().collect().await;
                     }
 
