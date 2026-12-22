@@ -204,6 +204,7 @@ fn test_stream_options_requires_stream_enabled() {
         stream: false,
         stream_options: Some(StreamOptions {
             include_usage: Some(true),
+            continuous_usage_stats: None,
         }),
         ..Default::default()
     };
@@ -222,6 +223,23 @@ fn test_stream_options_requires_stream_enabled() {
 }
 
 #[test]
+fn test_stream_options_keep_continuous_usage_stats() {
+    // The router forwards the re-serialized request to the workers.
+    let options = json!({"include_usage": true, "continuous_usage_stats": true});
+    let req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": true,
+        "stream_options": options,
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&req).unwrap()["stream_options"],
+        options
+    );
+}
+
+#[test]
 fn test_stream_options_valid_when_stream_enabled() {
     let req = ChatCompletionRequest {
         model: "test-model".to_string(),
@@ -232,6 +250,7 @@ fn test_stream_options_valid_when_stream_enabled() {
         stream: true,
         stream_options: Some(StreamOptions {
             include_usage: Some(true),
+            continuous_usage_stats: None,
         }),
         ..Default::default()
     };

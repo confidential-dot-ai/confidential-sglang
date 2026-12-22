@@ -228,6 +228,10 @@ pub struct JsonSchemaFormat {
 pub struct StreamOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
+    /// Usage in every chunk (SGLang, vLLM). The router re-serializes the
+    /// request, so a field missing here never reaches the worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_usage_stats: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
