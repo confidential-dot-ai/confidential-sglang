@@ -534,7 +534,11 @@ impl PDRouter {
         let shared_request = Arc::new(original_request.clone());
         // Prefills that refused this request with 429; a retry picks another.
         let refused: Arc<Mutex<Vec<String>>> = Arc::default();
-        let effective_model_id = if self.enable_igw { context.model_id } else { None };
+        let effective_model_id = if self.enable_igw {
+            context.model_id
+        } else {
+            None
+        };
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             {
@@ -1393,7 +1397,14 @@ impl PDRouter {
         refused_prefills: &[String],
     ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
         let prefill = self
-            .select_worker(request_text, model_id, headers, false, None, refused_prefills)
+            .select_worker(
+                request_text,
+                model_id,
+                headers,
+                false,
+                None,
+                refused_prefills,
+            )
             .await?;
         let decode = self
             .select_worker(request_text, model_id, headers, true, Some(&prefill), &[])
@@ -2523,7 +2534,10 @@ mod tests {
 
         let all = vec![a.clone(), b.clone(), down.clone()];
         assert_eq!(urls(without_refused(all.clone(), &[])).len(), 3);
-        assert_eq!(urls(without_refused(all, &["http://a".into()])), ["http://b"]);
+        assert_eq!(
+            urls(without_refused(all, &["http://a".into()])),
+            ["http://b"]
+        );
         // Nothing available is left: keep every candidate, so selection reports
         // the pool as it is.
         let tried = vec![a.clone(), down.clone()];
@@ -2533,20 +2547,28 @@ mod tests {
     #[tokio::test]
     async fn test_a_prefill_429_is_retried_only_while_an_available_prefill_has_not_refused() {
         let router = create_test_pd_router();
-        for (url, healthy) in [("http://a", true), ("http://b", true), ("http://down", false)] {
-            router.worker_registry.register(Arc::from(create_test_worker(
-                url.to_string(),
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                healthy,
-            )));
+        for (url, healthy) in [
+            ("http://a", true),
+            ("http://b", true),
+            ("http://down", false),
+        ] {
+            router
+                .worker_registry
+                .register(Arc::from(create_test_worker(
+                    url.to_string(),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    healthy,
+                )));
         }
-        router.worker_registry.register(Arc::from(create_test_worker(
-            "http://decode".to_string(),
-            WorkerType::Decode,
-            true,
-        )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
 
         assert!(router.has_unrefused_prefill(None, &["http://a".into()]));
         // The only prefill not tried yet is unavailable: return the 429.

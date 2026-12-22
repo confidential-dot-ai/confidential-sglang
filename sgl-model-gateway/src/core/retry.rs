@@ -168,14 +168,23 @@ mod tests {
     #[test]
     fn a_client_error_is_not_a_worker_fault() {
         for code in [400, 401, 403, 404, 413, 422, 429] {
-            assert!(!is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
+            assert!(
+                !is_worker_fault(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
         }
         assert!(!is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
         for code in [200, 201, 204] {
-            assert!(!is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
+            assert!(
+                !is_worker_fault(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
         }
         for code in [408, 500, 502, 503, 504] {
-            assert!(is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
+            assert!(
+                is_worker_fault(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
         }
     }
 
