@@ -153,8 +153,9 @@ def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
 
 
 def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
-    """The -cp2 plan runs the 1214 workers unchanged but for the Engram tables: each
-    prefill hosts its CP2 shard, decode reads both, and fp8 staging is off."""
+    """The -cp2 plan runs the 1214 workers but for the Engram tables (each prefill
+    hosts its CP2 shard, decode reads both, fp8 staging is off) and what the freed
+    host RAM buys: a 256 GiB HiCache host tier per prefill, and a 96 decode graph."""
     first, _ = built
     base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
     plan = json.loads((first / "dsv41-b300-4x-ced-1214-cp2.json").read_text())["plan"]
@@ -164,7 +165,18 @@ def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "1/2"},
         {"SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2"},
     ]
+    hicache = ["--enable-hierarchical-cache", "--hicache-size", "256", "--hicache-mem-layout",
+               "layer_first", "--hicache-io-backend", "direct", "--hicache-write-policy", "write_back"]
     assert len(plan["workers"]) == len(base["workers"]) == 3
     for worker, base_worker, role in zip(plan["workers"], base["workers"], roles):
-        assert worker["command"] == base_worker["command"]
         assert worker["env"] == {**base_worker["env"], **off, **role}
+    for worker, base_worker in zip(plan["workers"][:2], base["workers"][:2]):
+        command, n = worker["command"], len(hicache)
+        at = [i for i in range(len(command)) if command[i:i + n] == hicache]
+        assert len(at) == 1 and command[:at[0]] + command[at[0] + n:] == base_worker["command"]
+    decode, base_decode = plan["workers"][2]["command"], base["workers"][2]["command"]
+    assert len(decode) == len(base_decode)
+    changed = [(a, b) for a, b in zip(decode, base_decode) if a != b]
+    assert len(changed) == 1
+    graphs, base_graphs = (json.loads(x)["decode"]["bs"] for x in changed[0])
+    assert sorted(set(graphs) - set(base_graphs)) == [96] and set(base_graphs) < set(graphs)

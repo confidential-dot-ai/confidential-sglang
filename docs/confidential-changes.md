@@ -812,8 +812,11 @@ name; the DSV4.1 launcher watches its marker path):
   `engram_embed_quant` disagree, counts no Engram host RAM, and skips the host
   mapping probe. `hold_engram_cache.py` marks ready at once (`mode=none`) on a
   CP2 checkpoint instead of failing on a missing fp8 table.
-- `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan with `--engram-cp2`; the
-  worker commands are the 1214 plan's, only the Engram env differs.
+- `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan with `--engram-cp2`, plus
+  two settings the freed host RAM allows (the fp8 plan pinned ~203 GB for the Engram
+  holder and ~189 GiB for decode staging): `--prefill-hicache-size-gib 256`, a host
+  prefix tier per prefill sized for g1m-b300.4x (896 GiB), and 96 in
+  `--decode-graph-extra-bs`, so batches of 65-96 no longer pad to 128.
   The prefills map each other's shards while loading, so the pair must start its
   workers together (sglang-pair `parallelStart: true`); with the default one-by-one
   start the first prefill waits for the second until the startup timeout (seen on
