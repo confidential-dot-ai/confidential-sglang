@@ -188,7 +188,8 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
                                 ("debug_tensor_dump_output_folder", "/tmp/tensors"),
                                 ("debug_tensor_dump_input_file", "/tmp/input"),
                                 ("msprobe_dump_config", "/tmp/msprobe.json"),
-                                ("forward_hooks", [{"name": "synthetic"}]), ("spec_trace_dir", "/tmp/spec")):
+                                ("forward_hooks", [{"name": "synthetic"}]), ("spec_trace_dir", "/tmp/spec"),
+                               ("speculative_token_map_record", True)):
                 with self.subTest(variant=variant, name=name):
                     with self.assertRaisesRegex(RuntimeError, f"request data: remove {name}$"):
                         namespace["check"](SimpleNamespace(**{**defaults, name: value}))

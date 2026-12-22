@@ -480,3 +480,20 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   name, so every caller gets the inline-only loader. `mimo_v2.py` moves video
   validation into `_validate_video_input` (no I/O change). Pins moved for
   identity and mimo_v2; other media files unchanged.
+
+## Upstream merge to d939836d80 (2026-12-22)
+
+- `harden_dist.py`: `common/conn.py` adds the opt-in `prefill_start` decode
+  allocation policy (#50467) and its zero-prefix sends; `decode.py` follows its
+  helper; `engine.py` gains the token-map recorder and session
+  `attention_eviction`. No new listener; the edits still apply once. Pins moved
+  for engine `c4451074…44b4`, decode `1b2620e8…5a15` and conn `3d976344…d7fb`;
+  bootstrap, network and disagg_service unchanged.
+- `harden_http.py`: `http_server.py` parses JSON with `loads_json` (#58043) and
+  starts the token-map recorder (#56395). `--speculative-token-map-record`
+  dumps finished requests to disk, so it joins the refused settings. No new
+  route. Pin moved for `http` `0393bcfd…cddf`; `launch` unchanged.
+- `harden_media.py`: `media_io.py` pins HTTPS media targets through CONNECT
+  proxies (#57698, merged with d3297a1dd9). The hardened file still replaces
+  `get_mm_http_session` and every remote fetch, so the proxy path is
+  unreachable. Pin moved to `4bb10c28…85b2`; other media files unchanged.
