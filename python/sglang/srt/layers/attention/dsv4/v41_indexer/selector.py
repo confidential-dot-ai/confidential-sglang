@@ -195,17 +195,29 @@ class TopKSelector:
                 # The bf16 small-k kernel already emits ascending positions.
                 topk_transform_paged_bf16(logits, seq_lens, page_table, out, page_size)
                 return
-            raw = torch.empty_like(out)
+            # Positions, sorted before the page-table map so the order repeats.
+            raw = torch.full_like(out, -1)
             if metadata.use_topk_v2:
                 if rows is None:
                     plan = metadata.topk_metadata
                 assert plan is not None, "missing top-k v2 plan for paged rows"
                 topk_transform_paged_v2(
-                    logits, seq_lens, page_table, out, page_size, plan, raw
+                    logits,
+                    seq_lens,
+                    page_table,
+                    out,
+                    page_size,
+                    plan,
+                    out_raw_indices=raw,
                 )
             else:
                 topk_transform_paged_aot(
-                    logits, seq_lens, page_table, out, page_size, raw
+                    logits,
+                    seq_lens,
+                    page_table,
+                    out,
+                    page_size,
+                    out_raw_indices=raw,
                 )
             sort_selection_(raw)
             out.copy_(selection_page_indices(raw, page_table, page_size))
