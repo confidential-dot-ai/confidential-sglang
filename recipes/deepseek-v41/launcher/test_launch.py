@@ -292,6 +292,47 @@ class TestLaunch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "TP1 PP1"):
             launch.validate(self.args("--engram-cp2", "--prefill-tp", "2"))
 
+    def test_engram_cp2_dir_keeps_fp8_prefills_and_decode_reads_cp2(self):
+        """With an fp8 checkpoint, prefills keep fp8 lookups and staging and host a
+        CP2 shard each; decode reads only CP2, so its staging must be off."""
+        flags = (
+            "--engram-cp2-dir", "engram-cp2", "--cpu-engram-staging",
+            "--split-cuda-graphs", "--resident-engram-pid", "1", "--num-prefill", "2",
+            "--ced-split", "--prefill-tp", "1", "--decode-tp", "2", "--gpus", "0,1,2,3",
+        )
+        plan = launch.build_plan(self.args(*flags))
+        prefills = [w for w in plan["workers"] if "prefill" in w["name"]]
+        decodes = [w for w in plan["workers"] if "decode" in w["name"]]
+        self.assertEqual(
+            [w["env"]["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] for w in prefills],
+            ["0/2", "1/2"],
+        )
+        for worker in plan["workers"]:
+            self.assertEqual(
+                worker["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"],
+                "/missing/checkpoint/engram-cp2",
+            )
+        for worker in prefills:
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "1")
+            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "1")
+            self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS", worker["env"])
+        (decode,) = decodes
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
+        self.assertEqual(decode["env"]["SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH"], "0")
+        self.assertEqual(decode["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+        self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", decode["env"])
+        absolute = launch.build_plan(self.args(*flags[2:], "--engram-cp2-dir", "/cp2"))
+        self.assertEqual(absolute["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"], "/cp2")
+        prefetch = ("--decode-env", "SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH=1")
+        with self.assertRaisesRegex(ValueError, "drop"):
+            launch.build_plan(self.args(*flags, *prefetch))
+        launch.build_plan(self.args(*flags, "--prefill-env", prefetch[1]))
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            launch.validate(self.args("--engram-cp2", "--engram-cp2-dir", "x"))
+        with self.assertRaisesRegex(ValueError, "TP1 PP1"):
+            launch.validate(self.args("--engram-cp2-dir", "x", "--prefill-tp", "2"))
+
     def test_staging_disables_graphs_in_both_workers(self):
         plan = launch.build_plan(self.args("--cpu-engram-staging"))
         for worker in plan["workers"]:

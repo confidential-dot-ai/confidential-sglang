@@ -805,26 +805,34 @@ name; the DSV4.1 launcher watches its marker path):
   worker with neither keeps the whole table in its own GPU memory. CPU staging is
   refused. An fp8 checkpoint with a CP2 directory behaves as before (hosts look up
   in fp8, only readers use CP2).
-- `launch.py --engram-cp2`: prefill i gets `HOST_SHARD=i/num_prefill`, decode
-  `READ_SHARDS=num_prefill`, CPU staging and the host table off; it overrides the
-  layout build's `--cpu-engram-staging` / `--resident-engram-pid` and needs TP1
-  prefills. Preflight fails when the flag and the checkpoint's
-  `engram_embed_quant` disagree, counts no Engram host RAM, and skips the host
-  mapping probe. `hold_engram_cache.py` marks ready at once (`mode=none`) on a
-  CP2 checkpoint instead of failing on a missing fp8 table.
-- `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan with `--engram-cp2`, plus
-  two settings the freed host RAM allows (the fp8 plan pinned ~203 GB for the Engram
-  holder and ~189 GiB for decode staging): `--prefill-hicache-size-gib 256`, a host
-  prefix tier per prefill sized for g1m-b300.4x (896 GiB), and 96 in
-  `--decode-graph-extra-bs`, so batches of 65-96 no longer pad to 128.
-  The prefills map each other's shards while loading, so the pair must start its
-  workers together (sglang-pair `parallelStart: true`); with the default one-by-one
-  start the first prefill waits for the second until the startup timeout (seen on
-  4x B300, 2026-12-21).
+- `launch.py --engram-cp2` (CP2 checkpoints): prefill i gets
+  `HOST_SHARD=i/num_prefill`, decode `READ_SHARDS=num_prefill`, CPU staging and
+  the host table off; it overrides the layout build's `--cpu-engram-staging` /
+  `--resident-engram-pid` and needs TP1 prefills. Preflight fails when the flag and
+  the checkpoint's `engram_embed_quant` disagree, counts no Engram host RAM, and
+  skips the host mapping probe. `hold_engram_cache.py` marks ready at once
+  (`mode=none`) on a CP2 checkpoint instead of failing on a missing fp8 table.
+  The prefills map each other's shards while loading, so such a pair must start its
+  workers together (sglang-pair `parallelStart: true`); one by one, the first prefill
+  waits for the second until the startup timeout (4x B300, 2026-12-21).
+- `launch.py --engram-cp2-dir DIR` (fp8 checkpoints; DIR relative to `--model`
+  unless absolute): every worker gets `SGLANG_DSV41_ENGRAM_CP2_DIR`; prefill i keeps
+  its fp8 lookups, staging and holder and also hosts `HOST_SHARD=i/num_prefill`;
+  decode gets `READ_SHARDS=num_prefill` with CPU staging, staging prefetch and the
+  host table off, and a `--decode-env` override of those is refused. Exclusive with
+  `--engram-cp2`; needs TP1 prefills. Preflight wants fp8 tables in the checkpoint
+  and `cp2_index.json` in DIR. No prefill reads another's shard, so the default
+  one-by-one start works.
+- `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan with
+  `--engram-cp2-dir engram-cp2` (the CP2 files in the fp8 checkpoint's
+  `engram-cp2/`), minus the decode-only staging settings. 4x B300, 128 realmix
+  sessions: 53.0 ms per decode step for this layout vs 54.5 on the 2026-12-16
+  engine; CP2 on every worker with a 256 GiB HiCache tier ran 68 (2026-12-21).
 - Tests: `test_engram_cp2_export.py` (a host maps its tables only once it serves;
   shard addresses; a CP2 checkpoint builds no fp8 tables in any role, refuses CPU
   staging), `test_engram_table_format.py`, `test_launch.py`,
   `test_hold_engram_cache.py`, `test_pack_engram_cp2.py`, `test_build_layouts.py`.
-  CPU only. On GPU only decode has read CP2 (2026-12-16, 4x B300, prefill on fp8:
-  GPQA Diamond 91.41% vs 91.67%); prefill on CP2 and this plan are not GPU-run.
+  On GPU, decode reading CP2 with fp8 prefills (2026-12-16, 4x B300: GPQA Diamond
+  91.41% vs 91.67%; 2026-12-21: the layout above, 53.0 ms per step). The plan as
+  baked by the launcher is not GPU-run.
 

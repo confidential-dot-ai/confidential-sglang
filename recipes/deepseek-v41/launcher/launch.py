@@ -529,6 +529,13 @@ def parser():
         "--resident-engram-pid, which need fp8 tables; needs TP1 prefills",
     )
     p.add_argument(
+        "--engram-cp2-dir",
+        help="Directory with 2-bit CP Engram tables (cp2_index.json) for an fp8 "
+        "checkpoint, relative to --model unless absolute. Prefills keep their fp8 "
+        "lookups and staging and also host row shard i of --num-prefill on their GPU; "
+        "decode reads only the CP2 tables, over NVLink. Needs TP1 prefills",
+    )
+    p.add_argument(
         "--compact-host-memory",
         action="store_true",
         help="Before each worker starts, drop the page cache and compact host memory "
@@ -801,9 +808,13 @@ def resolve_pool_sizes(args):
 
 
 def validate(args):
+    if args.engram_cp2 and args.engram_cp2_dir:
+        raise ValueError("--engram-cp2 and --engram-cp2-dir are exclusive")
+    if (args.engram_cp2 or args.engram_cp2_dir) and (
+        args.prefill_tp != 1 or args.prefill_pp != 1
+    ):
+        raise ValueError("CP2 tables keep one shard per prefill: needs TP1 PP1 prefills")
     if args.engram_cp2:
-        if args.prefill_tp != 1 or args.prefill_pp != 1:
-            raise ValueError("--engram-cp2 hosts one shard per prefill: needs TP1 PP1 prefills")
         # Layout builds pass the fp8 flags for every plan; CP2 tables replace them.
         args.cpu_engram_staging = False
         args.resident_engram_pid = None
@@ -1032,6 +1043,27 @@ ROUTER_POOL_IDLE_S = 90
 SERVER_KEEP_ALIVE_S = 300
 
 
+def engram_cp2_dir(args):
+    path = Path(args.engram_cp2_dir)
+    return path if path.is_absolute() else Path(args.model) / path
+
+
+def cp2_dir_env(args, role, prefill_index):
+    """--engram-cp2-dir: prefills host a CP2 shard beside their fp8 tables, decode reads CP2 only."""
+    env = {"SGLANG_DSV41_ENGRAM_CP2_DIR": str(engram_cp2_dir(args))}
+    if role == "prefill":
+        env["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] = f"{prefill_index}/{args.num_prefill}"
+        return env
+    # The engine refuses CPU staging on a worker that looks up in CP2.
+    return dict(
+        env,
+        SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS=str(args.num_prefill),
+        SGLANG_DSV41_ENGRAM_CPU_STAGING="0",
+        SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH="0",
+        SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE="0",
+    )
+
+
 def build_plan(args):
     gpus, _ = validate(args)
     revision = getattr(args, "source_revision", None) or source_record()["revision"]
@@ -1165,6 +1197,9 @@ def build_plan(args):
             prefill_index += 1
         elif args.engram_cp2:
             env["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"] = str(args.num_prefill)
+        if args.engram_cp2_dir:
+            env.update(cp2_dir_env(args, role, prefill_index))
+            prefill_index += role == "prefill"
         if args.ced_split:
             env["SGLANG_OPT_DSV41_CED_SPLIT"] = "1"
             if role == "prefill":
@@ -1200,6 +1235,10 @@ def build_plan(args):
                 or not key.isidentifier()
             ):
                 raise ValueError(f"Invalid worker environment override: {assignment!r}")
+            if args.engram_cp2_dir and env.get(key, value) != value and key in cp2_dir_env(
+                args, role, 0
+            ):
+                raise ValueError(f"--engram-cp2-dir sets {key} on {role}: drop {assignment!r}")
             env[key] = value
         requests = args.prefill_requests if role == "prefill" else args.decode_requests
         command = [*common]
@@ -1667,6 +1706,11 @@ def preflight(args, plan):
             f"checkpoint: Engram tables are {results['checkpoint']['engram_quant']}; "
             "--engram-cp2 is for exactly the CP2 checkpoints"
         )
+    if args.engram_cp2_dir and "checkpoint" in results:
+        if results["checkpoint"]["engram_quant"] == "cp2":
+            errors.append("checkpoint: --engram-cp2-dir needs fp8 tables in the checkpoint")
+        if not (engram_cp2_dir(args) / "cp2_index.json").is_file():
+            errors.append(f"engram-cp2-dir: no cp2_index.json in {engram_cp2_dir(args)}")
     if args.engram_cp2 and "checkpoint" in results:
         budget = results["checkpoint"]
         budget["engram_bytes_pd_pair"] = 0

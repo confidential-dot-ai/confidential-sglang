@@ -153,30 +153,28 @@ def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
 
 
 def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
-    """The -cp2 plan runs the 1214 workers but for the Engram tables (each prefill
-    hosts its CP2 shard, decode reads both, fp8 staging is off) and what the freed
-    host RAM buys: a 256 GiB HiCache host tier per prefill, and a 96 decode graph."""
+    """The -cp2 plan is the 1214 plan but for the Engram tables: each prefill keeps
+    its fp8 lookups and staging and hosts one CP2 shard, decode reads only CP2."""
     first, _ = built
     base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
     plan = json.loads((first / "dsv41-b300-4x-ced-1214-cp2.json").read_text())["plan"]
-    off = {"SGLANG_DSV41_ENGRAM_CPU_STAGING": "0", "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0"}
+    cp2_dir = {"SGLANG_DSV41_ENGRAM_CP2_DIR": "/mnt/c8s-data/models/deepseek-v41-flash/engram-cp2"}
     roles = [
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "0/2"},
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "1/2"},
-        {"SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2"},
+        {
+            "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2",
+            "SGLANG_DSV41_ENGRAM_CPU_STAGING": "0",
+            "SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH": "0",
+            "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0",
+        },
     ]
-    hicache = ["--enable-hierarchical-cache", "--hicache-size", "256", "--hicache-mem-layout",
-               "layer_first", "--hicache-io-backend", "direct", "--hicache-write-policy", "write_back"]
     assert len(plan["workers"]) == len(base["workers"]) == 3
     for worker, base_worker, role in zip(plan["workers"], base["workers"], roles):
-        assert worker["env"] == {**base_worker["env"], **off, **role}
-    for worker, base_worker in zip(plan["workers"][:2], base["workers"][:2]):
-        command, n = worker["command"], len(hicache)
-        at = [i for i in range(len(command)) if command[i:i + n] == hicache]
-        assert len(at) == 1 and command[:at[0]] + command[at[0] + n:] == base_worker["command"]
-    decode, base_decode = plan["workers"][2]["command"], base["workers"][2]["command"]
-    assert len(decode) == len(base_decode)
-    changed = [(a, b) for a, b in zip(decode, base_decode) if a != b]
-    assert len(changed) == 1
-    graphs, base_graphs = (json.loads(x)["decode"]["bs"] for x in changed[0])
-    assert sorted(set(graphs) - set(base_graphs)) == [96] and set(base_graphs) < set(graphs)
+        base_env = dict(base_worker["env"])
+        if "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS" in role:
+            # The fp8 plan's decode-only staging gather threads.
+            assert base_env.pop("SGLANG_DSV41_ENGRAM_GATHER_THREADS") == "8"
+        assert worker["env"] == {**base_env, **cp2_dir, **role}
+        assert worker["command"] == base_worker["command"]
+    assert base["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"] == "1"
