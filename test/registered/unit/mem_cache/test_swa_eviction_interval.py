@@ -172,13 +172,10 @@ class TestTreeBarredChunkedPrefillRetiresItsWindow(unittest.TestCase):
     pool's worth of prompt and the scheduler stalls."""
 
     def setUp(self):
-        # Upstream #54508 reads overlap from the schedule config, not the batch.
-        patcher = patch(
-            "sglang.srt.managers.schedule_batch.get_schedule",
-            return_value=SimpleNamespace(launches_before_result=False),
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Retirement reads overlap from the published schedule config.
+        topology = published_topology(device="cpu", disable_overlap_schedule=True)
+        topology.__enter__()
+        self.addCleanup(topology.__exit__, None, None, None)
 
     def _extend_batch(self, cache, *, barred: bool):
         req = SimpleNamespace(
@@ -476,6 +473,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     extend_batch_idx=0,
                     kv=ReqKvInfo(req_pool_idx=0 if held else None),
                     session=session,
+                    skip_radix_cache_insert=False,
                 )
                 batch = _single_req_batch(req, cache, ForwardMode.EXTEND)
                 batch.prefix_lens = [800]
