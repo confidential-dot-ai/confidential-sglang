@@ -10,8 +10,8 @@ import hashlib
 from pathlib import Path
 
 # The reviewed confidential-sglang files (fork main merged with upstream
-# d939836d80): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
-SOURCE_HASHES = {'pd': {'http': '0393bcfdcc70f886b1e3f3edd52a4684239229a9eeabd9d28d7b37eb3be6cddf', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
+# 215710f142): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
+SOURCE_HASHES = {'pd': {'http': '24cafcebc8e6a8ea42effa7acd33accc163c479aa619cf683c54222b37f3d19e', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
 
 SERVING_HANDLERS = frozenset(['health_generate', 'ready', 'get_model_info', 'model_info', 'get_server_info', 'server_info', 'get_load', 'generate_request', 'encode_request', 'classify_request', 'parse_function_call_request', 'separate_reasoning_request', 'openai_v1_completions', 'openai_v1_chat_completions', 'openai_v1_embeddings', 'openai_v1_classify', 'openai_v1_tokenize', 'openai_v1_detokenize', 'openai_v1_audio_transcriptions', 'openai_v1_realtime_transcription', 'available_models', 'retrieve_model', 'v1_score_request', 'v1_responses_request', 'v1_retrieve_responses', 'v1_cancel_responses', 'v1_rerank_request', 'ollama_chat', 'ollama_generate', 'ollama_tags', 'ollama_show', 'anthropic_v1_messages', 'anthropic_v1_count_tokens', 'sagemaker_health', 'sagemaker_chat_completions', 'vertex_generate', 'sglang_root', 'ollama_root'])
 

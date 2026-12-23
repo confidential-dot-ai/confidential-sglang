@@ -497,3 +497,15 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   proxies (#57698, merged with d3297a1dd9). The hardened file still replaces
   `get_mm_http_session` and every remote fetch, so the proxy path is
   unreachable. Pin moved to `4bb10c28…85b2`; other media files unchanged.
+
+## Upstream merge to 215710f142 (2026-12-23)
+
+- `harden_dist.py`: `common/conn.py` gains CP-TP group sharing with the DSA
+  cache layer split (bootstrap info field, registration count, CP-paired
+  receivers); `decode.py` matches prefixes with `PrefixMatchMode.PREFILL`. No
+  new listener; the edits still apply once. Pins moved for decode
+  `969d9487…f947` and conn `b360bc89…c8d6`; other files unchanged.
+- `harden_http.py`: `http_server.py` allows VLM warmup under encoder SWA
+  replay on CUDA. No new route. Pin moved for `http` `24cafceb…d19e`;
+  `launch` unchanged.
+- `harden_media.py`: no pinned media file changed.
