@@ -15,6 +15,7 @@ Usage:
     python -m pytest test_grammar_manager.py -v
 """
 
+import gc
 import json
 import os
 import threading
@@ -1119,6 +1120,9 @@ class TestGrammarCompileOffSchedulerLoop(unittest.TestCase):
         for req in reqs:
             self.assertTrue(mgr.process_req_with_grammar(req))
 
+        # A gen-2 collection over the mocks' call records can take 200 ms on its own.
+        gc.disable()
+        self.addCleanup(gc.enable)
         slowest_step, done = 0.0, []
         deadline = time.monotonic() + 30
         while len(done) < len(reqs) and time.monotonic() < deadline:
@@ -1132,6 +1136,9 @@ class TestGrammarCompileOffSchedulerLoop(unittest.TestCase):
         for req in reqs:
             req.set_finish_with_abort.assert_not_called()
             self.assertIsNotNone(req.grammar._memory_size)
+            cached = backend.cache[req.grammar_key]
+            self.assertIsNot(cached, req.grammar)
+            self.assertEqual(cached._memory_size, req.grammar._memory_size)
         self.assertEqual(peak, envs.SGLANG_GRAMMAR_COMPILE_WORKERS.get())
         self.assertNotIn(threading.current_thread().name, threads)
         # 24 compiles of 50 ms on two workers take 0.6 s; no step waits on them.
