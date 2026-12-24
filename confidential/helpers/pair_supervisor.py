@@ -360,7 +360,8 @@ class Supervisor:
         self.bases = rank_bases(self.workers)
         self.children: dict[str, subprocess.Popen] = {}
         self.rank_pids: dict[tuple[str, int], int] = {}
-        self.http_state: dict[str, tuple[float, bool, int, bool]] = {}
+        # By worker: when it was last asked, whether it answered, and when it last did (0: never).
+        self.http_state: dict[str, tuple[float, bool, float]] = {}
         self.stop = threading.Event()
         self.started = time.monotonic()
         self.snapshot = ("starting", self.started)
@@ -383,7 +384,9 @@ class Supervisor:
                 if self.path not in {"/livez", "/readyz", "/startupz"}:
                     code = 404
                 else:
-                    code = 200 if fresh and state == "ready" else 503
+                    # Restarting an unresponsive pair would end the requests it is running.
+                    alive = {"ready", "unresponsive"} if self.path == "/livez" else {"ready"}
+                    code = 200 if fresh and state in alive else 503
                 self.send_response(code)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -524,14 +527,17 @@ class Supervisor:
         if key in self.ready_workers:
             return
         self.ready_workers.add(key)
-        # A role with several workers names the worker by its first rank.
-        named = {"rank": self.bases[index]} if key != role else {}
         emit("worker_ready", role, gpus=worker["gpus"],
-             load_seconds=max(0, int(time.monotonic() - self.started)), **named)
+             load_seconds=max(0, int(time.monotonic() - self.started)), **self.named(index))
         if all(k in self.ready_workers for k, w in zip(self.keys, self.workers) if w["role"] == role):
             self.ready_roles.add(role)
 
+    def named(self, index: int) -> dict:
+        """A role with several workers names the worker by its first rank."""
+        return {"rank": self.bases[index]} if self.keys[index] != self.workers[index]["role"] else {}
+
     def worker_state(self, index: int) -> str:
+        """starting, ready, failed, or unresponsive: warm and making progress, but slow to answer HTTP."""
         worker, key = self.workers[index], self.keys[index]
         role = worker["role"]
         child = self.children.get(key)
@@ -543,8 +549,8 @@ class Supervisor:
             return "failed"
         states = []
         now = time.monotonic()
-        checked, available, failures, ever_ready = self.http_state.get(key, (0.0, False, 0, False))
-        progress_budget = (self.config["progressTimeoutSeconds"] if ever_ready
+        checked, available, answered = self.http_state.get(key, (0.0, False, 0.0))
+        progress_budget = (self.config["progressTimeoutSeconds"] if answered
                            else self.config["startupTimeoutSeconds"])
         for rank in range(self.bases[index], self.bases[index] + worker["ranks"]):
             state, pid = rank_status(self.directory / f"{role}-{rank}.json", now,
@@ -566,20 +572,30 @@ class Supervisor:
             # Once proven, fast frontend availability plus rank progress is
             # sufficient; do not generate inference in each liveness request.
             connection = http.client.HTTPConnection("127.0.0.1", worker["port"],
-                                                    timeout=0.5 if ever_ready else 3)
+                                                    timeout=0.5 if answered else 3)
+            was_available = available
             try:
-                connection.request("GET", "/v1/models" if ever_ready else "/health")
+                connection.request("GET", "/v1/models" if answered else "/health")
                 available = connection.getresponse().status == 200
             except (OSError, http.client.HTTPException):
                 available = False
             finally:
                 connection.close()
-            failures = 0 if available else failures + 1
-            ever_ready |= available
-            self.http_state[key] = (now, available, failures, ever_ready)
+            if available:
+                answered = now
+            elif was_available:
+                emit("status_request_failed", role, age_ms=int((now - answered) * 1000), **self.named(index))
+            self.http_state[key] = (now, available, answered)
         if available:
             return "ready"
-        return "failed" if ever_ready and failures >= 3 else "starting"
+        if not answered:
+            return "starting"
+        # A burst can hold up the HTTP server of a worker whose ranks are making
+        # progress. It is failed only once silent for as long as a rank may be.
+        if now - answered <= self.config["progressTimeoutSeconds"]:
+            return "unresponsive"
+        emit("status_request_failed", role, age_ms=int((now - answered) * 1000), **self.named(index))
+        return "failed"
 
     def monitor(self) -> int:
         while not self.stop.wait(0.5):
@@ -592,12 +608,8 @@ class Supervisor:
                 emit("child_exit", code=self.children["model"].returncode)
                 states.append("failed")
             now = time.monotonic()
-            state = "failed" if "failed" in states else "starting" if "starting" in states else "ready"
-            # The limit is on starting up. Once every worker has been ready,
-            # "starting" is a slow or missed HTTP answer, which worker_state
-            # fails after three in a row.
-            if (state == "starting" and len(self.ready_workers) < len(self.workers)
-                    and now - self.started > self.config["startupTimeoutSeconds"]):
+            state = next(s for s in ("failed", "starting", "unresponsive", "ready") if s in states)
+            if state == "starting" and now - self.started > self.config["startupTimeoutSeconds"]:
                 emit("startup_timeout")
                 state = "failed"
             self.snapshot = (state, now)

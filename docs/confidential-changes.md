@@ -352,14 +352,19 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
 - Tests: `test_pair_supervisor.py` (the key is an optional boolean; decode
   runs while prefill still loads, and the pair is ready only once both are).
 
-## sglang-pair: the startup limit ends at readiness (2026-12-24)
+## sglang-pair: slow HTTP answers do not stop a warm pair (2026-12-24)
 
-- `confidential/helpers/pair_supervisor.py`: `startupTimeoutSeconds` counts
-  until every worker has been ready once. Before, a pair older than the limit
-  stopped with `startup_timeout` at the first HTTP answer that took over 0.5 s;
-  now it stops after three such answers in a row, as a younger pair does.
-- Tests: `test_pair_supervisor.py` (one late answer past the limit keeps the
-  pair, three stop it; a worker that was never ready still times out).
+- `confidential/helpers/pair_supervisor.py`: a warm worker that answers
+  `/v1/models` late makes the pair `unresponsive`: `/readyz` is 503 and
+  `/livez` stays 200 until it answers again. The pair stops for it only once a
+  worker has not answered for `progressTimeoutSeconds`; ranks that stall and
+  children that exit stop it as before. Before, three late answers in a row
+  stopped a pair, and one did after `startupTimeoutSeconds` of uptime.
+- `status_request_failed` records the start of a slow spell, and its end if it
+  stops the pair, with the time since the last answer in `age_ms`.
+- Tests: `test_pair_supervisor.py` (a slow spell past the startup limit keeps
+  the pair, silence for the progress timeout stops it, and a worker that was
+  never ready still times out).
 
 ## A stream refused before any output gets its HTTP status (2026-11-23)
 
