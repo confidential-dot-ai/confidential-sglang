@@ -29,6 +29,7 @@ def load(name, path):
 capture = load("kernel_cache_capture", TOOL / "capture.py")
 snapshot = load("kernel_cache_snapshot", TOOL / "guest/snapshot.py")
 run_pair = load("kernel_cache_run_pair", TOOL / "guest/run_pair.py")
+fingerprint = load("kernel_cache_fingerprint", TOOL / "guest/fingerprint.py")
 
 
 def worker(mode, port, bootstrap=None):
@@ -131,7 +132,8 @@ def test_dry_run_prints_the_parameters(tmp_path):
     result = subprocess.run([sys.executable, str(TOOL / "capture.py"), "--engine-image", ENGINE, "--plan", "dsv41",
                              "--pair-spec", str(spec), "--model-device", "/dev/vdb", "--verity-salt", SALT,
                              "--verity-data-blocks", "8", "--dry-run"], check=True, capture_output=True, text=True)
-    assert f"REVISION=sha256-{DIGEST}-dsv41\n" in result.stdout
+    assert f"ENGINE={ENGINE}\n" in result.stdout
+    assert '"sha256-<kernel fingerprint>-dsv41"' in result.stdout
     assert '"parallelStart set to true"' in result.stdout
 
 
@@ -197,3 +199,85 @@ def test_guest_script_parses():
     subprocess.run(["bash", "-n", str(TOOL / "guest/capture.sh")], check=True)
     if shutil.which("shellcheck"):
         subprocess.run(["shellcheck", str(TOOL / "guest/capture.sh")], check=True)
+
+
+def package(root):
+    (root / "srt/layers").mkdir(parents=True)
+    (root / "kernels/jit/csrc").mkdir(parents=True)
+    (root / "srt/layers/rmsnorm.py").write_text("import triton\n\n@triton.jit\ndef rmsnorm(x):\n    pass\n")
+    (root / "kernels/jit/csrc/topk.cu").write_text("__global__ void topk() {}\n")
+    (root / "srt/server_args.py").write_text("PORT = 30000\n")
+    (root / "srt/tests").mkdir()
+    (root / "srt/tests/test_rmsnorm.py").write_text("@triton.jit\ndef helper():\n    pass\n")
+    return root
+
+
+def fingerprint_of(root, **versions):
+    inputs = {"distributions": {name: "1.0" for name in fingerprint.distributions()} | versions,
+              "cuda_arch_list": {"torch": ["sm_100", "sm_103"]}, "python": "3.12",
+              "kernel_sources": fingerprint.kernel_sources(root)}
+    return fingerprint.fingerprint(inputs)
+
+
+def test_kernel_sources_follow_the_rule(tmp_path):
+    sources = fingerprint.kernel_sources(package(tmp_path / "sglang"))
+    assert sorted(sources) == ["kernels/jit/csrc/topk.cu", "srt/layers/rmsnorm.py"]
+
+
+def test_fingerprint_changes_with_a_kernel_or_a_library(tmp_path):
+    root = package(tmp_path / "sglang")
+    base = fingerprint_of(root)
+    assert fingerprint_of(root) == base
+    assert fingerprint_of(root, triton="1.1") != base
+    assert fingerprint_of(root, **{"sgl-deep-gemm": None}) != base
+    (root / "srt/layers/rmsnorm.py").write_text("import triton\n\n@triton.jit\ndef rmsnorm(x):\n    return x\n")
+    changed = fingerprint_of(root)
+    assert changed != base
+    (root / "kernels/jit/csrc/topk.cu").write_text("__global__ void topk(int k) {}\n")
+    assert fingerprint_of(root) != changed
+
+
+def test_fingerprint_ignores_other_python(tmp_path):
+    root = package(tmp_path / "sglang")
+    base = fingerprint_of(root)
+    (root / "srt/server_args.py").write_text("PORT = 30001\n")
+    (root / "srt/grammar.py").write_text("THREADS = 4\n")
+    (root / "srt/tests/test_rmsnorm.py").write_text("@triton.jit\ndef helper():\n    return 1\n")
+    assert fingerprint_of(root) == base
+
+
+def test_every_seed_cache_directory_has_its_packages():
+    # The top-level directories of a captured 4x B300 seed, and the plan's cache variables.
+    seen = {"triton", "jit", "deep_gemm", "tilelang", "inductor", "flashinfer", "torch_extensions", "cute_dsl"}
+    assert seen <= set(fingerprint.CACHE_DIRS)
+    assert all(fingerprint.CACHE_DIRS[name] for name in seen)
+
+
+def test_fingerprint_of_this_tree():
+    out = subprocess.run([sys.executable, str(TOOL / "guest/fingerprint.py"), "--sglang-root",
+                          str(REPO / "python/sglang")], check=True, capture_output=True, text=True).stdout
+    result = json.loads(out)
+    assert len(result["fingerprint"]) == 64
+    assert any(path.startswith("kernels/jit/csrc/") for path in result["inputs"]["kernel_sources"])
+
+
+def test_seed_exists_reads_the_status(monkeypatch):
+    seen = []
+
+    class Answer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def opener(request, timeout):
+        seen.append(request.full_url)
+        if "missing" in request.full_url:
+            raise capture.urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
+        return Answer()
+
+    monkeypatch.setattr(capture.urllib.request, "urlopen", opener)
+    assert capture.seed_exists("https://seeds.example/{revision}.json", "sha256-aa-p") is True
+    assert capture.seed_exists("https://seeds.example/missing/{revision}.json", "sha256-aa-p") is False
+    assert seen[0] == "https://seeds.example/sha256-aa-p.json"

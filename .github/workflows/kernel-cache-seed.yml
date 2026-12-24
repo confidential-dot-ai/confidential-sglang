@@ -39,6 +39,14 @@ on:
       framework_ref:
         description: confidential-inference ref of scripts/kernel-cache-manifest.py
         default: main
+      key:
+        description: Key the seed by the image's kernel fingerprint or by its digest
+        type: choice
+        options: ["fingerprint", "engine"]
+        default: fingerprint
+      seed_url_template:
+        description: Optional URL of a published seed with {revision}; a 200 skips the capture
+        default: ""
 
 permissions:
   contents: read
@@ -92,6 +100,8 @@ jobs:
           VERITY_SALT: ${{ inputs.verity_salt }}
           VERITY_DATA_BLOCKS: ${{ inputs.verity_data_blocks }}
           PARALLEL_START: ${{ inputs.parallel_start }}
+          KEY: ${{ inputs.key }}
+          SEED_URL_TEMPLATE: ${{ inputs.seed_url_template }}
           BUILDER: ${{ secrets.BUILDER_SSH_TARGET }}
         run: |
           set -euo pipefail
@@ -101,11 +111,15 @@ jobs:
             --model-device "$MODEL_DEVICE" --verity-salt "$VERITY_SALT" --verity-data-blocks "$VERITY_DATA_BLOCKS" \
             --manifest-script framework/scripts/kernel-cache-manifest.py \
             --builder "$BUILDER" --ssh-key "$RUNNER_TEMP/kcc/id" --known-hosts "$RUNNER_TEMP/kcc/known_hosts" \
+            --key "$KEY" ${SEED_URL_TEMPLATE:+--seed-url-template "$SEED_URL_TEMPLATE"} \
             --out "$RUNNER_TEMP/kcc/out"
           python3 - "$RUNNER_TEMP/kcc/out/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           s = json.load(open(sys.argv[1]))
-          print(f"### Seed {s['revision']}\n\nmanifest sha256 `{s['manifest_sha256']}`, {s['files']} files, {s['bytes']} bytes")
+          if "skipped" in s:
+              print(f"### Seed {s['revision']}\n\nAlready published; nothing captured.")
+          else:
+              print(f"### Seed {s['revision']}\n\nmanifest sha256 `{s['manifest_sha256']}`, {s['files']} files, {s['bytes']} bytes")
           PY
 
       - name: upload
@@ -116,6 +130,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kcc/out/manifest.json
             ${{ runner.temp }}/kcc/out/summary.json
+            ${{ runner.temp }}/kcc/out/fingerprint.json
             ${{ runner.temp }}/kcc/out/seed.tar
             ${{ runner.temp }}/kcc/out/logs.tar.gz
           if-no-files-found: warn

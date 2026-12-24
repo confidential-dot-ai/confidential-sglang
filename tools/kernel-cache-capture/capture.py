@@ -14,8 +14,12 @@ over SSH (README.md). The command copies guest/ there and runs the pair of
 image, unchanged except for parallelStart (--parallel-start). When the pair is
 ready it sends one chat through the image's PD router, stops the pair, and
 snapshots the plan's kernel cache. It writes manifest.json, seed.tar,
-summary.json and logs.tar.gz to --out. The seed revision is
-sha256-<engine image digest>-<plan>.
+summary.json and logs.tar.gz to --out.
+
+The seed revision is sha256-<kernel fingerprint>-<plan> (guest/fingerprint.py,
+computed in the image on the builder first), or sha256-<engine image
+digest>-<plan> with --key engine. With --seed-url-template, a seed whose URL
+answers 200 is not captured again.
 
 --dry-run checks the inputs and prints the guest parameters and the
 effective pair spec without connecting to the builder.
@@ -25,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import urllib.error
+import urllib.request
 import re
 import shlex
 import subprocess
@@ -53,6 +59,18 @@ def revision(engine_image: str, plan: str) -> str:
     if PLAN.fullmatch(plan) is None:
         raise InputError(f"the plan is not a plan name: {plan!r}")
     return f"sha256-{match['digest']}-{plan}"
+
+
+def seed_exists(template: str, ref: str) -> bool:
+    """True when <template with {revision} = ref> answers 200, False on 404."""
+    url = template.replace("{revision}", ref)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60):
+            return True
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return False
+        raise
 
 
 def flag(argv: list[str], name: str) -> str | None:
@@ -141,10 +159,10 @@ def guest_params(args: argparse.Namespace, spec: dict) -> dict[str, str]:
         raise InputError("--verity-salt is not 64 hex")
     if args.verity_data_blocks <= 0:
         raise InputError("--verity-data-blocks must be positive")
+    revision(args.engine_image, args.plan)
     return {
         "ENGINE": args.engine_image,
         "PLAN": args.plan,
-        "REVISION": revision(args.engine_image, args.plan),
         "MODEL_DEVICE": args.model_device,
         "MODEL_PATH": model_path,
         "VERITY_ROOT": root,
@@ -180,6 +198,10 @@ class Builder:
 
     def phase(self, name: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
         return self.run("bash", f"{self.work}/kit/capture.sh", self.work, name, check=check, capture=capture)
+
+    def append(self, name: str, text: str) -> None:
+        subprocess.run([*self.ssh, shlex.join([*self.sudo, "tee", "-a", f"{self.work}/kit/{name}"])],
+                       input=text, text=True, stdout=subprocess.DEVNULL, check=True)
 
     def put(self, files: dict[str, Path]) -> None:
         """Copy files into <work>/kit as a tar stream (no scp or rsync needed on the builder)."""
@@ -218,6 +240,10 @@ def main() -> int:
     parser.add_argument("--plan", required=True, help="the launch plan (/opt/sglang/layouts/<plan>.json)")
     parser.add_argument("--pair-spec", type=Path, required=True,
                         help="the rendered sglang-pair container (JSON: image, command, args, env)")
+    parser.add_argument("--key", choices=["fingerprint", "engine"], default="fingerprint",
+                        help="key the seed by the image's kernel fingerprint (default) or by its digest")
+    parser.add_argument("--seed-url-template",
+                        help="URL of a published seed with {revision}; skip the capture when it answers 200")
     parser.add_argument("--parallel-start", choices=["true", "false", "spec"], default="true",
                         help="start the workers together (default), one at a time, or as the spec says")
     parser.add_argument("--model-device", help="the model volume's block device on the builder")
@@ -249,9 +275,11 @@ def main() -> int:
         return 2
     if args.dry_run:
         print(env_file(params), end="")
-        print(json.dumps({"revision": seed, "differences": differences, "spec": spec}, indent=1))
+        shown = seed if args.key == "engine" else f"sha256-<kernel fingerprint>-{args.plan}"
+        print(json.dumps({"revision": shown, "differences": differences, "spec": spec}, indent=1))
         return 0
-    work = args.work or f"/var/lib/kernel-cache-capture/{seed}"
+    digest = IMAGE.fullmatch(args.engine_image)["digest"]
+    work = args.work or f"/var/lib/kernel-cache-capture/{digest[:12]}-{args.plan}"
     args.out.mkdir(parents=True, exist_ok=True)
     staging = args.out / "kit"
     staging.mkdir(exist_ok=True)
@@ -263,6 +291,7 @@ def main() -> int:
         "capture.sh": HERE / "guest/capture.sh",
         "run_pair.py": HERE / "guest/run_pair.py",
         "snapshot.py": HERE / "guest/snapshot.py",
+        "fingerprint.py": HERE / "guest/fingerprint.py",
         "kernel-cache-manifest.py": args.manifest_script,
         "params.env": staging / "params.env",
         "pair-container.json": staging / "pair-container.json",
@@ -270,6 +299,18 @@ def main() -> int:
     })
     try:
         builder.phase("health")
+        builder.phase("fingerprint")
+        builder.get("fingerprint.json", args.out / "fingerprint.json")
+        if args.key == "fingerprint":
+            key = json.loads((args.out / "fingerprint.json").read_text())["fingerprint"]
+            seed = f"sha256-{key}-{args.plan}"
+        # kernel-cache-manifest.py derives the revision from the digest of --engine-image.
+        builder.append("params.env", env_file({"REVISION": seed, "MANIFEST_IMAGE": f"kernel-cache@sha256:{seed[7:71]}"}))
+        print(f"capture: seed revision {seed}", flush=True)
+        if args.seed_url_template and seed_exists(args.seed_url_template, seed):
+            (args.out / "summary.json").write_text(json.dumps({"revision": seed, "skipped": "the seed exists"}) + "\n")
+            print(f"capture: {seed} is already published; nothing to capture", file=sys.stderr)
+            return 0
         builder.phase("prepare")
         builder.phase("start")
         wait_ready(builder, args.ready_timeout)

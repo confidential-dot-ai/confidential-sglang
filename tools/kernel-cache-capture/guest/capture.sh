@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Guest side of tools/kernel-cache-capture/capture.py: one phase per call, as root on the builder.
-#   capture.sh <work directory> health|prepare|start|status|smoke|stop|snapshot|logs|cleanup
+#   capture.sh <work directory> health|fingerprint|prepare|start|status|smoke|stop|snapshot|logs|cleanup
 # <work>/kit holds this script, params.env (written by capture.py), the pair spec and the helpers.
 set -euo pipefail
 W=$1
@@ -29,9 +29,13 @@ health)
   timeout 60 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader > "$W/logs/gpus.csv"
   log "ok: $gpus GPUs, $(head -1 "$W/logs/gpus.csv")"
   ;;
-prepare)
+fingerprint)
   log "pull $ENGINE"
   docker pull -q "$ENGINE" >/dev/null
+  in_engine --mount "type=bind,src=$K,dst=/kit,readonly" "$ENGINE" /kit/fingerprint.py > "$W/fingerprint.json"
+  log "kernel fingerprint $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fingerprint"])' "$W/fingerprint.json")"
+  ;;
+prepare)
   # The model gate accepts only a c8s dm-verity mapping of the pinned root. Every read through the
   # mapping is checked against that root, so no full-disk scan is needed.
   if ! "$DMSETUP" info "$MAPPER" >/dev/null 2>&1; then
@@ -110,20 +114,27 @@ snapshot)
     > "$W/logs/snapshot.json"
   in_engine --mount "type=bind,src=$W/seed,dst=/seed,readonly" --mount "type=bind,src=$K,dst=/kit,readonly" \
     "$ENGINE" /kit/kernel-cache-manifest.py /seed --repository confidential-ai/kernel-cache \
-    --engine-image "$ENGINE" --plan "$PLAN" > "$W/manifest.json"
+    --engine-image "$MANIFEST_IMAGE" --plan "$PLAN" > "$W/manifest.json"
   layout_sha=$(in_engine "$ENGINE" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' \
     "/opt/sglang/layouts/$PLAN.json" || echo none)
   python3 - "$W" "$REVISION" "$layout_sha" <<'PY'
-import hashlib, json, sys
+import hashlib, importlib.util, json, sys
 from pathlib import Path
 work, revision, layout_sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = (work / "manifest.json").read_bytes()
 manifest = json.loads(raw)
 assert manifest["immutable_revision"] == revision, manifest["immutable_revision"]
 files = manifest["files"]
+spec = importlib.util.spec_from_file_location("fingerprint", work / "kit/fingerprint.py")
+fingerprint = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fingerprint)
+unmapped = sorted({f["path"].split("/")[0] for f in files} - set(fingerprint.CACHE_DIRS))
+if unmapped:
+    sys.exit(f"the seed has cache directories that fingerprint.py CACHE_DIRS does not name: {unmapped}")
 (work / "seed-files.txt").write_bytes(b"".join(f["path"].encode() + b"\0" for f in files))
 summary = {
     "revision": revision,
+    "fingerprint": json.loads((work / "fingerprint.json").read_text())["fingerprint"],
     "manifest_sha256": hashlib.sha256(raw).hexdigest(),
     "files": len(files),
     "bytes": sum(f["size"] for f in files),
