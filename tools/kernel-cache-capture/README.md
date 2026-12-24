@@ -24,8 +24,8 @@ one workflow run.
 2. **prepare**: pull the engine image by digest, map the model volume as a
    read-only dm-verity device with the root hash that the pair's model gate
    pins, and mount its EROFS read-only. There is no full-disk verity scan:
-   every read through the mapping is checked against the pinned root, and the
-   model gate checks the files it pins.
+   the mapping checks every block read against the pinned root, and a bad
+   block is an I/O error that fails the load.
 3. **start**: run the pair of the spec in the engine image, as the chart does:
    uid 1001, all capabilities dropped, no new privileges, private IPC and PID,
    64 GiB `/dev/shm`, all GPUs through CDI, a fresh `/tmp`, the model at the
