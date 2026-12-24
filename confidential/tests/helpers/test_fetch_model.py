@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import re
-import resource
 import socket
 import subprocess
 import sys
@@ -187,11 +186,13 @@ class FetchModelTests(unittest.TestCase):
         result = self.fetch_model("manifest", "--repository", REPOSITORY, "--revision", REVISION)
         self.assertEqual(0, result.returncode, result.stderr)
         self.manifest.write_bytes(result.stdout)
-        command = ["python3", str(FETCH), "--endpoint", self.endpoint, "fetch", "--path", str(self.cache),
+        # The limit is set in the child before exec: preexec_fn is unsafe with FakeHub's threads.
+        limited = ["python3", "-c", "import os, resource, sys; resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256)); "
+                   "os.execvp(sys.argv[1], sys.argv[1:])"]
+        command = [*limited, "python3", str(FETCH), "--endpoint", self.endpoint, "fetch", "--path", str(self.cache),
                    "--manifest", str(self.manifest), "--manifest-sha256", hashlib.sha256(result.stdout).hexdigest(),
                    "--revision-metadata", METADATA]
-        result = subprocess.run(command, capture_output=True, timeout=60,
-                                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256)))
+        result = subprocess.run(command, capture_output=True, timeout=60)
         self.assertEqual(0, result.returncode, result.stderr)
         for name, body in FakeHub.files.items():
             self.assertEqual(body, (self.cache / name).read_bytes())
