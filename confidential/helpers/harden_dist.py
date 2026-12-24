@@ -21,8 +21,8 @@ FORK_HASHES = {
     "engine": "c4451074d3d79f57a26b9239c79afbd41b351f92216767b8de8339ab442d44b4",
     "network": "806bd271701198f1d636871e958a16228fdd037ae4aad64d65eb81cc34923e5e",
     "disagg_service": "4f6fd14d8c45b3d6e79d73771e6b75ef761bc593f5e6131ee4708ba157f8c275",
-    "decode": "969d94878d8f3e197f302638f6f8b74915b054048e5e4874b1ed873a6b2bf947",
-    "conn": "b360bc893652203b447537b44341c72db9dafcd4911c87a95c037693d173c8d6",
+    "decode": "1383a85690ce41ac274a92d4bc783d76ea0cfc481bb492b7c8e77ca109761880",
+    "conn": "de6a75c7683adc07cfd6984e6a4cf38945d2349d028e1c25c0939d59b1ca90bd",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
 PATHS = {"bootstrap": "srt/distributed/bootstrap.py", "engine": "srt/entrypoints/engine.py",

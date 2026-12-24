@@ -20,6 +20,7 @@ Usage:
     python -m pytest test/registered/unit/mem_cache/test_decode_radix_lock_ref.py -v
 """
 
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -460,16 +461,12 @@ class TestDecodeLockRefScenarios(CustomTestCase):
 
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
         queue.retracted_queue = []
-        queue.num_reserved_decode_tokens = 0
         queue._num_published_destinations = 0
         queue.transfer_queue = SimpleNamespace(
             queue=decode_queue(ListKind.PD_RECEIVING)
         )
         queue._resolve_pending_reqs = MagicMock()
         queue._update_handshake_waiters = MagicMock()
-        queue._uses_swa_tail_prealloc = MagicMock(return_value=True)
-        queue._window_tails = MagicMock(return_value={"swa": 8})
-        queue._prealloc_required = MagicMock(return_value=(8, {"swa": 8}))
         queue._storage = MagicMock()
         queue._storage.return_value.retained_window_lengths.return_value = {"swa": 32}
         queue._match_prefix_and_lock = MagicMock(
@@ -530,6 +527,19 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue.scheduler = scheduler
         return queue, req, lock
 
+    def _bind_swa_tail_preallocator(self, queue):
+        queue.scheduler.tp_worker.is_hybrid_swa = True
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            full_counters=True,
+            bind_window_tails=True,
+        )
+        queue.preallocator.storage = queue._storage
+        queue.preallocator.window_tails = MagicMock(return_value={"swa": 8})
+
     def test_move_preallocated_rechecks_budget_after_lock(self):
         queue, req, lock = self._swa_tail_prealloc_queue()
         # Admission rejection must release the matched-node lock, including
@@ -538,7 +548,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         allocator.full_available_size.return_value = 3
         allocator.window_capacity_and_available.return_value = (32, 32)
         queue.tree_cache.window_evictable_size.return_value = 0
-        queue.scheduler.tp_worker.is_hybrid_swa = True
+        self._bind_swa_tail_preallocator(queue)
         queue.tree_cache.full_evictable_size.side_effect = lambda: (
             0 if queue._match_prefix_and_lock.called else 32
         )
@@ -558,7 +568,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         self.assertEqual(lock_calls, ["release_swa", "unlock"])
         self.assertIsNone(req.lock)
         # Each window's tail is sized from the post-lock fill length.
-        queue._window_tails.assert_called_with(8)
+        queue.preallocator.window_tails.assert_called_with(8)
         queue._match_prefix_and_lock.assert_called_once_with(req)
 
     def test_move_preallocated_prealloc_cap_releases_matched_lock(self):
@@ -575,7 +585,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         allocator.window_capacity_and_available.return_value = (32, 32)
         queue.tree_cache.window_evictable_size.return_value = 0
         queue.tree_cache.full_evictable_size.return_value = 0
-        queue.scheduler.tp_worker.is_hybrid_swa = True
+        self._bind_swa_tail_preallocator(queue)
 
         preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
@@ -668,7 +678,9 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             tree_cache=cache,
             model_config=None,
             spec_algorithm=None,
+            device="cpu",
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
+            _promote_ready_grammar_requests=lambda: None,
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(

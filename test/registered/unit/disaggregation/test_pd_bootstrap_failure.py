@@ -16,10 +16,8 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.index_log import IndexExchangeLog
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo,
-    MooncakeKVManager,
-)
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.mooncake.peer import MooncakePeer
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -34,21 +32,17 @@ class _TestSender(CommonKVSender):
         raise NotImplementedError
 
 
-def _registration(*, session_id: str, port: int) -> KVArgsRegisterInfo:
-    return KVArgsRegisterInfo(
-        endpoint="127.0.0.1",
-        dst_port=port,
-        mooncake_session_id=session_id,
-        dst_kv_ptrs=[],
-        dst_aux_ptrs=[],
-        dst_state_data_ptrs=[],
-        dst_tp_rank=0,
-        dst_attn_tp_size=1,
-        dst_kv_item_len=0,
-        dst_state_item_lens=[],
-        dst_state_dim_per_tensor=[],
-        dst_kv_layer_ids=[],
-        dst_state_layer_ids=[],
+def _registered_peer(*, session_id: str, port: int) -> MooncakePeer:
+    return MooncakePeer(
+        addr=("127.0.0.1", port),
+        session_id=session_id,
+        remote=None,
+        keys=None,
+        layout=None,
+        layout_rejection=None,
+        dcp_token_item_lens=None,
+        has_elided_kv=False,
+        state_strides_validated=True,
     )
 
 
@@ -80,11 +74,11 @@ def _prefill_manager(*, registered_ports, failed_ports=()):
     mgr.is_dummy_cp_rank = False
     mgr.bootstrap_timeout = 300
     mgr.session_lock = threading.Lock()
-    mgr.decode_kv_args_table = {
-        f"decode-{port}": _registration(session_id=f"decode-{port}", port=port)
+    mgr._peers = {
+        f"decode-{port}": _registered_peer(session_id=f"decode-{port}", port=port)
         for port in registered_ports
     }
-    mgr.failed_sessions = {f"decode-{port}" for port in failed_ports}
+    mgr.failed_peers = {mgr._peers[f"decode-{port}"] for port in failed_ports}
     return mgr
 
 

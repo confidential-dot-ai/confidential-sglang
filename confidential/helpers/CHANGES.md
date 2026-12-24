@@ -509,3 +509,18 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   replay on CUDA. No new route. Pin moved for `http` `24cafceb…d19e`;
   `launch` unchanged.
 - `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to fe7e78dd89 (2026-12-24)
+
+- `harden_dist.py`: `common/conn.py` lets a prefill engine deregister its ranks
+  on a role switch (#57871): a generation header on the bootstrap server's
+  replies and a `DELETE /route` on that same server, which stays on loopback.
+  `decode.py` moves preallocation pricing to `mem_cache/decode_prealloc.py`
+  (#60927 to #60932). No new listener; the edits still apply once. Pins moved
+  for decode `1383a856…1880` and conn `de6a75c7…90bd`; other files unchanged.
+- `harden_http.py`: `http_server.py` widens the joint-schema warmup check to
+  more architectures. No new route. Pin moved for `http` `f35e58b7…7210`;
+  `launch` unchanged.
+- `harden_media.py`: no pinned media file changed. DeepSeek-V4.1 images now go
+  through `media_artifacts/base.py` (#58559), which reads inputs with the
+  hardened `read_media_bytes` and `media_io` loaders.
