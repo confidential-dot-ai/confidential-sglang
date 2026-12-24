@@ -2,11 +2,13 @@
 (python3 -m pytest confidential/tests/tools)."""
 
 import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -37,7 +39,9 @@ def worker(mode, port, bootstrap=None):
                "--disaggregation-mode", mode, "--port", str(port)]
     if bootstrap:
         command += ["--disaggregation-bootstrap-port", str(bootstrap)]
-    return {"command": command, "env": {"SGLANG_CACHE_DIR": "/tmp/dsv41/kernel-cache"}}
+    cache = "/tmp/dsv41/kernel-cache"
+    return {"command": command, "env": {"SGLANG_CACHE_DIR": cache,
+                                        **{name: f"{cache}/{name.lower()}" for name in capture.CACHE_ENV}}}
 
 
 def pair_spec(**config):
@@ -70,11 +74,22 @@ def test_spec_of_another_image_is_refused():
         capture.effective_spec(spec, ENGINE, True)
 
 
-def test_unresolved_env_is_refused():
+def test_unresolved_env_is_left_out():
     spec = pair_spec()
     spec["env"].append({"name": "TOKEN", "valueFrom": {"secretKeyRef": {}}})
-    with pytest.raises(capture.InputError, match="resolved"):
-        capture.effective_spec(spec, ENGINE, None)
+    out, differences = capture.effective_spec(spec, ENGINE, None)
+    assert [item["name"] for item in out["env"]] == ["HOME", "HOSTNAME"]
+    assert differences == ["env TOKEN left out (no value)"]
+
+
+def test_config_json_equals_form_and_shape():
+    spec = pair_spec(parallelStart=False)
+    spec["args"] = ["--run-dir=/tmp/dsv41/pair", "--config-json=" + spec["args"][-1]]
+    out, _ = capture.effective_spec(spec, ENGINE, True)
+    assert out["args"][1].startswith("--config-json=") and config_of(out)["parallelStart"] is True
+    spec["args"] = ["--config-json", "[]"]
+    with pytest.raises(capture.InputError, match="workers"):
+        capture.pair_config(spec)
 
 
 def test_parallel_start_is_the_only_change_and_is_recorded():
@@ -119,6 +134,102 @@ def test_cache_dir_must_be_shared_and_below_tmp():
         capture.cache_dir(config)
 
 
+def test_compiler_caches_must_be_inside_the_cache_dir():
+    config = config_of(pair_spec())
+    capture.cache_dir(config)
+    del config["workers"][1]["env"]["TORCH_EXTENSIONS_DIR"]
+    with pytest.raises(capture.InputError, match="TORCH_EXTENSIONS_DIR"):
+        capture.cache_dir(config)
+    config = config_of(pair_spec())
+    config["workers"][0]["env"]["TILELANG_CACHE_DIR"] = "/tmp/tilelang"
+    with pytest.raises(capture.InputError, match="TILELANG_CACHE_DIR"):
+        capture.cache_dir(config)
+    config["workers"][0]["env"]["TILELANG_CACHE_DIR"] = "/tmp/dsv41/kernel-cache/tilelang"
+    config["workers"][0]["env"]["DG_JIT_CACHE_DIR"] = "/tmp/dsv41/kernel-cache/deep_gemm:/tmp/.dj"
+    with pytest.raises(capture.InputError, match="DG_JIT_CACHE_DIR"):
+        capture.cache_dir(config)
+
+
+def test_seed_url_template_needs_http_and_revision():
+    assert capture.seed_url_template("https://m/kc/resolve/{revision}/manifest.json")
+    for template in ("https://m/kc/resolve/manifest.json", "file:///etc/{revision}"):
+        with pytest.raises(capture.InputError):
+            capture.seed_url_template(template)
+
+
+def test_manifest_script_contract(tmp_path):
+    good = tmp_path / "good.py"
+    good.write_text("""import hashlib, json, re, sys
+from pathlib import Path
+directory, image, plan = Path(sys.argv[1]), sys.argv[sys.argv.index("--engine-image") + 1], sys.argv[-1]
+files = [{"content_sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "path": p.relative_to(directory).as_posix(),
+          "size": p.stat().st_size} for p in sorted(directory.rglob("*")) if p.is_file()]
+print(json.dumps({"files": files, "immutable_revision": "sha256-" + image.split("@sha256:")[1] + "-" + plan}))
+""")
+    capture.check_manifest_script(good, "dsv41")
+    bad = tmp_path / "bad.py"
+    bad.write_text("import sys\nsys.exit('not an image')\n")
+    with pytest.raises(capture.InputError, match="expected manifest"):
+        capture.check_manifest_script(bad, "dsv41")
+
+
+def test_model_path_cannot_inject_mount_options():
+    config = config_of(pair_spec())
+    for path in ("/mnt/models/persistent,src=/etc", "/mnt/models/../etc", "/mnt/models persistent", "relative"):
+        config["modelGate"] = ["/usr/local/bin/wait-for-model", f"--path={path}", f"--expected-verity-root={ROOT}"]
+        with pytest.raises(capture.InputError, match="path"):
+            capture.model_gate(config)
+
+
+def layout(config):
+    workers = []
+    for item in config["workers"]:
+        command = [arg for arg in item["command"] if not arg.startswith("--served-model-name")]
+        workers.append({"name": "w", "command": command[:3] + ["--model-path", "/mnt/c8s-data/models/m"] + command[3:],
+                        "env": {**item["env"], "CUDA_VISIBLE_DEVICES": "0"}})
+    return {"layout": "p", "paths": {"model": "/mnt/c8s-data/models/m"}, "plan": {"workers": workers},
+            "target": {"gpu_count": 4, "gpu_models": ["B300", "GB300"]}}
+
+
+GPUS = ["NVIDIA B300 SXM6 AC, 580.00"] * 4
+
+
+def test_spec_and_builder_must_match_the_plan():
+    config = config_of(pair_spec())
+    plan = layout(config)
+    capture.check_plan(plan, config, GPUS)
+    with pytest.raises(capture.InputError, match="GPUs"):
+        capture.check_plan(plan, config, GPUS[:3])
+    with pytest.raises(capture.InputError, match="are not"):
+        capture.check_plan(plan, config, ["NVIDIA B200, 580.00"] * 4)
+    other = json.loads(json.dumps(plan))
+    other["plan"]["workers"][0]["command"] += ["--grammar-backend", "device_fsm"]
+    with pytest.raises(capture.InputError, match="flags"):
+        capture.check_plan(other, config, GPUS)
+    arch = json.loads(json.dumps(config))
+    arch["workers"][0]["env"]["TORCH_CUDA_ARCH_LIST"] = "9.0"
+    with pytest.raises(capture.InputError, match="TORCH_CUDA_ARCH_LIST"):
+        capture.check_plan(plan, arch, GPUS)
+    other = json.loads(json.dumps(plan))
+    other["plan"]["workers"][2]["env"]["SGLANG_TOOL_STRICT_LEVEL"] = "1"
+    with pytest.raises(capture.InputError, match="SGLANG_TOOL_STRICT_LEVEL"):
+        capture.check_plan(other, config, GPUS)
+    other["plan"]["workers"].pop()
+    with pytest.raises(capture.InputError, match="workers"):
+        capture.check_plan(other, config, GPUS)
+
+
+def test_kit_modes_and_owners(monkeypatch):
+    sent = {}
+    monkeypatch.setattr(capture.subprocess, "run", lambda command, **kw: sent.setdefault(len(sent), kw.get("input")))
+    builder = capture.Builder("root@builder", Path("key"), Path("known"), "/var/lib/w")
+    builder.put({"run_pair.py": b"x"}, {"pair-container.json": b"{}"})
+    with tarfile.open(fileobj=io.BytesIO(sent[1])) as tar:
+        found = {info.name: (oct(info.mode), info.uid) for info in tar.getmembers()}
+    assert found == {"kit": ("0o755", 0), "kit/run_pair.py": ("0o644", 0),
+                     "kit/pair-container.json": ("0o600", capture.UID)}
+
+
 def test_model_gate_must_pin_a_verity_root():
     config = config_of(pair_spec())
     config["modelGate"] = ["/usr/local/bin/wait-for-model", "--path=/mnt/models/persistent"]
@@ -133,8 +244,17 @@ def test_dry_run_prints_the_parameters(tmp_path):
                              "--pair-spec", str(spec), "--model-device", "/dev/vdb", "--verity-salt", SALT,
                              "--verity-data-blocks", "8", "--dry-run"], check=True, capture_output=True, text=True)
     assert f"ENGINE={ENGINE}\n" in result.stdout
-    assert '"sha256-<kernel fingerprint>-dsv41"' in result.stdout
-    assert '"parallelStart set to true"' in result.stdout
+    assert f'"sha256-{DIGEST}-dsv41"' in result.stdout
+    assert '"differences": []' in result.stdout
+
+
+def test_dry_run_needs_the_model_device(tmp_path):
+    spec = tmp_path / "pair.json"
+    spec.write_text(json.dumps(pair_spec()))
+    result = subprocess.run([sys.executable, str(TOOL / "capture.py"), "--engine-image", ENGINE, "--plan", "dsv41",
+                             "--pair-spec", str(spec), "--verity-salt", SALT, "--verity-data-blocks", "8",
+                             "--dry-run"], capture_output=True, text=True)
+    assert result.returncode == 2 and "--model-device" in result.stderr
 
 
 def test_capture_needs_the_builder_inputs(tmp_path):
@@ -181,6 +301,31 @@ def test_snapshot_refuses_a_fifo(tmp_path):
     cache = tmp_path / "cache"
     cache.mkdir()
     os.mkfifo(cache / "pipe")
+    with pytest.raises(snapshot.SnapshotError, match="regular"):
+        snapshot.snapshot(cache, tmp_path / "seed")
+
+
+def test_seed_files_are_regular_files_inside_the_seed(tmp_path):
+    seed = tmp_path / "seed"
+    (seed / "triton/abc").mkdir(parents=True)
+    (seed / "triton/abc/kernel.cubin").write_bytes(b"x")
+    (seed / "triton/--checkpoint=1").write_bytes(b"")
+    os.symlink(tmp_path, seed / "out")
+    (tmp_path / "secret").write_text("s")
+    assert snapshot.seed_files(seed, ["triton/abc/kernel.cubin", "triton/--checkpoint=1"]) == (
+        b"triton/abc/kernel.cubin\0triton/--checkpoint=1\0")
+    for path in ("../secret", "/etc/passwd", "out/secret", "triton/abc", "triton/./abc/kernel.cubin", "-x", ""):
+        with pytest.raises(snapshot.SnapshotError):
+            snapshot.seed_files(seed, [path])
+
+
+def test_snapshot_refuses_a_fifo_behind_a_linked_directory(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    os.mkfifo(target / "pipe")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    os.symlink(target, cache / "linked")
     with pytest.raises(snapshot.SnapshotError, match="regular"):
         snapshot.snapshot(cache, tmp_path / "seed")
 
@@ -235,6 +380,16 @@ def test_fingerprint_changes_with_a_kernel_or_a_library(tmp_path):
     assert changed != base
     (root / "kernels/jit/csrc/topk.cu").write_text("__global__ void topk(int k) {}\n")
     assert fingerprint_of(root) != changed
+
+
+def test_fingerprint_changes_with_the_plan(tmp_path):
+    root = package(tmp_path / "sglang")
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"workers": 3}')
+    base = fingerprint.collect(root, {}, plan)
+    plan.write_text('{"workers": 4}')
+    assert fingerprint.fingerprint(fingerprint.collect(root, {}, plan)) != fingerprint.fingerprint(base)
+    assert "layout" not in fingerprint.collect(root, {})
 
 
 def test_fingerprint_ignores_other_python(tmp_path):

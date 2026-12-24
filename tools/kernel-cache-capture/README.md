@@ -7,11 +7,14 @@ A **seed** is a warm copy of that directory. A deployment fetches it before the
 model gate, checks every file against a pinned manifest, and skips most of the
 compile (confidential-inference chart, `inference.pair.kernelCache.seed`).
 
-A seed belongs to one set of kernel inputs and one launch plan. Its revision
-is `sha256-<kernel fingerprint>-<plan>` (below), so the seed of a new engine
-image can be made when the image is released, before any deployment needs it,
-and an image that changes no kernel reuses the seed of the one before. This
-tool does that on a GPU builder, with one command or one workflow run.
+A seed belongs to one engine image (or one set of kernel inputs) and one
+launch plan. Its revision is `sha256-<engine image digest>-<plan>`, or with
+`--key fingerprint` `sha256-<kernel fingerprint>-<plan>` (below), so that an
+image that changes no kernel reuses the seed of the one before. This tool captures a seed on a GPU
+builder, with one command or one workflow run, by hand: the image release does
+not run it. Its inputs come from the release's chart values (`helm template`,
+no running deployment needed) and the plan's model volume, so run it for each
+image and plan a release deploys, before the deployment rolls out.
 
 ## The kernel fingerprint
 
@@ -29,7 +32,10 @@ cache:
 - the SHA-256 of every kernel source in the sglang package: every C, C++ or
   CUDA file, and every Python file that defines a Triton, TileLang or CuTe DSL
   kernel or calls `torch.compile` (`KERNEL_PATTERN`). Tests and benchmarks are
-  left out.
+  left out;
+- the SHA-256 of the plan file, `/opt/sglang/layouts/<plan>.json`: its worker
+  flags, env and CUDA-graph shapes decide what is compiled, so a plan changed
+  under the same name gets a new seed.
 
 A change to anything else (the pair supervisor, the model gate, fetch-model,
 grammar or HTTP code) keeps the fingerprint, so the seed is reused. Diff the
@@ -37,8 +43,9 @@ grammar or HTTP code) keeps the fingerprint, so the seed is reused. Diff the
 when the seed has a top-level cache directory that `CACHE_DIRS` does not name,
 so a new cache gets its packages listed before a seed relies on it.
 
-`--key engine` keys the seed by the engine image digest instead,
-`sha256-<engine image digest>-<plan>`, as seeds were keyed before.
+`--key fingerprint` keys the seed by it. The default, `--key engine`, keys
+the seed by the engine image digest, `sha256-<engine image digest>-<plan>`,
+the only form the chart accepts today (below).
 
 ### Migration
 
@@ -53,7 +60,7 @@ files are served.
 - The confidential-inference chart today refuses a seed whose revision is not
   `sha256-<engine image digest>-<plan>`. Deploying a fingerprint-keyed seed
   needs the chart to take the fingerprint (or the revision) as a value next to
-  the manifest; until then, capture with `--key engine`.
+  the manifest; until then, `--key engine` (the default) is the key to use.
 - `scripts/kernel-cache-manifest.py` derives the revision from the digest of
   `--engine-image`; the capture passes `kernel-cache@sha256:<fingerprint>` so
   that it writes the fingerprint revision unchanged.
@@ -87,8 +94,12 @@ captured again.
 1. **health**: `nvidia-smi` answers within 60 s, Docker answers, the NVIDIA CDI
    spec exists, the model device exists. A driver that hangs at boot fails
    here; restart the builder and run again.
-2. **fingerprint**: pull the engine image by digest and compute its kernel
-   fingerprint, which names the seed.
+2. **fingerprint**: pull the engine image by digest, compute its kernel
+   fingerprint, which names the seed, and read the plan from the image. The
+   capture stops unless the plan exists, each worker of the spec runs its plan
+   worker's flags (except those the chart sets: model path and name, host,
+   warmups) and env (except `CUDA_VISIBLE_DEVICES` and `SGLANG_HOST_IP`, set by
+   `sglang-pair`), and the builder has exactly the plan's GPU count and model.
 3. **prepare**: map the model volume as a
    read-only dm-verity device with the root hash that the pair's model gate
    pins, and mount its EROFS read-only. There is no full-disk verity scan:
@@ -101,38 +112,61 @@ captured again.
    the unmodified gate sees the mapping. `guest/run_pair.py` runs the image's
    own `sglang-pair` and only sends worker and gate output to log files.
 5. **status** (polled): ready when the supervisor's `/readyz` answers 200.
-6. **smoke**: one chat through the image's PD router on 127.0.0.1.
+6. **smoke**: one chat through the image's PD router on 127.0.0.1 (at most 12
+   tries of 2 minutes).
 7. **stop**: stop the pair; it must exit 0.
 8. **snapshot**: `guest/snapshot.py` copies the cache: it leaves out the
    top-level `nv/` (the CUDA cache, the only one the NVIDIA driver keys),
    replaces every symbolic link with its target's bytes, and keeps empty files
    (commit markers). Then the framework's `scripts/kernel-cache-manifest.py`
    writes `manifest.json`, both in the engine image with no network.
-9. **logs**, **cleanup**: archive the logs, unmount, remove the mapping. The
-   work directory stays on the builder.
+   Only regular files inside the seed tree go into `seed.tar`: a manifest path
+   that is absolute, has a `.` or `..` part, starts with `-` or goes through a
+   link stops the capture.
+9. **logs**, **cleanup**: archive the phase logs and the supervisor's records,
+   remove this capture's containers, unmount, remove the mapping it made, and
+   delete the spec and parameters from the work directory. The raw worker and
+   gate output stays in `<work>/capture` on the builder and is not in the
+   archive. The rest of the work directory stays; delete old ones by hand.
+
+Each run uses a new work directory, so a failed run does not block the next.
+A run that ends without cleanup (a killed client, a cancelled workflow) leaves
+its pair container or the model mapping; the next capture refuses to start
+until `guest/capture.sh <that work directory> cleanup` runs on the builder.
 
 The output directory gets `manifest.json`, `seed.tar` (the files the manifest
-lists), `fingerprint.json`, `summary.json` (revision, fingerprint, manifest SHA-256, file count and bytes, layout
-SHA-256, GPUs and driver, phase times, the spec changes) and `logs.tar.gz`.
+lists), `fingerprint.json`, `layout.json` (the plan), `gpus.csv`,
+`summary.json` (revision, fingerprint, manifest SHA-256, file count and bytes,
+SHA-256 of the plan, of the pair spec run and of the manifest script, GPUs and
+driver, phase times, the spec changes) and `logs.tar.gz`.
 
 ## Inputs
 
 - `--engine-image`: `ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:<digest>`.
 - `--plan`: the launch plan, `/opt/sglang/layouts/<plan>.json` in the image.
-- `--pair-spec`: the rendered `sglang-pair` container of a deployment of this
-  image and plan (`image`, `command`, `args`, `env` with resolved values), for
-  example from `helm template` of the confidential-inference chart. The tool
-  refuses a spec of another image digest. It changes only `parallelStart`
-  (`--parallel-start true`, the default, as the seed does not depend on it);
-  the change is recorded in `summary.json`.
+- `--pair-spec`: the rendered `sglang-pair` container of this image and plan
+  (`image`, `command`, `args`, `env`), for example from `helm template` of the
+  confidential-inference chart with the release's values. The tool refuses a
+  spec of another image digest or plan. It must hold no secret values: the
+  spec is copied to the builder and, in the workflow, is a public input. An
+  env entry without a value (a `valueFrom`) is left out. With
+  `--parallel-start true|false` it sets `parallelStart`; the default `spec`
+  keeps the spec's, the deployment's start mode. The changes are recorded in
+  `summary.json`. Each worker must set `SGLANG_CACHE_DIR` below `/tmp` and
+  the compiler caches whose default is elsewhere (`CACHE_ENV` in
+  `capture.py`) inside it, as the plans do; any other compiler cache it sets
+  must be inside it too, so the seed holds every cache.
 - `--model-device`, `--verity-salt`, `--verity-data-blocks`
   (`--verity-hash-offset`, default data blocks x 4096): the model volume the
   spec's model gate pins, as a block device on the builder. The root hash is
   the gate's `--expected-verity-root`.
 - `--manifest-script`: `scripts/kernel-cache-manifest.py` of the
-  confidential-inference release that will deploy the seed.
+  confidential-inference release that will deploy the seed (the workflow
+  takes its commit SHA, `framework_ref`). Before connecting to the builder
+  the tool runs it on a one-file cache and stops unless it writes the
+  expected revision and files.
 - `--builder`, `--ssh-key`, `--known-hosts`: the builder.
-- `--key fingerprint|engine` (default `fingerprint`) and
+- `--key engine|fingerprint` (default `engine`) and
   `--seed-url-template`, for example
   `https://<model server>/<repository>/resolve/{revision}/<a file every seed has>`.
 
@@ -150,8 +184,9 @@ pins, not through where they were built.
 - Docker with the NVIDIA CDI spec (`nvidia.com/gpu=all`), `dmsetup`
   (`--dmsetup` for another path), `curl`, `python3`, `tar`.
 - The model volume attached as a block device, and about 50 GiB free for the
-  engine image and the work directory (`/var/lib/kernel-cache-capture/<revision>`,
-  or `--work`).
+  engine image and the work directory
+  (`/var/lib/kernel-cache-capture/<digest>-<plan>-<UTC time>`, or a new
+  `--work`).
 - SSH as root, or as a user with passwordless `sudo`.
 
 ## Run it
@@ -168,12 +203,14 @@ tools/kernel-cache-capture/capture.py \
 ```
 
 Or run the **kernel-cache-seed** workflow (Actions, Run workflow) with the same
-inputs; the pair spec goes in as `gzip -c pair-container.json | base64 -w0`.
-The workflow runs one capture at a time and uploads the output as the artifact
-`kernel-cache-seed`.
+inputs (it takes only engine images of this repository); the pair spec goes in as `gzip -c pair-container.json | base64 -w0`.
+The workflow runs only from `main`, one capture at a time, with a 4-hour
+ready timeout, and uploads the output as the artifact `kernel-cache-seed`.
+Its inputs, summary and artifact are public with this repository.
 
-The workflow needs the protected environment `kernel-cache-builder` with
-these secrets:
+The workflow needs the protected environment `kernel-cache-builder`, limited
+to the `main` branch with a required reviewer (its secrets reach the builder
+as root), with these secrets:
 
 | Secret | What |
 | --- | --- |
@@ -186,5 +223,7 @@ these secrets:
 Serve `seed.tar` unpacked with `manifest.json` at the root and each file at
 `confidential-ai/kernel-cache/resolve/<revision>/<path>` on the model server of
 the deployment, and set the same manifest in
-`inference.pair.kernelCache.seed.manifest`. The model server should check every
-file against the manifest before serving it.
+`inference.pair.kernelCache.seed.manifest`. That pinned manifest (its SHA-256
+is `manifest_sha256` in `summary.json`) is the trust anchor: the deployment
+checks every file against it. The model server should also check every file
+against the manifest before serving it.

@@ -8,7 +8,10 @@ name: kernel-cache-seed
 #
 # The builder's address and SSH credentials come from the protected
 # environment kernel-cache-builder (secrets BUILDER_SSH_TARGET,
-# BUILDER_SSH_KEY, BUILDER_KNOWN_HOSTS).
+# BUILDER_SSH_KEY, BUILDER_KNOWN_HOSTS). That environment must allow only the
+# main branch and need a reviewer; the job also runs only from main. The
+# inputs, the step summary and the artifact are public with this repository:
+# the pair spec must hold no secret values.
 
 on:
   workflow_dispatch:
@@ -34,16 +37,16 @@ on:
       parallel_start:
         description: Start the workers together (true), one at a time (false), or as the spec says (spec)
         type: choice
-        options: ["true", "false", "spec"]
-        default: "true"
+        options: ["spec", "true", "false"]
+        default: "spec"
       framework_ref:
-        description: confidential-inference ref of scripts/kernel-cache-manifest.py
-        default: main
+        description: confidential-inference commit (40 hex) of scripts/kernel-cache-manifest.py, from the release that deploys the seed
+        required: true
       key:
-        description: Key the seed by the image's kernel fingerprint or by its digest
+        description: Key the seed by the image's digest (what the chart accepts today) or by its kernel fingerprint
         type: choice
-        options: ["fingerprint", "engine"]
-        default: fingerprint
+        options: ["engine", "fingerprint"]
+        default: engine
       seed_url_template:
         description: Optional URL of a published seed with {revision}; a 200 skips the capture
         default: ""
@@ -60,7 +63,12 @@ jobs:
   capture:
     name: capture
     runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
     environment: kernel-cache-builder
+    # GitHub-hosted runners stop a job at 6 hours: the pull, a 4-hour ready
+    # timeout, the bounded smoke and the snapshot fit in it. A cancelled job
+    # leaves the pair and the model mapping on the builder; the next capture
+    # refuses to start until `capture.sh <work directory> cleanup` runs there.
     timeout-minutes: 360
     steps:
       - name: checkout
@@ -68,6 +76,15 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: tools/kernel-cache-capture
+
+      - name: check the image and the framework ref
+        env:
+          ENGINE_IMAGE: ${{ inputs.engine_image }}
+          FRAMEWORK_REF: ${{ inputs.framework_ref }}
+        run: |
+          [[ "$ENGINE_IMAGE" =~ ^ghcr\.io/confidential-dot-ai/confidential-sglang/engine@sha256:[0-9a-f]{64}$ ]] ||
+            { echo "engine_image is not an engine image of this repository" >&2; exit 1; }
+          [[ "$FRAMEWORK_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "framework_ref is not a commit SHA" >&2; exit 1; }
 
       - name: checkout the manifest script
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -112,7 +129,7 @@ jobs:
             --manifest-script framework/scripts/kernel-cache-manifest.py \
             --builder "$BUILDER" --ssh-key "$RUNNER_TEMP/kcc/id" --known-hosts "$RUNNER_TEMP/kcc/known_hosts" \
             --key "$KEY" ${SEED_URL_TEMPLATE:+--seed-url-template "$SEED_URL_TEMPLATE"} \
-            --out "$RUNNER_TEMP/kcc/out"
+            --ready-timeout 14400 --out "$RUNNER_TEMP/kcc/out"
           python3 - "$RUNNER_TEMP/kcc/out/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           s = json.load(open(sys.argv[1]))

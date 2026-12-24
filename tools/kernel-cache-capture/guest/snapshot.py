@@ -34,15 +34,37 @@ class SnapshotError(ValueError):
     pass
 
 
+def copy_file(source: str | Path, dest: str | Path) -> None:
+    """Copy a regular file; refuse a device, socket or FIFO (also inside a linked directory)."""
+    if not stat.S_ISREG(os.stat(source).st_mode):
+        raise SnapshotError(f"{source} is not a regular file")
+    shutil.copyfile(source, dest)
+
+
 def copy_target(link: Path, dest: Path) -> dict:
     target = Path(os.path.realpath(link))
     if not target.exists():
         raise SnapshotError(f"{link} is a broken link ({os.readlink(link)})")
     if target.is_dir():
-        shutil.copytree(target, dest, symlinks=False)
+        shutil.copytree(target, dest, symlinks=False, copy_function=copy_file)
     else:
-        shutil.copyfile(target, dest)
+        copy_file(target, dest)
     return {"path": str(dest), "link": os.readlink(link), "target": str(target), "dir": target.is_dir()}
+
+
+def seed_files(seed: Path, paths: list[str]) -> bytes:
+    """`paths` as a NUL-separated tar file list, if each is a regular file inside `seed` reached
+    through directories only: no absolute path, no `.` or `..` part, no leading `-`, no link."""
+    for path in paths:
+        parts = path.split("/")
+        if not path or "\0" in path or path.startswith(("/", "-")) or any(part in ("", ".", "..") for part in parts):
+            raise SnapshotError(f"{path!r} is not a relative path inside the seed")
+        for depth in range(1, len(parts)):
+            if not stat.S_ISDIR(os.lstat(seed.joinpath(*parts[:depth])).st_mode):
+                raise SnapshotError(f"{path!r} goes through a link or a file")
+        if not stat.S_ISREG(os.lstat(seed.joinpath(*parts)).st_mode):
+            raise SnapshotError(f"{path!r} is not a regular file")
+    return b"".join(path.encode() + b"\0" for path in paths)
 
 
 def snapshot(cache: Path, out: Path) -> list[dict]:
@@ -72,8 +94,9 @@ def snapshot(cache: Path, out: Path) -> list[dict]:
             else:
                 raise SnapshotError(f"{source} is not a regular file")
     for path in out.rglob("*"):
-        if path.is_symlink():
-            raise SnapshotError(f"{path} is still a link")
+        mode = path.lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise SnapshotError(f"{path} is not a regular file or a directory")
     return replaced
 
 

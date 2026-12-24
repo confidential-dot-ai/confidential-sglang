@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The kernel fingerprint of an engine image: a hash of what produces the kernels in its cache.
 
-    fingerprint.py [--sglang-root <dir>] > fingerprint.json
+    fingerprint.py [--sglang-root <dir>] [--layout <plan file>] > fingerprint.json
 
 Runs inside the engine image (no GPU, no network). A seed keyed by this
 fingerprint (revision sha256-<fingerprint>-<plan>) stays valid across image
@@ -26,8 +26,10 @@ The inputs, as canonical JSON (sorted keys, no spaces):
   time, or (2) a Python file whose text matches KERNEL_PATTERN: it defines a
   Triton, TileLang or CuTe DSL kernel or calls torch.compile. Other Python
   files do not change the fingerprint.
-
-The launch plan is not an input: it is the other half of the revision.
+- "layout": with --layout, the SHA-256 of the launch plan file. The plan's
+  name is the other half of the revision; its content (worker flags, env,
+  CUDA-graph shapes) also decides what is compiled, so a plan changed under
+  the same name gets a new fingerprint.
 """
 
 from __future__ import annotations
@@ -111,13 +113,16 @@ def fingerprint(inputs: dict) -> str:
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def collect(root: Path, environ: dict[str, str]) -> dict:
-    return {
+def collect(root: Path, environ: dict[str, str], layout: Path | None = None) -> dict:
+    inputs = {
         "distributions": versions(distributions()),
         "cuda_arch_list": arch_list(environ),
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
         "kernel_sources": kernel_sources(root),
     }
+    if layout is not None:
+        inputs["layout"] = hashlib.sha256(layout.read_bytes()).hexdigest()
+    return inputs
 
 
 def sglang_root() -> Path:
@@ -130,8 +135,9 @@ def sglang_root() -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sglang-root", type=Path, help="the sglang package directory (default: the importable one)")
+    parser.add_argument("--layout", type=Path, help="the launch plan file, /opt/sglang/layouts/<plan>.json")
     args = parser.parse_args()
-    inputs = collect(args.sglang_root or sglang_root(), dict(os.environ))
+    inputs = collect(args.sglang_root or sglang_root(), dict(os.environ), args.layout)
     json.dump({"fingerprint": fingerprint(inputs), "inputs": inputs}, sys.stdout, indent=1, sort_keys=True)
     print()
     return 0
