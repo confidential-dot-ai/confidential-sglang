@@ -352,6 +352,15 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
 - Tests: `test_pair_supervisor.py` (the key is an optional boolean; decode
   runs while prefill still loads, and the pair is ready only once both are).
 
+## sglang-pair: the startup limit ends at readiness (2026-12-24)
+
+- `confidential/helpers/pair_supervisor.py`: `startupTimeoutSeconds` counts
+  until every worker has been ready once. Before, a pair older than the limit
+  stopped with `startup_timeout` at the first HTTP answer that took over 0.5 s;
+  now it stops after three such answers in a row, as a younger pair does.
+- Tests: `test_pair_supervisor.py` (one late answer past the limit keeps the
+  pair, three stop it; a worker that was never ready still times out).
+
 ## A stream refused before any output gets its HTTP status (2026-11-23)
 
 - `python/sglang/srt/entrypoints/openai/serving_base.py`

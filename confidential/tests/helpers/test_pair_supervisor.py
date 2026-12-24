@@ -385,6 +385,59 @@ class ProcessAcceptanceTests(unittest.TestCase):
             self.assertIn(("prefill", 1), [(r["role"], r.get("rank")) for r in records
                                            if r["event"] == "rank_progress_failed"])
 
+    def run_past_the_startup_limit(self, ready_first):
+        """A pair whose decode answers HTTP late once it has run longer than startupTimeoutSeconds."""
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config()
+            cfg["parallelStart"] = True
+            decode = Path(directory) / "decode"
+            for worker in cfg["workers"]:
+                worker["command"] = [sys.executable, str(Path(__file__).with_name("pair_fake_worker.py")),
+                                     "--port", str(worker["port"])]
+                worker["env"] = {"PAIR_TEST_CONTROL": str(Path(directory) / worker["role"])}
+            if not ready_first:
+                decode.write_text("stall")
+            supervisor = pair.Supervisor(cfg, Path(directory) / "run", ["GPU-fake-a", "GPU-fake-b"])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    supervisor.start()
+                    monitor = threading.Thread(target=supervisor.monitor, daemon=True)
+                    monitor.start()
+                    if ready_first:
+                        self.wait_for(lambda: supervisor.snapshot[0] == "ready")
+                    supervisor.started -= cfg["startupTimeoutSeconds"]
+                    if ready_first:
+                        decode.write_text("slow")
+                        self.wait_for(lambda: supervisor.http_state["decode"][2] == 1)
+                        decode.write_text("")
+                        self.wait_for(lambda: supervisor.http_state["decode"][2] == 0)
+                        self.wait_for(lambda: supervisor.snapshot[0] == "ready")
+                        self.assertTrue(monitor.is_alive())
+                        decode.write_text("slow")
+                    monitor.join(timeout=12)
+                    self.assertFalse(monitor.is_alive())
+                    self.assertTrue(supervisor.failed)
+                    misses = supervisor.http_state.get("decode", (0, False, 0, False))[2]
+                finally:
+                    supervisor.shutdown()
+            return [json.loads(line)["event"] for line in output.getvalue().splitlines()], misses
+
+    def wait_for(self, condition, seconds=6):
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(condition())
+
+    def test_a_late_answer_long_after_startup_is_not_a_startup_timeout(self):
+        events, misses = self.run_past_the_startup_limit(ready_first=True)
+        self.assertNotIn("startup_timeout", events)
+        self.assertEqual(3, misses)  # Three late answers in a row still stop the pair.
+
+    def test_a_worker_that_never_became_ready_still_times_out(self):
+        events, _ = self.run_past_the_startup_limit(ready_first=False)
+        self.assertIn("startup_timeout", events)
+
     def test_http_alive_gpu_progress_stalled_fails_and_stops_pair(self):
         self.exercise_failure("stall")
 
