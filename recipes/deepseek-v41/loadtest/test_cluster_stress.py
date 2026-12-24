@@ -43,6 +43,7 @@ class FakeGateway:
         self.busy_code = "inference_capacity"
         self.unauthorized = 0
         self.tool_names, self.prompt_heads, self.wrong_tool, self.health_delay = [], [], False, 0.0
+        self.health_auth = []
         self.port = free_port()
         self.counters = {"prompt": 0.0, "cached": 0.0, "generated": 0.0}
         # Served logprobs: "ok", "short" (one fewer than completion_tokens) or
@@ -65,8 +66,9 @@ class FakeGateway:
         return web.json_response({"data": [{"id": "fake-model"}]})
 
     async def health(self, request):
+        self.health_auth.append("authorization" in request.headers)
         await asyncio.sleep(self.health_delay)
-        return web.json_response({"ok": True, "key_sent": "authorization" in request.headers})
+        return web.json_response({"ok": True})
 
     async def down(self, request):
         self.down_until = time.time() + float(request.query["s"])
@@ -134,9 +136,16 @@ class FakeGateway:
             self.tool_names += [t["function"]["name"] for t in body["tools"]]
             self.prompt_heads.append(content[:40])
             choice_ = body.get("tool_choice")
-            name = choice_["function"]["name"] if isinstance(choice_, dict) and not self.wrong_tool else "get_weather"
+            name = choice_["function"]["name"] if isinstance(choice_, dict) else body["tools"][0]["function"]["name"]
+            function = next(t["function"] for t in body["tools"] if t["function"]["name"] == name)
+            params = function.get("parameters") or {}
+            sample = {"string": "Oslo", "integer": 1, "number": 1.5, "boolean": True, "array": [], "object": {}}
+            arguments = {k: sample[(params.get("properties") or {}).get(k, {}).get("type", "string")]
+                         for k in params.get("required") or []}
+            if self.wrong_tool:
+                name = "get_wether"
             msg = {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": name, "arguments": '{"city": "Oslo"}'}}]}
+                {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
         choice["message"] = msg
         return web.json_response({"choices": [choice], "usage": usage})
 
@@ -282,6 +291,7 @@ class ClusterStressTest(unittest.TestCase):
         self.fake.busy_code = "inference_capacity"
         self.fake.logprobs_mode = "ok"
         self.fake.tool_names, self.fake.prompt_heads, self.fake.wrong_tool, self.fake.health_delay = [], [], False, 0.0
+        self.fake.health_auth = []
         self.tmp = tempfile.mkdtemp()
 
     def out(self, name):
@@ -404,6 +414,30 @@ class ClusterStressTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("bad", " ".join(self.load("t.json")["gate_failures"]))
 
+    def test_toolburst_reruns_send_new_names_and_record_the_seed(self):
+        r = self.toolburst()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        first, seed = set(self.fake.tool_names), self.load("t.json")["seed"]
+        self.assertIsInstance(seed, int)
+        self.toolburst()
+        self.assertFalse(first & set(self.fake.tool_names[len(first):]))
+
+    def test_toolburst_can_require_completed_requests_and_shed_codes(self):
+        self.fake.capacity = 4
+        r = self.toolburst("--min-ok-per-burst", "6")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("--min-ok-per-burst", " ".join(self.load("t.json")["gate_failures"]))
+        self.fake.busy_code = "address_capacity"
+        r = self.toolburst("--shed-codes", "inference_capacity")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("address_capacity", " ".join(self.load("t.json")["gate_failures"]))
+
+    def test_a_late_recovery_fails(self):
+        self.fake.down_until = time.time() + 30   # every request 503 until well after --recover-s
+        r = self.toolburst("--bursts", "1", "--recover-s", "3")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIsNone(self.load("t.json")["recovered_after_s"])
+
     def test_toolburst_fails_when_the_health_url_answers_late(self):
         self.fake.health_delay = 0.8
         r = self.toolburst("--health-url", f"{self.url}/health", "--health-every-s", "0.2", "--health-max-s", "0.5")
@@ -411,6 +445,8 @@ class ClusterStressTest(unittest.TestCase):
         res = self.load("t.json")
         self.assertGreater(res["health"]["late_or_failed"], 0)
         self.assertNotIn(KEY, json.dumps(res))
+        self.assertTrue(self.fake.health_auth)
+        self.assertFalse(any(self.fake.health_auth))   # the key never goes to the health URL
 
     def test_soak_reports_per_minute_and_passes_clean_traffic(self):
         r = tool("soak.py", "--url", self.url, "--minutes", "0.05", "--concurrency", "4",
@@ -671,6 +707,31 @@ class ClusterStressTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolCallCheckTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        import traffic
+
+        self.traffic = traffic
+        tool = {"type": "function", "function": {"name": "fn_a", "parameters": {
+            "type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}}}
+        self.body = {"tools": [tool], "tool_choice": "required"}
+
+    def call(self, name, arguments):
+        return {"function": {"name": name, "arguments": arguments}}
+
+    def test_a_call_of_an_offered_tool_with_its_required_keys_fits(self):
+        self.assertIsNone(self.traffic.wrong_call(self.body, [self.call("fn_a", '{"x": "y"}')]))
+
+    def test_a_call_outside_the_tools_or_without_required_keys_does_not_fit(self):
+        self.assertIn("not one of", self.traffic.wrong_call(self.body, [self.call("get_weather", '{"x": "y"}')]))
+        self.assertIn("required", self.traffic.wrong_call(self.body, [self.call("fn_a", "{}")]))
+
+    def test_every_call_is_checked(self):
+        with self.assertRaises(ValueError):
+            self.traffic.wrong_call(self.body, [self.call("fn_a", '{"x": "y"}'), self.call("fn_a", '{"x": ')])
 
 
 class ThinkingKwargTests(unittest.TestCase):

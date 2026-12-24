@@ -270,7 +270,8 @@ def headline(r):
                 f"{top.get('ok_per_s')} ok/s, p50 {top.get('latency_s', {}).get('50')} s")
     if name == "toolburst":
         h = x.get("health")
-        return (f"{x['requests']} requests with new tool schemas, {x['refused_429']} x 429, recovered after "
+        codes = sorted({c for b in x["bursts"] for c in b.get("codes_429") or {}})
+        return (f"{x['requests']} requests with new tool schemas, {x['refused_429']} x 429 {codes}, recovered after "
                 f"{x['recovered_after_s']} s; health " + (f"max {h['max_s']} s" if h else "not watched"))
     if name == "soak":
         t = x["total"]

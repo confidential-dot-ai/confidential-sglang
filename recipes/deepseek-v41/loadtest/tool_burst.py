@@ -25,16 +25,23 @@ requests within --ramp-s. Each request has:
 Passes when:
 
   - no request fails: no 5xx, no connection error, no other 4xx, no timeout,
-    and every 200 has a tool call of the requested function whose arguments are
-    JSON (a 429 is the correct refusal and is counted, not failed);
-  - every burst completes at least one request (a burst that is all 429 tested
-    nothing);
+    and every tool call of a 200 names one of the request's functions (the
+    requested one under a named tool_choice), with JSON arguments that hold its
+    required keys (a 429 is the correct refusal and is counted, not failed;
+    with --shed-codes only those 429 codes);
+  - every burst completes at least --min-ok-per-burst requests (default 1: a
+    burst that is all 429 tested nothing);
   - a tool-call request succeeds within --recover-s after the last burst;
   - with --health-url: the URL answers 200 within --health-max-s at every poll
     (--health-every-s) while the bursts run. Point it at what the supervisor
     probes, for example a worker's /v1/models through a port-forward; the
-    default 0.5 s is the pair supervisor's timeout for a warm worker. The key is
-    never sent to it.
+    default 0.5 s is the pair supervisor's timeout for a warm worker on
+    loopback, so poll from close to the worker (a remote port-forward adds its
+    round trip). The poll runs in its own thread and the key is never sent to it.
+
+The names and nonces come from --seed, new for each run by default (the result
+records it): a rerun with the same seed meets compiled grammars and cached
+prefixes.
 
 Run it against workers that have been up longer than the pair supervisor's
 startupTimeoutSeconds (or with that value lowered on a staging deployment):
@@ -51,9 +58,13 @@ import asyncio
 import json
 import random
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 
 import endpoint
+import overload
 import traffic
 
 TYPES = ("string", "integer", "number", "boolean")
@@ -91,11 +102,15 @@ def schema(rnd, index):
     return name, tool
 
 
-def request(rnd, index, min_tokens, max_tokens, tools=1):
-    """The body of one request: `tools` new schemas and a prompt that no cache holds."""
+def request(rnd, index, min_tokens, max_tokens, tools=1, context_length=None):
+    """The body of one request: `tools` new schemas and a prompt that no cache holds. With context_length,
+    the prompt leaves room for the schemas (at most one token per two characters of their JSON), the answer
+    and the chat template."""
     defined = [schema(rnd, index * 1000 + k) for k in range(tools)]
     name = defined[0][0]
     n = rnd.randint(min_tokens, max_tokens)  # words, about one token each
+    if context_length:
+        n = min(n, context_length - 8192 - len(json.dumps([t for _, t in defined])) // 2)
     nonce = f"{rnd.getrandbits(64):016x}"
     content = (f"Document {nonce}.\n" + traffic._text(n, rnd)
                + f"\nCall {name} with values taken from the document.")
@@ -105,45 +120,45 @@ def request(rnd, index, min_tokens, max_tokens, tools=1):
 
 
 async def burst(session, url, args, rnd, first, t0):
-    async def one(i):
-        await asyncio.sleep(rnd.random() * args.ramp_s)
-        body = endpoint.with_thinking(args, request(rnd, first + i, args.min_prompt_tokens, args.max_prompt_tokens,
-                                                    args.tools))
+    # The bodies are built first, so that building them does not delay the sends of the burst.
+    bodies = [endpoint.with_thinking(args, request(rnd, first + i, args.min_prompt_tokens, args.max_prompt_tokens,
+                                                   args.tools, args.context_length))
+              for i in range(args.burst_size)]
+    delays = [rnd.random() * args.ramp_s for _ in bodies]
+
+    async def one(body, delay):
+        await asyncio.sleep(delay)
         return await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, args.request_timeout)
-    return await asyncio.gather(*(one(i) for i in range(args.burst_size)))
+    return await asyncio.gather(*(one(body, delay) for body, delay in zip(bodies, delays)))
 
 
-async def watch(url, every, limit, stop, t0, ssl):
-    """Poll url until stop is set; one row per poll: when, seconds, HTTP status or the error."""
-    import aiohttp
-
-    rows = []
-    async with aiohttp.ClientSession() as plain:   # no key: the health URL is not the gateway
-        while not stop.is_set():
-            start = time.time()
-            row = {"t": round(start - t0, 1), "status": None, "err": None}
-            try:
-                async with plain.get(url, ssl=ssl, timeout=aiohttp.ClientTimeout(total=max(5.0, 4 * limit))) as r:
-                    await r.read()
-                    row["status"] = r.status
-            except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-                row["err"] = f"{type(e).__name__}: {e}"[:120]
-            row["s"] = round(time.time() - start, 3)
-            rows.append(row)
-            try:
-                await asyncio.wait_for(stop.wait(), max(0.0, every - row["s"]))
-            except asyncio.TimeoutError:
-                pass
-    return rows
+def watch(url, every, limit, stop, t0, context, rows):
+    """Poll url until stop is set, in its own thread so that the load's work does not count as a late answer;
+    one row per poll: when, seconds, HTTP status or the error. No key is sent: the health URL is not the gateway."""
+    while not stop.is_set():
+        start = time.time()
+        row = {"t": round(start - t0, 1), "status": None, "err": None}
+        try:
+            with urllib.request.urlopen(url, timeout=max(5.0, 4 * limit), context=context) as r:
+                r.read()
+                row["status"] = r.status
+        except urllib.error.HTTPError as e:
+            row["status"] = e.code
+        except OSError as e:
+            row["err"] = f"{type(e).__name__}: {e}"[:120]
+        row["s"] = round(time.time() - start, 3)
+        rows.append(row)
+        stop.wait(max(0.0, every - row["s"]))
 
 
 async def recover(session, url, args, rnd, t0):
-    """Seconds until one short tool-call request with a new schema succeeds, or None."""
+    """Seconds until one short tool-call request with a new schema succeeds within --recover-s, or None."""
     start = time.time()
-    while time.time() - start < args.recover_s:
+    while (left := args.recover_s - (time.time() - start)) > 0:
         body = endpoint.with_thinking(args, request(rnd, 10**6, 200, 400, args.tools))
-        if (await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, 120))["cls"] == "ok":
-            return round(time.time() - start, 1)
+        if (await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, min(120, left)))["cls"] == "ok":
+            took = round(time.time() - start, 1)
+            return took if took <= args.recover_s else None
         await asyncio.sleep(2)
     return None
 
@@ -151,11 +166,12 @@ async def recover(session, url, args, rnd, t0):
 async def run(args):
     t0, rnd = time.time(), random.Random(args.seed)
     url = args.url.rstrip("/") + "/v1/chat/completions"
-    stop = asyncio.Event()
-    health = None
+    stop, polls, watcher = threading.Event(), [], None
     if args.health_url:
-        health = asyncio.create_task(watch(args.health_url, args.health_every_s, args.health_max_s, stop, t0,
-                                           endpoint.ssl_context(argparse.Namespace(url=args.health_url, ca_cert=args.ca_cert)) or True))
+        context = endpoint.ssl_context(argparse.Namespace(url=args.health_url, ca_cert=args.ca_cert))
+        watcher = threading.Thread(target=watch, daemon=True,
+                                   args=(args.health_url, args.health_every_s, args.health_max_s, stop, t0, context, polls))
+        watcher.start()
     bursts = []
     async with endpoint.client_session(args, limit=0) as session:
         for b in range(args.bursts):
@@ -167,8 +183,9 @@ async def run(args):
             print(_line(bursts[-1]), flush=True)
         recovered = await recover(session, url, args, rnd, t0)
     stop.set()
-    polls = await health if health else None
-    return bursts, recovered, polls
+    if watcher:
+        watcher.join()
+    return bursts, recovered, polls if watcher else None
 
 
 def health_summary(polls, limit):
@@ -192,8 +209,12 @@ def gates(bursts, recovered, health, args):
         failed = {k: b["classes"][k] for k in traffic.FAILURES if b["classes"][k]}
         if failed:
             out.append(f"burst {b['burst']}: {failed}; {b['first_errors'][:2]}")
-        if not b["classes"]["ok"]:
-            out.append(f"burst {b['burst']}: no request completed (all refused or failed): it tested nothing")
+        if b["classes"]["ok"] < args.min_ok_per_burst:
+            out.append(f"burst {b['burst']}: {b['classes']['ok']} requests completed, fewer than "
+                       f"--min-ok-per-burst {args.min_ok_per_burst}: the burst did not load the server")
+        other = {code: n for code, n in b["codes_429"].items() if args.shed_codes and code not in args.shed_codes}
+        if other:
+            out.append(f"burst {b['burst']}: 429 with codes {other}, not a shed of --shed-codes {args.shed_codes}")
     if recovered is None:
         out.append(f"no tool-call request succeeded within {args.recover_s} s after the last burst")
     if health and health["late_or_failed"]:
@@ -219,7 +240,11 @@ def parser():
     p.add_argument("--health-url", default="", help="a URL to poll during the bursts (no key is sent to it)")
     p.add_argument("--health-every-s", type=float, default=1)
     p.add_argument("--health-max-s", type=float, default=0.5, help="a poll slower than this fails")
-    p.add_argument("--seed", type=int, default=1214)
+    p.add_argument("--min-ok-per-burst", type=int, default=1, help="requests of each burst that must complete")
+    p.add_argument("--shed-codes", type=overload.codes, default=[],
+                   help="429 error codes that count as a shed (default: any 429); another 429 fails")
+    p.add_argument("--seed", type=int, default=None,
+                   help="names, prompts and timing (default: new each run, so a rerun meets cold caches)")
     p.add_argument("--out", default="toolburst.json")
     return p
 
@@ -227,6 +252,8 @@ def parser():
 def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
+    if args.seed is None:
+        args.seed = random.SystemRandom().getrandbits(32)
     args.max_prompt_tokens = min(args.max_prompt_tokens, args.context_length - 8192)
     if not 0 < args.min_prompt_tokens <= args.max_prompt_tokens or min(args.bursts, args.burst_size, args.tools) < 1:
         p.error("need 0 < --min-prompt-tokens <= --max-prompt-tokens (capped at --context-length - 8192), "
@@ -236,7 +263,7 @@ def main(argv=None):
     bursts, recovered, polls = asyncio.run(run(args))
     health = health_summary(polls, args.health_max_s)
     failures = gates(bursts, recovered, health, args)
-    result = {"endpoint": endpoint.describe(args), "bursts": bursts, "recovered_after_s": recovered,
+    result = {"endpoint": endpoint.describe(args), "seed": args.seed, "bursts": bursts, "recovered_after_s": recovered,
               "prompt_tokens": [args.min_prompt_tokens, args.max_prompt_tokens], "health": health,
               "requests": sum(b["requests"] for b in bursts),
               "refused_429": sum(b["classes"]["429"] for b in bursts),

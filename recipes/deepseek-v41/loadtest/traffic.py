@@ -165,14 +165,12 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
                 row["ptoks"], row["ctoks"] = j["usage"]["prompt_tokens"], j["usage"]["completion_tokens"]
                 m = j["choices"][0]["message"]
                 if kind == "tool_call":
-                    named = body.get("tool_choice") if isinstance(body.get("tool_choice"), dict) else None
                     if not m.get("tool_calls"):
                         row["cls"], row["err"] = "bad", "no tool call: " + (m.get("content") or "")[:100]
-                    elif named and m["tool_calls"][0]["function"]["name"] != named["function"]["name"]:
-                        row["cls"], row["err"] = "bad", (f"called {m['tool_calls'][0]['function']['name']}, "
-                                                         f"not {named['function']['name']}")[:200]
                     else:
-                        json.loads(m["tool_calls"][0]["function"]["arguments"])
+                        wrong = wrong_call(body, m["tool_calls"])
+                        if wrong:
+                            row["cls"], row["err"] = "bad", wrong[:200]
     except asyncio.TimeoutError:
         row["cls"], row["err"] = "timeout", f"no answer in {timeout} s"
     except aiohttp.ClientError as e:
@@ -183,6 +181,23 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
     row["end"] = time.time() - t0
     row["lat"] = round(row["end"] - row["start"], 3)
     return row
+
+
+def wrong_call(body, calls):
+    """Why the tool calls do not fit the request, or None: each must name one of its tools (the one a named
+    tool_choice asks for) with JSON arguments that hold that tool's required keys."""
+    tools = {t["function"]["name"]: t["function"] for t in body.get("tools") or []}
+    choice = body.get("tool_choice")
+    allowed = {choice["function"]["name"]} if isinstance(choice, dict) else set(tools)
+    for call in calls:
+        name = call["function"]["name"]
+        if name not in allowed:
+            return f"called {name}, not one of {sorted(allowed)[:3]}"
+        arguments = json.loads(call["function"]["arguments"])
+        missing = set((tools[name].get("parameters") or {}).get("required") or []) - set(arguments)
+        if missing:
+            return f"{name} without its required {sorted(missing)[:5]}"
+    return None
 
 
 def error_code(text):
