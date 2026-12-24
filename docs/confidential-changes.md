@@ -840,7 +840,7 @@ name; the DSV4.1 launcher watches its marker path):
 
 ## 1214 plans: prefill graphs for short prompts, decode polling every step (2026-12-23)
 
-- `dsv41-b300-4x-ced-1214.env` and `-1214-dfsm.env` add
+- `dsv41-b300-4x-ced-1214.env`, `-1214-dfsm.env` and `-1214-cp2.env` add
   `--prefill-graph-bs 16,32,64,128,256,512,1024,2048,4096,8192` (the chunk, 12288,
   is still added) and set `--decode-polling-interval 1` (was 2).
 - A prefill graph replays only when padding at most doubles the token count
