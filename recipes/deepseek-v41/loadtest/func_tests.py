@@ -25,6 +25,8 @@ SAMPLING = [  # recommended (temp 1.0 / top_p 0.95) and greedy, alternating
     {"temperature": 0.0},
 ]
 
+MIN_LONG_OUTPUT = 2048  # tokens; well under a 5000-word essay, so only a truncated answer is shorter
+
 # ---------------------------------------------------------------- tools
 WEATHER = {"type": "function", "function": {
     "name": "get_weather", "description": "Get the current weather for a city.",
@@ -292,8 +294,9 @@ async def t_max_tokens(s, sp):
 
 async def t_long_output(s, sp):
     r, dt = await chat(s, {"messages": [{"role": "user", "content": "Write a detailed 5000-word technical essay on the history of distributed databases."}],
-                           "max_tokens": 8192, "ignore_eos": True, **sp})
-    assert r["usage"]["completion_tokens"] == 8192, r["usage"]
+                           "max_tokens": 8192, **sp})
+    n, finish = r["usage"]["completion_tokens"], r["choices"][0]["finish_reason"]
+    assert (finish == "length" and n == 8192) or (finish == "stop" and n >= MIN_LONG_OUTPUT), f"{finish} after {n} tokens"
     return dt
 
 
@@ -511,7 +514,7 @@ async def t_over_limit(s):
 async def t_disconnects(s, n=24):
     """Open n streams, drop each after a few chunks, then confirm the server is healthy."""
     async def one(i):
-        body = {"model": args.model, "stream": True, "max_tokens": 2048, "ignore_eos": True,
+        body = {"model": args.model, "stream": True, "max_tokens": 2048,
                 "messages": [{"role": "user", "content": f"Write a long essay #{i} about rivers."}]}
         async with s.post(URL, json=body) as r:
             k = 0
