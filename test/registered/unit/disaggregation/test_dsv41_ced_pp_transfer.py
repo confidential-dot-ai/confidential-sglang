@@ -15,7 +15,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mooncake_utils import (
+    attach_mooncake_transport,
+    engine_writes,
+    peer_layout,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -120,18 +124,23 @@ class TestCEDPPTransfer(unittest.TestCase):
         manager.is_hybrid_mla_backend = False
         manager.enable_custom_mem_pool = False
         manager.max_transfer_batch_indices = 0
-        manager.state_strides_validated = {"test"}
         manager.request_status = {0: KVPoll.Transferring}
         manager.pp_size = 2
         # TP1 prefill stages feeding a TP2 decode, as in the CED PP2 topology.
         manager.attn_tp_size = 1
         # Real transport over an engine that records every block it is handed.
-        attach_mooncake_transport(
+        dst_item_lens = [[16] * 4]
+        peers = attach_mooncake_transport(
             manager,
             engine_writes(lambda session, entries: blocks.extend(entries) or 0),
             state=[[100, 200, 300]],
             peer_state=[[1000, 2000, 3000, 4000]],
             sessions=("test",),
+            layout=peer_layout(
+                attn_tp_size=2,
+                state_item_lens=dst_item_lens,
+                state_layer_ids=[dst_ids],
+            ),
         )
         manager.kv_args = SimpleNamespace(
             state_types=[StateType.DSV4_REQUEST_STATE],
@@ -143,13 +152,6 @@ class TestCEDPPTransfer(unittest.TestCase):
             prefill_start_layer=8,
             prefill_end_layer=21,
         )
-        registration = SimpleNamespace(
-            dst_state_data_ptrs=[[1000, 2000, 3000, 4000]],
-            dst_state_item_lens=[[16] * 4],
-            dst_state_dim_per_tensor=[],
-            dst_state_layer_ids=[dst_ids],
-            dst_attn_tp_size=2,
-        )
         req = SimpleNamespace(
             mooncake_session_id="test", dst_state_indices=[[0]], room=0
         )
@@ -158,16 +160,16 @@ class TestCEDPPTransfer(unittest.TestCase):
                 req,
                 [[0]],
                 executor=None,
-                target_rank_registration_info=registration,
+                peer=peers["test"],
             )
             # The prefill tail validates each matched state entry's byte width.
-            registration.dst_state_item_lens[0][1] = 32
+            dst_item_lens[0][1] = 32
             with self.assertRaisesRegex(RuntimeError, "state item size mismatch"):
                 manager.maybe_send_extra(
                     req,
                     [[0]],
                     executor=None,
-                    target_rank_registration_info=registration,
+                    peer=peers["test"],
                 )
         self.assertEqual(rc, 0)
         self.assertEqual(blocks, [(100, 2000, 16), (200, 3000, 16), (300, 4000, 16)])
