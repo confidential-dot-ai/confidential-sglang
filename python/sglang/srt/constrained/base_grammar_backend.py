@@ -352,12 +352,15 @@ class BaseGrammarBackend:
             copied_value = value.copy()
             copied_value.maybe_init_reasoning(require_reasoning)
             return copied_value, True
-        spec_bytes = len(key[1].encode("utf-8", "replace"))
-        if 0 < self.max_spec_bytes < spec_bytes:
+        # A string has at least as many UTF-8 bytes as characters, so the O(1)
+        # length rejects most oversized specs without copying them to bytes.
+        if 0 < self.max_spec_bytes and (
+            len(key[1]) > self.max_spec_bytes
+            or len(key[1].encode("utf-8", "replace")) > self.max_spec_bytes
+        ):
             return (
                 InvalidGrammarObject(
-                    f"{key[0]} spec is {spec_bytes} bytes, over the "
-                    f"{self.max_spec_bytes}-byte limit"
+                    f"{key[0]} spec is over the {self.max_spec_bytes}-byte limit"
                 ),
                 True,
             )

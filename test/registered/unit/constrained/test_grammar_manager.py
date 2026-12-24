@@ -38,7 +38,10 @@ from sglang.srt.constrained.reasoner_grammar_backend import (
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
 )
-from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+from sglang.srt.constrained.xgrammar_backend import (
+    XGrammarGrammar,
+    XGrammarGrammarBackend,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq
@@ -1113,6 +1116,20 @@ class TestGrammarCompileOffSchedulerLoop(unittest.TestCase):
                     running -= 1
 
         backend._init_value_dispatch = slow_compile
+        size_threads = []
+        memory_size_bytes = XGrammarGrammar.memory_size_bytes
+
+        def counted_memory_size_bytes(grammar):
+            if grammar._memory_size is None:
+                with lock:
+                    size_threads.append(threading.current_thread().name)
+            return memory_size_bytes(grammar)
+
+        patcher = patch.object(
+            XGrammarGrammar, "memory_size_bytes", counted_memory_size_bytes
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         reqs = [
             _make_req(json_schema=_distinct_schema(i), rid=f"req-{i}")
             for i in range(24)
@@ -1139,6 +1156,9 @@ class TestGrammarCompileOffSchedulerLoop(unittest.TestCase):
             cached = backend.cache[req.grammar_key]
             self.assertIsNot(cached, req.grammar)
             self.assertEqual(cached._memory_size, req.grammar._memory_size)
+        # Each grammar is sized once, on a compile thread; copies reuse the size.
+        self.assertEqual(len(size_threads), len(reqs))
+        self.assertNotIn(threading.current_thread().name, size_threads)
         self.assertEqual(peak, envs.SGLANG_GRAMMAR_COMPILE_WORKERS.get())
         self.assertNotIn(threading.current_thread().name, threads)
         # 24 compiles of 50 ms on two workers take 0.6 s; no step waits on them.
