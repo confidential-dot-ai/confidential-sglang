@@ -26,6 +26,8 @@ def main():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if control.exists() and control.read_text() == "slow":
+                time.sleep(1)  # Longer than the supervisor waits for a warm worker.
             self.send_response(200)  # HTTP remains alive after simulated stall.
             self.send_header("Content-Length", "0")
             self.end_headers()

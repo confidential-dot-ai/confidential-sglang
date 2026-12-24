@@ -385,6 +385,80 @@ class ProcessAcceptanceTests(unittest.TestCase):
             self.assertIn(("prefill", 1), [(r["role"], r.get("rank")) for r in records
                                            if r["event"] == "rank_progress_failed"])
 
+    @contextlib.contextmanager
+    def parallel_pair(self, **changes):
+        """A supervised pair started in parallel, the file that controls its decode, and its events."""
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = {**config(), "parallelStart": True, **changes}
+            for worker in cfg["workers"]:
+                worker["command"] = [sys.executable, str(Path(__file__).with_name("pair_fake_worker.py")),
+                                     "--port", str(worker["port"])]
+                worker["env"] = {"PAIR_TEST_CONTROL": str(Path(directory) / worker["role"])}
+            supervisor = pair.Supervisor(cfg, Path(directory) / "run", ["GPU-fake-a", "GPU-fake-b"])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    yield (supervisor, Path(directory) / "decode",
+                           lambda: [json.loads(line) for line in output.getvalue().splitlines()])
+                finally:
+                    supervisor.shutdown()
+
+    def wait_for(self, condition, seconds=6):
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(condition())
+
+    def probe(self, supervisor, path):
+        connection = http.client.HTTPConnection("127.0.0.1", supervisor.config["statusPort"], timeout=1)
+        connection.request("GET", path)
+        status = connection.getresponse().status
+        connection.close()
+        return status
+
+    def test_slow_http_answers_do_not_stop_a_pair_that_makes_progress(self):
+        with self.parallel_pair(progressTimeoutSeconds=60) as (supervisor, decode, events):
+            supervisor.start()
+            monitor = threading.Thread(target=supervisor.monitor, daemon=True)
+            monitor.start()
+            self.wait_for(lambda: supervisor.snapshot[0] == "ready")
+            supervisor.started -= supervisor.config["startupTimeoutSeconds"]  # Long after startup.
+            decode.write_text("slow")
+            self.wait_for(lambda: supervisor.snapshot[0] == "unresponsive")
+            # Four checks, 2 s apart, all late: not ready, and still alive to the kubelet.
+            deadline = time.monotonic() + 9
+            while time.monotonic() < deadline:
+                self.assertEqual("unresponsive", supervisor.snapshot[0])
+                self.assertEqual((200, 503), (self.probe(supervisor, "/livez"), self.probe(supervisor, "/readyz")))
+                time.sleep(0.2)
+            decode.write_text("")
+            self.wait_for(lambda: supervisor.snapshot[0] == "ready")
+            self.assertEqual(200, self.probe(supervisor, "/readyz"))
+            # One record for the whole spell.
+            failed = [r for r in events() if r["event"] == "status_request_failed"]
+            self.assertEqual([("decode", True)], [(r["role"], r["age_ms"] >= 2000) for r in failed])
+            self.assertTrue(monitor.is_alive())
+
+    def test_a_worker_silent_for_the_progress_timeout_fails_the_pair(self):
+        with self.parallel_pair(progressTimeoutSeconds=5) as (supervisor, decode, events):
+            supervisor.start()
+            monitor = threading.Thread(target=supervisor.monitor, daemon=True)
+            monitor.start()
+            self.wait_for(lambda: supervisor.snapshot[0] == "ready")
+            decode.write_text("slow")
+            monitor.join(timeout=12)
+            self.assertFalse(monitor.is_alive())
+            self.assertTrue(supervisor.failed)
+            failed = [r for r in events() if r["event"] == "status_request_failed"]
+            self.assertGreater(failed[-1]["age_ms"], 5000)
+
+    def test_a_worker_that_never_became_ready_times_out(self):
+        with self.parallel_pair(startupTimeoutSeconds=2) as (supervisor, decode, events):
+            decode.write_text("stall")
+            supervisor.start()
+            self.assertEqual(1, supervisor.monitor())
+            self.assertIn("startup_timeout", [r["event"] for r in events()])
+
     def test_http_alive_gpu_progress_stalled_fails_and_stops_pair(self):
         self.exercise_failure("stall")
 
