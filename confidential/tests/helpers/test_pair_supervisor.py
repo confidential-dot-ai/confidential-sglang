@@ -385,6 +385,47 @@ class ProcessAcceptanceTests(unittest.TestCase):
             self.assertIn(("prefill", 1), [(r["role"], r.get("rank")) for r in records
                                            if r["event"] == "rank_progress_failed"])
 
+    def run_past_startup_timeout(self, *, ready_first):
+        """A pair up for longer than startupTimeoutSeconds, whose decode then reads
+        "starting" for a second; returns (still running, state after, events)."""
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = config()
+            for worker in cfg["workers"]:
+                worker["command"] = [sys.executable, str(Path(__file__).with_name("pair_fake_worker.py")),
+                                     "--port", str(worker["port"])]
+                worker["env"] = {"PAIR_TEST_CONTROL": str(Path(directory) / worker["role"])}
+            supervisor = pair.Supervisor(cfg, Path(directory) / "run", ["GPU-fake-a", "GPU-fake-b"])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                try:
+                    supervisor.start()
+                    if not ready_first:
+                        supervisor.ready_workers.discard("decode")
+                    real = supervisor.worker_state
+                    late = time.monotonic() + 1.5
+                    supervisor.worker_state = lambda index: (
+                        "starting" if index == 1 and time.monotonic() < late else real(index))
+                    supervisor.started -= cfg["startupTimeoutSeconds"] + 1
+                    monitor = threading.Thread(target=supervisor.monitor, daemon=True)
+                    monitor.start()
+                    monitor.join(timeout=3)
+                    return monitor.is_alive(), supervisor.snapshot[0], output.getvalue()
+                finally:
+                    supervisor.shutdown()
+
+    def test_one_missed_check_does_not_fail_a_pair_older_than_its_startup_timeout(self):
+        """One slow health check on a pair up for hours must not stop healthy workers."""
+        alive, state, events = self.run_past_startup_timeout(ready_first=True)
+        self.assertTrue(alive)
+        self.assertEqual("ready", state)
+        self.assertNotIn("startup_timeout", events)
+
+    def test_a_pair_that_never_became_ready_still_times_out(self):
+        alive, state, events = self.run_past_startup_timeout(ready_first=False)
+        self.assertFalse(alive)
+        self.assertEqual("failed", state)
+        self.assertIn("startup_timeout", events)
+
     def test_http_alive_gpu_progress_stalled_fails_and_stops_pair(self):
         self.exercise_failure("stall")
 

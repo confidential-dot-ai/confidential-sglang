@@ -593,7 +593,10 @@ class Supervisor:
                 states.append("failed")
             now = time.monotonic()
             state = "failed" if "failed" in states else "starting" if "starting" in states else "ready"
-            if state == "starting" and now - self.started > self.config["startupTimeoutSeconds"]:
+            # A worker that was ready reads "starting" while it misses a check or two:
+            # only a pair that never became ready can time out its startup.
+            started = len(self.ready_workers) == len(self.workers)
+            if state == "starting" and not started and now - self.started > self.config["startupTimeoutSeconds"]:
                 emit("startup_timeout")
                 state = "failed"
             self.snapshot = (state, now)

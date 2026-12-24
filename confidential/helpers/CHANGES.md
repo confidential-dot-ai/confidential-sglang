@@ -187,3 +187,13 @@ worker's readiness nor a compile after it. Now:
   per Triton compile that is not a cache hit, from the existing Triton
   listener (`triton_load_watch.py`): the kernel's function name and the
   compile time only.
+
+## pair_supervisor.py: the startup timeout ends when the pair is ready (2026-12-23)
+
+A worker that was ready reads `starting` while it misses one or two of the 0.5 s
+frontend checks; the third fails it. `monitor()` applied `startupTimeoutSeconds`
+to that state too, so in a pair up for longer than the timeout one slow check
+stopped healthy workers. The timeout now applies only until every worker has been
+ready once. Stale rank progress, an exited worker and three missed checks fail the
+pair as before.
+`pair_supervisor.py` is now `f866f108…cc2e98cc`.
