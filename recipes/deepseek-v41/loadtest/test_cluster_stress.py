@@ -131,7 +131,7 @@ class FakeGateway:
         if body.get("logprobs"):
             choice["logprobs"] = {"content": self._logprobs(body, usage["completion_tokens"])}
         if body.get("tools") and body.get("tool_choice") != "none":
-            self.tool_names.append(body["tools"][0]["function"]["name"])
+            self.tool_names += [t["function"]["name"] for t in body["tools"]]
             self.prompt_heads.append(content[:40])
             choice_ = body.get("tool_choice")
             name = choice_["function"]["name"] if isinstance(choice_, dict) and not self.wrong_tool else "get_weather"
@@ -384,6 +384,7 @@ class ClusterStressTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = self.load("t.json")
         self.assertEqual(res["requests"], 24)
+        self.assertEqual(len(self.fake.tool_names), 40 * len(self.fake.prompt_heads))
         self.assertGreater(res["refused_429"], 0)
         self.assertGreater(res["health"]["polls"], 0)
         self.assertEqual(res["health"]["late_or_failed"], 0)

@@ -13,9 +13,12 @@ and mostly cached prompts passed on the same build.
 Each of --bursts bursts starts after --gap-s of idle and opens --burst-size
 requests within --ramp-s. Each request has:
 
-  - a tool schema of its own (a new function name and a random set of typed
-    parameters), marked "strict", with tool_choice "required" or the function
-    by name, so that the answer must follow the schema's grammar;
+  - --tools tool schemas of its own (default 40; each a new function name and
+    a random set of typed parameters), marked "strict", with tool_choice
+    "required" or the first function by name, so that the server compiles a
+    new grammar for the set and the answer must follow it (a strict schema
+    takes about 20 ms per KB to compile, so a set of 40 takes the better part
+    of a second);
   - a prompt of --min-prompt-tokens to --max-prompt-tokens words (about one
     token each) that starts with a random nonce, so no prefix cache holds it.
 
@@ -82,22 +85,24 @@ def schema(rnd, index):
     return name, tool
 
 
-def request(rnd, index, min_tokens, max_tokens):
-    """The body of one request: a new schema and a prompt that no cache holds."""
-    name, tool = schema(rnd, index)
+def request(rnd, index, min_tokens, max_tokens, tools=1):
+    """The body of one request: `tools` new schemas and a prompt that no cache holds."""
+    defined = [schema(rnd, index * 1000 + k) for k in range(tools)]
+    name = defined[0][0]
     n = rnd.randint(min_tokens, max_tokens)  # words, about one token each
     nonce = f"{rnd.getrandbits(64):016x}"
     content = (f"Document {nonce}.\n" + traffic._text(n, rnd)
                + f"\nCall {name} with values taken from the document.")
     choice = "required" if rnd.random() < 0.5 else {"type": "function", "function": {"name": name}}
-    return {"messages": [{"role": "user", "content": content}], "tools": [tool], "tool_choice": choice,
+    return {"messages": [{"role": "user", "content": content}], "tools": [t for _, t in defined], "tool_choice": choice,
             "max_tokens": 512, "temperature": 0.0}
 
 
 async def burst(session, url, args, rnd, first, t0):
     async def one(i):
         await asyncio.sleep(rnd.random() * args.ramp_s)
-        body = endpoint.with_thinking(args, request(rnd, first + i, args.min_prompt_tokens, args.max_prompt_tokens))
+        body = endpoint.with_thinking(args, request(rnd, first + i, args.min_prompt_tokens, args.max_prompt_tokens,
+                                                    args.tools))
         return await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, args.request_timeout)
     return await asyncio.gather(*(one(i) for i in range(args.burst_size)))
 
@@ -130,7 +135,7 @@ async def recover(session, url, args, rnd, t0):
     """Seconds until one short tool-call request with a new schema succeeds, or None."""
     start = time.time()
     while time.time() - start < args.recover_s:
-        body = endpoint.with_thinking(args, request(rnd, 10**6, 200, 400))
+        body = endpoint.with_thinking(args, request(rnd, 10**6, 200, 400, args.tools))
         if (await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, 120))["cls"] == "ok":
             return round(time.time() - start, 1)
         await asyncio.sleep(2)
@@ -196,7 +201,9 @@ def parser():
     endpoint.add_endpoint_args(p)
     p.add_argument("--context-length", type=int, default=131072, help="prompts stay 8192 tokens below it")
     p.add_argument("--bursts", type=int, default=3)
-    p.add_argument("--burst-size", type=int, default=50, help="requests of one burst, each with its own schema")
+    p.add_argument("--burst-size", type=int, default=50, help="requests of one burst, each with its own schemas")
+    p.add_argument("--tools", type=int, default=40,
+                   help="new strict tools in each request (a strict schema compiles in about 20 ms per KB)")
     p.add_argument("--ramp-s", type=float, default=5, help="the requests of a burst start within this many seconds")
     p.add_argument("--gap-s", type=float, default=30, help="idle before each burst")
     p.add_argument("--min-prompt-tokens", type=int, default=32000)
@@ -215,9 +222,9 @@ def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
     args.max_prompt_tokens = min(args.max_prompt_tokens, args.context_length - 8192)
-    if not 0 < args.min_prompt_tokens <= args.max_prompt_tokens or args.bursts < 1 or args.burst_size < 1:
+    if not 0 < args.min_prompt_tokens <= args.max_prompt_tokens or min(args.bursts, args.burst_size, args.tools) < 1:
         p.error("need 0 < --min-prompt-tokens <= --max-prompt-tokens (capped at --context-length - 8192), "
-                "--bursts >= 1 and --burst-size >= 1")
+                "and --bursts, --burst-size and --tools of at least 1")
     endpoint.raise_nofile(args.burst_size)
     endpoint.resolve_model(args)
     bursts, recovered, polls = asyncio.run(run(args))
