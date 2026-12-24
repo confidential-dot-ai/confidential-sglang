@@ -292,6 +292,15 @@ class TestLaunch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "TP1 PP1"):
             launch.validate(self.args("--engram-cp2", "--prefill-tp", "2"))
 
+    def test_engram_cp2_starts_several_prefills_together(self):
+        """Each CP2 prefill waits for the other prefills' shards before it is ready,
+        so starting them one at a time never finishes."""
+        flags = ("--engram-cp2", "--cpu-engram-staging", "--ced-split", "--prefill-tp", "1")
+        for num_prefill, parallel in (("2", True), ("1", False)):
+            args = self.args(*flags, "--num-prefill", num_prefill)
+            launch.validate(args)
+            self.assertIs(args.parallel_load, parallel, num_prefill)
+
     def test_engram_cp2_dir_keeps_fp8_prefills_and_decode_reads_cp2(self):
         """With an fp8 checkpoint, prefills keep fp8 lookups and staging and host a
         CP2 shard each; decode reads only CP2, so its staging must be off."""
@@ -369,8 +378,10 @@ class TestLaunch(unittest.TestCase):
                             launch.resident_engram_bytes(model, 123)
 
     def test_parallel_loading_requires_shared_staging(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Parallel loading"):
             launch.validate(self.args("--parallel-load"))
+        with self.assertRaisesRegex(ValueError, "Resident-page credit"):
+            launch.validate(self.args("--resident-engram-pid", "1"))
         launch.validate(self.args("--parallel-load", "--cpu-engram-staging"))
 
     def test_dry_run_needs_no_model_cuda_or_serving_dependencies(self):

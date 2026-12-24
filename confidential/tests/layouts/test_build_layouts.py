@@ -174,28 +174,24 @@ def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
 
 
 def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
-    """The -cp2 plan is the 1214 plan but for the Engram tables: each prefill keeps
-    its fp8 lookups and staging and hosts one CP2 shard, decode reads only CP2."""
+    """The -cp2 plan is the 1214 plan on the CP2 checkpoint: each prefill hosts one
+    CP2 shard, every worker reads CP2 only, with no fp8 staging or host table."""
     first, _ = built
     base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
     plan = json.loads((first / "dsv41-b300-4x-ced-1214-cp2.json").read_text())["plan"]
-    cp2_dir = {"SGLANG_DSV41_ENGRAM_CP2_DIR": "/mnt/c8s-data/models/deepseek-v41-flash/engram-cp2"}
+    no_fp8 = {"SGLANG_DSV41_ENGRAM_CPU_STAGING": "0", "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0"}
     roles = [
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "0/2"},
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "1/2"},
-        {
-            "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2",
-            "SGLANG_DSV41_ENGRAM_CPU_STAGING": "0",
-            "SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH": "0",
-            "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0",
-        },
+        {"SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2"},
     ]
     assert len(plan["workers"]) == len(base["workers"]) == 3
     for worker, base_worker, role in zip(plan["workers"], base["workers"], roles):
         base_env = dict(base_worker["env"])
         if "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS" in role:
-            # The fp8 plan's decode-only staging gather threads.
+            # The fp8 plan's decode-only staging settings.
             assert base_env.pop("SGLANG_DSV41_ENGRAM_GATHER_THREADS") == "8"
-        assert worker["env"] == {**base_env, **cp2_dir, **role}
+            assert base_env.pop("SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH") == "1"
+        assert worker["env"] == {**base_env, **no_fp8, **role}
         assert worker["command"] == base_worker["command"]
     assert base["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"] == "1"

@@ -526,7 +526,9 @@ def parser():
         help="The checkpoint stores 2-bit CP Engram tables (engram_embed_quant "
         "cp2): prefill i keeps row shard i of --num-prefill on its GPU and every "
         "worker reads the tables over NVLink. Overrides --cpu-engram-staging and "
-        "--resident-engram-pid, which need fp8 tables; needs TP1 prefills",
+        "--resident-engram-pid, which need fp8 tables; needs TP1 prefills. With "
+        "several prefills the workers start together (--parallel-load): each "
+        "prefill waits for the others' shards before it is ready",
     )
     p.add_argument(
         "--engram-cp2-dir",
@@ -818,7 +820,8 @@ def validate(args):
         # Layout builds pass the fp8 flags for every plan; CP2 tables replace them.
         args.cpu_engram_staging = False
         args.resident_engram_pid = None
-        args.parallel_load = False
+        # A CP2 prefill is ready only after it maps every other prefill's shard.
+        args.parallel_load = args.num_prefill > 1
     if args.oracle_commit_len and not args.oracle_decode:
         raise ValueError("--oracle-commit-len needs --oracle-decode")
     if args.oracle_commit_len < 0 or (
@@ -909,10 +912,10 @@ def validate(args):
         raise ValueError("Split graphs require CPU staging or --engram-cp2")
     if args.resident_engram_pid is not None and args.resident_engram_pid <= 0:
         raise ValueError("Resident Engram PID must be positive")
-    if (args.parallel_load or args.resident_engram_pid) and not args.cpu_engram_staging:
-        raise ValueError(
-            "Parallel loading and resident-page credit require CPU staging"
-        )
+    if args.parallel_load and not (args.cpu_engram_staging or args.engram_cp2):
+        raise ValueError("Parallel loading requires CPU staging or --engram-cp2")
+    if args.resident_engram_pid and not args.cpu_engram_staging:
+        raise ValueError("Resident-page credit requires CPU staging")
     if args.num_prefill <= 0 or args.num_decode <= 0:
         raise ValueError("num_prefill and num_decode must be positive")
     if args.prefill_pp > 1 and args.prefill_tp != 2:
