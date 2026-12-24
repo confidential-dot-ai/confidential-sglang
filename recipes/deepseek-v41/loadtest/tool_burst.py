@@ -83,21 +83,21 @@ def schema(rnd, index):
 
 
 def request(rnd, index, min_tokens, max_tokens):
-    """(name, body) of one request: a new schema and a prompt that no cache holds."""
+    """The body of one request: a new schema and a prompt that no cache holds."""
     name, tool = schema(rnd, index)
     n = rnd.randint(min_tokens, max_tokens)  # words, about one token each
     nonce = f"{rnd.getrandbits(64):016x}"
     content = (f"Document {nonce}.\n" + traffic._text(n, rnd)
                + f"\nCall {name} with values taken from the document.")
     choice = "required" if rnd.random() < 0.5 else {"type": "function", "function": {"name": name}}
-    return name, {"messages": [{"role": "user", "content": content}], "tools": [tool], "tool_choice": choice,
-                  "max_tokens": 512, "temperature": 0.0}
+    return {"messages": [{"role": "user", "content": content}], "tools": [tool], "tool_choice": choice,
+            "max_tokens": 512, "temperature": 0.0}
 
 
 async def burst(session, url, args, rnd, first, t0):
     async def one(i):
         await asyncio.sleep(rnd.random() * args.ramp_s)
-        name, body = request(rnd, first + i, args.min_prompt_tokens, args.max_prompt_tokens)
+        body = endpoint.with_thinking(args, request(rnd, first + i, args.min_prompt_tokens, args.max_prompt_tokens))
         return await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, args.request_timeout)
     return await asyncio.gather(*(one(i) for i in range(args.burst_size)))
 
@@ -130,7 +130,7 @@ async def recover(session, url, args, rnd, t0):
     """Seconds until one short tool-call request with a new schema succeeds, or None."""
     start = time.time()
     while time.time() - start < args.recover_s:
-        name, body = request(rnd, 10**6, 200, 400)
+        body = endpoint.with_thinking(args, request(rnd, 10**6, 200, 400))
         if (await traffic.send(session, url, args.model, "tool_call", False, body, rnd, t0, 120))["cls"] == "ok":
             return round(time.time() - start, 1)
         await asyncio.sleep(2)
