@@ -39,7 +39,11 @@ one workflow run.
    top-level `nv/` (the CUDA cache, the only one the NVIDIA driver keys),
    replaces every symbolic link with its target's bytes, and keeps empty files
    (commit markers). Then the framework's `scripts/kernel-cache-manifest.py`
-   writes `manifest.json`, both in the engine image with no network.
+   writes `manifest.json`, both in the engine image with no network. The
+   manifest leaves out run-time state (locks, logs, pid files; a seeded
+   `torch_extensions/<name>/lock` hangs a worker, a read-only
+   `flashinfer_jit.log` fails the FlashInfer import), so use a framework
+   release that has confidential-dot-ai/confidential-inference#532.
 8. **logs**, **cleanup**: archive the logs, unmount, remove the mapping. The
    work directory stays on the builder.
 
