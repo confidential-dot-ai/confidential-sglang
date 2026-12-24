@@ -807,10 +807,13 @@ async fn test_openai_router_circuit_breaker() {
     // First few requests should fail and record failures
     for _ in 0..3 {
         let response = router.route_chat(None, &chat_request, None).await;
-        // Should get either an error or circuit breaker response
+        // The worker is unreachable: a transport fault is reported as 502 (bad
+        // gateway), and once its circuit opens the router may answer 503.
         assert!(
-            response.status() == StatusCode::INTERNAL_SERVER_ERROR
-                || response.status() == StatusCode::SERVICE_UNAVAILABLE
+            response.status() == StatusCode::BAD_GATEWAY
+                || response.status() == StatusCode::SERVICE_UNAVAILABLE,
+            "unreachable worker should yield 502/503, got {}",
+            response.status()
         );
     }
 }

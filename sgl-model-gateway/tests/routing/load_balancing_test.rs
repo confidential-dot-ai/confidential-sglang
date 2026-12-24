@@ -11,7 +11,9 @@ use serde_json::json;
 use smg::config::{CircuitBreakerConfig, RetryConfig};
 use tower::ServiceExt;
 
-use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
+use crate::common::{
+    mock_worker::set_fail_status_code, AppTestContext, TestRouterConfig, TestWorkerConfig,
+};
 
 #[cfg(test)]
 mod round_robin_tests {
@@ -69,10 +71,13 @@ mod round_robin_tests {
                 ..Default::default()
             },
         );
+        // A down worker answers 502 (a transport fault the router retries onto
+        // the healthy worker). An answered 500 is not retried across workers.
+        set_fail_status_code(19004, 502);
         let ctx = AppTestContext::new_with_config(
             config,
             vec![
-                TestWorkerConfig::flaky(19004, 1.0), // Always fail
+                TestWorkerConfig::flaky(19004, 1.0), // Down (502)
                 TestWorkerConfig::healthy(19005),    // Always succeed
             ],
         )
@@ -263,10 +268,14 @@ mod worker_health_tests {
                 window_duration_secs: 10,
             },
         );
+        // A down worker answers 502 (a transport fault the router retries) so
+        // every request reaches the healthy worker, whether by retry or after
+        // the failing worker's breaker opens. An answered 500 is not retried.
+        set_fail_status_code(19030, 502);
         let ctx = AppTestContext::new_with_config(
             config,
             vec![
-                TestWorkerConfig::flaky(19030, 1.0), // Always fails
+                TestWorkerConfig::flaky(19030, 1.0), // Down (502)
                 TestWorkerConfig::healthy(19031),    // Always succeeds
             ],
         )

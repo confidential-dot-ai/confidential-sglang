@@ -150,7 +150,7 @@ impl RequestExecutionStage {
                 error = %e,
                 "Failed to start generation"
             );
-            error::internal_error(
+            error::bad_gateway(
                 "start_generation_failed",
                 format!("Failed to start generation: {}", e),
             )
@@ -181,7 +181,7 @@ impl RequestExecutionStage {
                 error = %e,
                 "Failed to start embedding"
             );
-            error::internal_error(
+            error::bad_gateway(
                 "start_embedding_failed",
                 format!("Failed to start embedding: {}", e),
             )
@@ -252,7 +252,7 @@ impl RequestExecutionStage {
                     error = %e,
                     "Prefill worker failed to start"
                 );
-                return Err(error::internal_error(
+                return Err(error::bad_gateway(
                     "prefill_worker_failed_to_start",
                     format!("Prefill worker failed to start: {}", e),
                 ));
@@ -268,7 +268,7 @@ impl RequestExecutionStage {
                     error = %e,
                     "Decode worker failed to start"
                 );
-                return Err(error::internal_error(
+                return Err(error::bad_gateway(
                     "decode_worker_failed_to_start",
                     format!("Decode worker failed to start: {}", e),
                 ));

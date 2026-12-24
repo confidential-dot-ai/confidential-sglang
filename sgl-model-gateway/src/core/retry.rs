@@ -8,13 +8,19 @@ use crate::config::types::RetryConfig;
 
 /// Check if an HTTP status code indicates a retryable error
 pub fn is_retryable_status(status: StatusCode) -> bool {
+    // Retryability is a separate decision from whether a status counts against
+    // the breaker (see is_worker_fault). Only transport-level failures are
+    // retried across workers: 408 (slow), 502 (bad gateway) and 504 (gateway
+    // timeout). The router reports its own connect, body and transport
+    // failures as 502, so those fail over to a healthy worker too. An answered
+    // 500 IS a fault (it counts against the worker's breaker, so a worker that
+    // 500s everything is ejected) but is NOT retried: retrying a poison
+    // request elsewhere just fails again. An answered 503 is NEITHER a fault
+    // nor retried: it is the worker shedding load, and retrying only spreads
+    // that load to its peers.
     matches!(
         status,
-        StatusCode::REQUEST_TIMEOUT
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT
+        StatusCode::REQUEST_TIMEOUT | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
     )
 }
 
@@ -25,15 +31,23 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
 /// failure let a few bad requests from one client open the circuit of every
 /// worker, and the router then answered 503 to all clients. A 429 is the
 /// worker shedding load on purpose: it does not count, and
-/// `is_retryable_status` does not retry it. 408 still counts: the worker is
-/// slow.
+/// `is_retryable_status` does not retry it.
+///
+/// An answered 503 likewise means the worker is up and shedding load on
+/// purpose (backpressure), so it does not count against the breaker, and
+/// `is_retryable_status` does not retry it across workers (that only spreads
+/// the load to peers). An answered 500 is the worker's own per-request error:
+/// it still counts against that worker's breaker (so a worker that 500s every
+/// request trips at the failure threshold and is ejected), but it is not
+/// retried across workers — retrying a poison request elsewhere just fails
+/// again and spreads it. So a single poison 500 adds at most one failure to
+/// one worker and never cascades. What else counts as a fault: a 408 (slow),
+/// transport/connect errors, mid-stream body drops, and 502/504, all retried.
 ///
 /// The regular HTTP router (`routers/http/router.rs`) uses this for its
 /// breaker and passes a worker's 429 with its `Retry-After`. The PD router
 /// already treats every 4xx as not a fault and answers a prefill's 429 with
-/// its own `Retry-After`, after trying each other available prefill of the
-/// pair once within its retry budget (`has_unrefused_prefill`); the OpenAI
-/// provider router still counts every
+/// its own `Retry-After`; the OpenAI provider router still counts every
 /// non-success.
 pub fn is_worker_fault(status: StatusCode) -> bool {
     if status.is_success() {
@@ -42,7 +56,16 @@ pub fn is_worker_fault(status: StatusCode) -> bool {
     if status.is_client_error() {
         return status == StatusCode::REQUEST_TIMEOUT;
     }
-    true
+    // An answered 503 is the worker shedding load on purpose (backpressure):
+    // the worker is up, so it is not a fault, and is_retryable_status does not
+    // retry it across workers (that would only spread the load to peers).
+    // Every other 5xx counts against the worker's breaker — an answered 500
+    // (the worker's own per-request error), a 502 (bad gateway) or a 504
+    // (gateway timeout) — so a worker that keeps failing trips its breaker and
+    // is ejected. Because an answered 500 is not retried across workers
+    // either, a single poison request adds at most one failure to one worker
+    // and never cascades to the pool.
+    status != StatusCode::SERVICE_UNAVAILABLE
 }
 
 /// Computes exponential backoff with optional jitter.
@@ -166,16 +189,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_client_error_is_not_a_worker_fault() {
-        for code in [400, 401, 403, 404, 413, 422, 429] {
-            assert!(!is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
+    fn answered_backpressure_is_not_a_fault_and_500_is_not_retried() {
+        // Successes and a worker's own refusals (4xx, including 429) are not
+        // faults: the worker is healthy.
+        for code in [200, 201, 204, 400, 401, 403, 404, 413, 422, 429] {
+            assert!(
+                !is_worker_fault(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
         }
         assert!(!is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
-        for code in [200, 201, 204] {
-            assert!(!is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
-        }
-        for code in [408, 500, 502, 503, 504] {
-            assert!(is_worker_fault(StatusCode::from_u16(code).unwrap()), "{code}");
+        // An answered 503 is backpressure: the worker is up, so not a fault,
+        // and not retried across workers.
+        assert!(!is_worker_fault(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        // An answered 500 is the worker's per-request error: it counts against
+        // that worker's breaker (a worker that 500s everything is ejected) but
+        // is not retried on another worker.
+        assert!(is_worker_fault(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(!is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+        // 408/502/504 are faults and are retried (at most once, elsewhere).
+        for code in [408, 502, 504] {
+            assert!(
+                is_worker_fault(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
+            assert!(
+                is_retryable_status(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
         }
     }
 

@@ -586,8 +586,11 @@ impl crate::routers::RouterTrait for OpenAIRouter {
                         Ok(r) => r,
                         Err(e) => {
                             worker.circuit_breaker().record_failure();
+                            // A transport fault (could not reach the worker) is
+                            // 502, so is_retryable_status fails it over to
+                            // another worker; an answered 503 is not retried.
                             return (
-                                StatusCode::SERVICE_UNAVAILABLE,
+                                StatusCode::BAD_GATEWAY,
                                 format!("Failed to contact upstream: {}", e),
                             )
                                 .into_response();
@@ -618,8 +621,10 @@ impl crate::routers::RouterTrait for OpenAIRouter {
                             }
                             Err(e) => {
                                 worker.circuit_breaker().record_failure();
+                                // A dropped body mid-read is a transport fault:
+                                // 502 so it is retried on another worker.
                                 (
-                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    StatusCode::BAD_GATEWAY,
                                     format!("Failed to read response: {}", e),
                                 )
                                     .into_response()
