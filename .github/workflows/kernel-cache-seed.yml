@@ -1,0 +1,121 @@
+name: kernel-cache-seed
+
+# Capture the kernel cache seed of one engine image and launch plan on a GPU
+# builder (tools/kernel-cache-capture/README.md), by hand. The job runs on a
+# GitHub-hosted runner and drives the builder over SSH; the builder is never a
+# runner of this repository. The seed, its manifest, a summary and the logs are
+# the run's artifact; publishing them on a model server is a separate step.
+#
+# The builder's address and SSH credentials come from the protected
+# environment kernel-cache-builder (secrets BUILDER_SSH_TARGET,
+# BUILDER_SSH_KEY, BUILDER_KNOWN_HOSTS).
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_image:
+        description: Engine image, ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:<64 hex>
+        required: true
+      plan:
+        description: Launch plan (/opt/sglang/layouts/<plan>.json), e.g. dsv41-b300-4x-ced-1214
+        required: true
+      pair_spec:
+        description: The rendered sglang-pair container of this image, as gzip | base64 -w0 of its JSON
+        required: true
+      model_device:
+        description: The model volume's block device on the builder
+        required: true
+      verity_salt:
+        description: The model volume's verity salt (64 hex)
+        required: true
+      verity_data_blocks:
+        description: The model volume's verity data blocks (4096-byte)
+        required: true
+      parallel_start:
+        description: Start the workers together (true), one at a time (false), or as the spec says (spec)
+        type: choice
+        options: ["true", "false", "spec"]
+        default: "true"
+      framework_ref:
+        description: confidential-inference ref of scripts/kernel-cache-manifest.py
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  # One capture at a time on the one builder.
+  group: kernel-cache-builder
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    name: capture
+    runs-on: ubuntu-24.04
+    environment: kernel-cache-builder
+    timeout-minutes: 360
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/kernel-cache-capture
+
+      - name: checkout the manifest script
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: confidential-dot-ai/confidential-inference
+          ref: ${{ inputs.framework_ref }}
+          path: framework
+          persist-credentials: false
+          sparse-checkout: scripts/kernel-cache-manifest.py
+          sparse-checkout-cone-mode: false
+
+      - name: inputs
+        env:
+          PAIR_SPEC: ${{ inputs.pair_spec }}
+          SSH_KEY: ${{ secrets.BUILDER_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.BUILDER_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/kcc"
+          printf '%s' "$PAIR_SPEC" | base64 -d | gunzip > "$RUNNER_TEMP/kcc/pair-container.json"
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/kcc/id"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/kcc/known_hosts"
+
+      - name: capture
+        env:
+          ENGINE_IMAGE: ${{ inputs.engine_image }}
+          PLAN: ${{ inputs.plan }}
+          MODEL_DEVICE: ${{ inputs.model_device }}
+          VERITY_SALT: ${{ inputs.verity_salt }}
+          VERITY_DATA_BLOCKS: ${{ inputs.verity_data_blocks }}
+          PARALLEL_START: ${{ inputs.parallel_start }}
+          BUILDER: ${{ secrets.BUILDER_SSH_TARGET }}
+        run: |
+          set -euo pipefail
+          python3 -I tools/kernel-cache-capture/capture.py \
+            --engine-image "$ENGINE_IMAGE" --plan "$PLAN" \
+            --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" --parallel-start "$PARALLEL_START" \
+            --model-device "$MODEL_DEVICE" --verity-salt "$VERITY_SALT" --verity-data-blocks "$VERITY_DATA_BLOCKS" \
+            --manifest-script framework/scripts/kernel-cache-manifest.py \
+            --builder "$BUILDER" --ssh-key "$RUNNER_TEMP/kcc/id" --known-hosts "$RUNNER_TEMP/kcc/known_hosts" \
+            --out "$RUNNER_TEMP/kcc/out"
+          python3 - "$RUNNER_TEMP/kcc/out/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          s = json.load(open(sys.argv[1]))
+          print(f"### Seed {s['revision']}\n\nmanifest sha256 `{s['manifest_sha256']}`, {s['files']} files, {s['bytes']} bytes")
+          PY
+
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kernel-cache-seed
+          path: |
+            ${{ runner.temp }}/kcc/out/manifest.json
+            ${{ runner.temp }}/kcc/out/summary.json
+            ${{ runner.temp }}/kcc/out/seed.tar
+            ${{ runner.temp }}/kcc/out/logs.tar.gz
+          if-no-files-found: warn
