@@ -454,6 +454,17 @@ class Envs:
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
+    # Grammars compile on a thread pool beside the scheduler loop, and every TP
+    # rank compiles each new grammar itself, so a node runs ranks x workers x
+    # threads compile threads at once. Small pools keep a burst of new tool
+    # schemas off the CPUs the HTTP servers and scheduler loops need; requests
+    # past the pool wait in the grammar queue.
+    SGLANG_GRAMMAR_COMPILE_WORKERS = EnvInt(2)
+    SGLANG_GRAMMAR_COMPILER_THREADS = EnvInt(2)
+    # A grammar spec (schema, regex, EBNF or structural tag text) longer than
+    # this is rejected with a 400 instead of compiled. Compile time grows with
+    # the spec: strict tool schemas measured ~20 ms per KB on xgrammar 0.2.7.
+    SGLANG_GRAMMAR_MAX_SPEC_BYTES = EnvInt(512 << 10)
     SGLANG_DISABLE_OUTLINES_DISK_CACHE = EnvBool(False)
     # --grammar-backend device_fsm: host backend for the grammars a token DFA
     # cannot express (recursive EBNF / structural tags, any-JSON); "none" rejects them.

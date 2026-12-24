@@ -42,6 +42,7 @@ from sglang.srt.constrained.json_schema_validation import (
     validate_xgrammar_json_schema,
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -93,6 +94,7 @@ class XGrammarGrammar(BaseGrammarObject):
         self.accepted_tokens = []
         self.key_string = key_string
         self.grammar_stats = grammar_stats
+        self._memory_size: Optional[int] = None
 
     def accept_token(self, token: int):
         if not self.is_terminated():
@@ -156,7 +158,7 @@ class XGrammarGrammar(BaseGrammarObject):
             grammar_stats = dataclasses.replace(
                 grammar_stats, is_cache_hit=True, tree_traversal_time=[]
             )
-        return XGrammarGrammar(
+        copied = XGrammarGrammar(
             matcher,
             self.vocab_size,
             self.ctx,
@@ -164,6 +166,8 @@ class XGrammarGrammar(BaseGrammarObject):
             self.key_string,
             grammar_stats,
         )
+        copied._memory_size = self._memory_size
+        return copied
 
     def try_jump_forward(self, tokenizer) -> Optional[Tuple[List[int], str]]:
         s = self.matcher.find_jump_forward_string()
@@ -202,8 +206,12 @@ class XGrammarGrammar(BaseGrammarObject):
     def memory_size_bytes(self) -> Optional[int]:
         # Copies share ``ctx``; the matcher is small next to the token tables
         # inside the compiled grammar, so the compiled grammar is the charge.
-        size = getattr(self.ctx, "memory_size_bytes", None)
-        return size if isinstance(size, int) else None
+        # Computing it walks those tables, so it is done once, on the compile
+        # thread (BaseGrammarBackend._compile).
+        if self._memory_size is None:
+            size = getattr(self.ctx, "memory_size_bytes", None)
+            self._memory_size = size if isinstance(size, int) else None
+        return self._memory_size
 
     def __repr__(self):
         return f"XGrammarGrammar({self.key_string=}, {self.accepted_tokens=}, {self.current_token=})"
@@ -256,7 +264,9 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         # the compiler the same budget keeps the total near one budget.
         compiler_limit = self.cache_limit_bytes if self.cache_limit_bytes > 0 else -1
         self.grammar_compiler = GrammarCompiler(
-            tokenizer_info=tokenizer_info, cache_limit_bytes=compiler_limit
+            tokenizer_info=tokenizer_info,
+            max_threads=envs.SGLANG_GRAMMAR_COMPILER_THREADS.get(),
+            cache_limit_bytes=compiler_limit,
         )
         self._framing_compiler = self._new_framing_compiler(tokenizer_info)
         self.vocab_size = vocab_size
@@ -272,7 +282,11 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
     def _new_framing_compiler(tokenizer_info: TokenizerInfo) -> GrammarCompiler:
         # The cache mixes up token-level structural tags of different shapes, so
         # framed grammars compile uncached (seen on xgrammar 0.2.1 through 0.2.7).
-        return GrammarCompiler(tokenizer_info=tokenizer_info, cache_enabled=False)
+        return GrammarCompiler(
+            tokenizer_info=tokenizer_info,
+            max_threads=envs.SGLANG_GRAMMAR_COMPILER_THREADS.get(),
+            cache_enabled=False,
+        )
 
     def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
         info = self._tokenizer_info
