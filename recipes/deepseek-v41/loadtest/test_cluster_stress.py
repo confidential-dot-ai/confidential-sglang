@@ -448,6 +448,31 @@ class ClusterStressTest(unittest.TestCase):
         self.assertTrue(self.fake.health_auth)
         self.assertFalse(any(self.fake.health_auth))   # the key never goes to the health URL
 
+    def test_toolburst_fails_when_the_health_url_is_malformed_or_answers_garbage(self):
+        garbage = socket.socket()
+        garbage.bind(("127.0.0.1", 0))
+        garbage.listen()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = garbage.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b"not http\r\n\r\n")
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            for url in ("http://[bad", f"http://127.0.0.1:{garbage.getsockname()[1]}/health"):
+                r = self.toolburst("--bursts", "1", "--health-url", url, "--health-every-s", "0.2")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                res = self.load("t.json")
+                self.assertGreater(res["health"]["polls"], 0)
+                self.assertEqual(res["health"]["late_or_failed"], res["health"]["polls"])
+        finally:
+            garbage.close()
+
     def test_soak_reports_per_minute_and_passes_clean_traffic(self):
         r = tool("soak.py", "--url", self.url, "--minutes", "0.05", "--concurrency", "4",
                  "--max-prompt-tokens", "6000", "--unsupported-params", "min_p", "--out", self.out("s.json"))
@@ -732,6 +757,54 @@ class ToolCallCheckTests(unittest.TestCase):
     def test_every_call_is_checked(self):
         with self.assertRaises(ValueError):
             self.traffic.wrong_call(self.body, [self.call("fn_a", '{"x": "y"}'), self.call("fn_a", '{"x": ')])
+
+
+class ToolBurstSchemaTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        import tool_burst
+
+        self.tb = tool_burst
+
+    def objects(self, node):
+        if node.get("type") == "object":
+            yield node
+            for p in node["properties"].values():
+                yield from self.objects(p)
+        elif node.get("type") == "array":
+            yield from self.objects(node["items"])
+
+    def leaves(self, node):
+        if node.get("type") == "object":
+            for p in node["properties"].values():
+                yield from self.leaves(p)
+        elif node.get("type") == "array":
+            yield node
+            yield from self.leaves(node["items"])
+        else:
+            yield node
+
+    def test_schemas_are_strict_and_bounded_and_prompts_fit_the_context(self):
+        import random
+        for seed in range(20):
+            body = self.tb.request(random.Random(seed), seed, 1000, 200000, tools=40, context_length=131072)
+            self.assertLessEqual(len(body["messages"][0]["content"].split()),
+                                 131072 - 8192 - len(json.dumps(body["tools"])) // 2 + 10)
+            for tool in body["tools"]:
+                self.assertIs(tool["function"]["strict"], True)
+                for obj in self.objects(tool["function"]["parameters"]):
+                    self.assertEqual(sorted(obj["required"]), sorted(obj["properties"]))
+                    self.assertIs(obj["additionalProperties"], False)
+                for leaf in self.leaves(tool["function"]["parameters"]):
+                    if leaf["type"] == "string" and "enum" not in leaf:
+                        self.assertIn("maxLength", leaf)
+                    if leaf["type"] == "array":
+                        self.assertIn("maxItems", leaf)
+
+    def test_a_run_without_a_recorded_poll_fails(self):
+        args = self.tb.parser().parse_args(["--url", "http://x", "--health-url", "http://h"])
+        health = self.tb.health_summary([], args.health_max_s)
+        self.assertIn("no poll", " ".join(self.tb.gates([], 1.0, health, args)))
 
 
 class ThinkingKwargTests(unittest.TestCase):

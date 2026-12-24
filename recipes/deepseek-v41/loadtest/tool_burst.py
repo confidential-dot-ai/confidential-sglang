@@ -15,10 +15,11 @@ requests within --ramp-s. Each request has:
 
   - --tools tool schemas of its own (default 40; each a new function name and
     a random set of typed parameters), marked "strict", with tool_choice
-    "required" or the first function by name, so that the server compiles a
-    new grammar for the set and the answer must follow it (a strict schema
-    takes about 20 ms per KB to compile, so a set of 40 takes the better part
-    of a second);
+    "required" (9 in 10) or the first function by name, so that the server
+    compiles a new grammar for the set and the answer must follow it (a strict
+    schema takes about 20 ms per KB to compile, so a set of 40 takes the better
+    part of a second; a named tool_choice may compile only the named function,
+    so it stays a small share);
   - a prompt of --min-prompt-tokens to --max-prompt-tokens words (about one
     token each) that starts with a random nonce, so no prefix cache holds it.
 
@@ -33,7 +34,7 @@ Passes when:
     burst that is all 429 tested nothing);
   - a tool-call request succeeds within --recover-s after the last burst;
   - with --health-url: the URL answers 200 within --health-max-s at every poll
-    (--health-every-s) while the bursts run. Point it at what the supervisor
+    (--health-every-s) while the bursts run, and at least one poll ran. Point it at what the supervisor
     probes, for example a worker's /v1/models through a port-forward; the
     default 0.5 s is the pair supervisor's timeout for a warm worker on
     loopback, so poll from close to the worker (a remote port-forward adds its
@@ -114,7 +115,7 @@ def request(rnd, index, min_tokens, max_tokens, tools=1, context_length=None):
     nonce = f"{rnd.getrandbits(64):016x}"
     content = (f"Document {nonce}.\n" + traffic._text(n, rnd)
                + f"\nCall {name} with values taken from the document.")
-    choice = "required" if rnd.random() < 0.5 else {"type": "function", "function": {"name": name}}
+    choice = "required" if rnd.random() < 0.9 else {"type": "function", "function": {"name": name}}
     return {"messages": [{"role": "user", "content": content}], "tools": [t for _, t in defined], "tool_choice": choice,
             "max_tokens": 2048, "temperature": 0.0}
 
@@ -144,7 +145,7 @@ def watch(url, every, limit, stop, t0, context, rows):
                 row["status"] = r.status
         except urllib.error.HTTPError as e:
             row["status"] = e.code
-        except OSError as e:
+        except Exception as e:  # a malformed URL or answer is a failed poll, not a dead poller
             row["err"] = f"{type(e).__name__}: {e}"[:120]
         row["s"] = round(time.time() - start, 3)
         rows.append(row)
@@ -217,6 +218,8 @@ def gates(bursts, recovered, health, args):
             out.append(f"burst {b['burst']}: 429 with codes {other}, not a shed of --shed-codes {args.shed_codes}")
     if recovered is None:
         out.append(f"no tool-call request succeeded within {args.recover_s} s after the last burst")
+    if health is not None and not health["polls"]:
+        out.append(f"health: no poll of {args.health_url} was recorded")
     if health and health["late_or_failed"]:
         out.append(f"health: {health['late_or_failed']} of {health['polls']} polls of {args.health_url} were not "
                    f"200 within {args.health_max_s} s (max {health['max_s']} s): {health['first_late'][:3]}")

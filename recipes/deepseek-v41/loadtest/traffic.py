@@ -1,12 +1,13 @@
-"""Mixed chat traffic and per-request outcome classes, shared by soak, overload and fault.
+"""Mixed chat traffic and per-request outcome classes, shared by soak, overload, fault and tool_burst.
 
 The mix: short chat, long prompts (6K-80K tokens), tool calls, thinking,
 streams read to the end, and streams the client drops early, with varied
 sampling. Every request ends in exactly one class:
 
   ok        200 and a usable answer
-  bad       200 but the answer is wrong (a tool call request without a tool call, or
-            with a call of another function than its tool_choice names)
+  bad       200 but the answer is wrong (a tool call request without a tool call, a
+            call of a function the request did not offer or its named tool_choice
+            did not name, or arguments without the function's required keys)
   429       refused for load or a key limit (expected under overload)
   4xx       any other client error
   5xx       server error
