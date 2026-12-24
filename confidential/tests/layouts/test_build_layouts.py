@@ -120,20 +120,41 @@ def test_revision_is_required_without_git(tmp_path):
     assert "revision" in completed.stderr
 
 
+def _without_graph_and_polling(command):
+    """The command minus the prefill graph sizes and the decode polling interval."""
+    command = list(command)
+    i = command.index("--cuda-graph-config")
+    graphs = json.loads(command[i + 1])
+    graphs["prefill"].pop("bs", None)
+    command[i + 1] = json.dumps(graphs, sort_keys=True)
+    if "--disaggregation-decode-polling-interval" in command:
+        j = command.index("--disaggregation-decode-polling-interval")
+        del command[j : j + 2]
+    return command
+
+
 def test_1214_plan_differs_from_its_base_only_by_the_1214_env(built):
     """The 1214 plan is the 4x B300 CED plan plus the non-BOS guard and strict tool
-    calls on every worker; the 1017 plan must carry neither (the guard's expert ids
-    are 1214's)."""
+    calls on every worker, prefill graphs down to 16 tokens and decode polling every
+    step; the 1017 plan must carry neither env (the guard's expert ids are 1214's)."""
     first, _ = built
     base = json.loads((first / "dsv41-b300-4x-ced.json").read_text())["plan"]
     plan = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
     added = {"SGLANG_DSV41_NON_BOS_EXPERT_GUARD": "1", "SGLANG_TOOL_STRICT_LEVEL": "1"}
     assert len(plan["workers"]) == len(base["workers"]) == 3
     for worker, base_worker in zip(plan["workers"], base["workers"]):
-        assert worker["command"] == base_worker["command"]
+        assert _without_graph_and_polling(worker["command"]) == _without_graph_and_polling(
+            base_worker["command"]
+        )
         for key in added:
             assert key not in base_worker["env"]
         assert worker["env"] == {**base_worker["env"], **added}
+    prefill, decode = plan["workers"][0]["command"], plan["workers"][2]["command"]
+    graphs = json.loads(prefill[prefill.index("--cuda-graph-config") + 1])["prefill"]["bs"]
+    assert graphs[:5] == [16, 32, 64, 128, 256] and graphs[-1] == 12288
+    # The launcher passes the interval only when it is not the server default 1.
+    assert "--disaggregation-decode-polling-interval" not in decode
+    assert "--disaggregation-decode-polling-interval" in base["workers"][2]["command"]
 
 
 def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):

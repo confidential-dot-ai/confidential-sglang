@@ -836,3 +836,23 @@ name; the DSV4.1 launcher watches its marker path):
   91.41% vs 91.67%; 2026-12-21: the layout above, 53.0 ms per step). The plan as
   baked by the launcher is not GPU-run.
 
+||||||| parent of 969704271c (dsv41 1214 plans: prefill graphs down to 16 tokens, decode polling every step)
+
+## 1214 plans: prefill graphs for short prompts, decode polling every step (2026-12-23)
+
+- `dsv41-b300-4x-ced-1214.env` and `-1214-dfsm.env` add
+  `--prefill-graph-bs 16,32,64,128,256,512,1024,2048,4096,8192` (the chunk, 12288,
+  is still added) and set `--decode-polling-interval 1` (was 2).
+- A prefill graph replays only when padding at most doubles the token count
+  (`_MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR`), so with 256 as the smallest bucket
+  every prompt under 128 tokens ran eager. 4x B300, idle, one request at a time:
+  prefill forward ~240 -> ~70 ms and TTFT 540-570 -> 340-370 ms for 14-110 token
+  prompts; 128+ token prompts unchanged (~165-185 ms). Startup 1474 s, no NVRM.
+  The other half of the short-prompt cost, decode's eager tail replay for tails
+  under the 128-row window (~220 vs ~52 ms), is not addressed here.
+- Decode reserves a new request's KV, which prefill waits for before it starts,
+  in its polling pass; every step instead of every other one. Realmix 128 sessions
+  (cluster-stress, 90 s warmup + 240 s): TTFT p50 0.72 -> 0.64 s, p99 1.47 -> 1.33 s,
+  8.35 vs 8.29 steps/s, 12.4K vs 12.5K output tok/s (one run each).
+- Measured on the `dsv41-b300-4x-ced-1214-cp2` layout; the 1017 plan
+  (`dsv41-b300-4x-ced.env`) is unchanged.
