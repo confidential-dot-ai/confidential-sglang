@@ -59,28 +59,34 @@ import traffic
 TYPES = ("string", "integer", "number", "boolean")
 
 
+def leaf(rnd):
+    """A scalar type. Strings and arrays are bounded: without a bound a model can repeat a value until
+    max_tokens and the arguments end cut off (seen on DeepSeek-V4.1), which is not what this test is about."""
+    kind = rnd.choice(TYPES)
+    return {"type": kind, "maxLength": 64} if kind == "string" else {"type": kind}
+
+
 def schema(rnd, index):
     """(name, tool) of a function the server has not seen: its name and its parameters are new."""
     name = f"fn_{index}_{rnd.getrandbits(40):010x}"
-    props, required = {}, []
+    props = {}
     for k in range(rnd.randint(3, 8)):
         pname = f"{rnd.choice(traffic.WORDS)}_{k}"
         kind = rnd.random()
         if kind < 0.15:
             props[pname] = {"type": "string", "enum": rnd.sample(traffic.WORDS, rnd.randint(2, 5))}
         elif kind < 0.30:
-            props[pname] = {"type": "array", "items": {"type": rnd.choice(TYPES)}}
+            props[pname] = {"type": "array", "items": leaf(rnd), "maxItems": 4}
         elif kind < 0.40:
-            inner = {f"{rnd.choice(traffic.WORDS)}_{j}": {"type": rnd.choice(TYPES)} for j in range(rnd.randint(1, 3))}
+            inner = {f"{rnd.choice(traffic.WORDS)}_{j}": leaf(rnd) for j in range(rnd.randint(1, 3))}
             props[pname] = {"type": "object", "properties": inner, "required": sorted(inner),
                             "additionalProperties": False}
         else:
-            props[pname] = {"type": rnd.choice(TYPES)}
-        if rnd.random() < 0.6:
-            required.append(pname)
+            props[pname] = leaf(rnd)
+    # Strict mode requires every property in `required` (a server refuses an optional one with 400).
     tool = {"type": "function", "function": {
         "name": name, "description": f"Record the {rnd.choice(traffic.WORDS)} of the document", "strict": True,
-        "parameters": {"type": "object", "properties": props, "required": required or [next(iter(props))],
+        "parameters": {"type": "object", "properties": props, "required": list(props),
                        "additionalProperties": False}}}
     return name, tool
 
@@ -95,7 +101,7 @@ def request(rnd, index, min_tokens, max_tokens, tools=1):
                + f"\nCall {name} with values taken from the document.")
     choice = "required" if rnd.random() < 0.5 else {"type": "function", "function": {"name": name}}
     return {"messages": [{"role": "user", "content": content}], "tools": [t for _, t in defined], "tool_choice": choice,
-            "max_tokens": 512, "temperature": 0.0}
+            "max_tokens": 2048, "temperature": 0.0}
 
 
 async def burst(session, url, args, rnd, first, t0):
