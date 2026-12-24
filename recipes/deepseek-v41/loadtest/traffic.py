@@ -5,7 +5,8 @@ streams read to the end, and streams the client drops early, with varied
 sampling. Every request ends in exactly one class:
 
   ok        200 and a usable answer
-  bad       200 but the answer is wrong (a tool call request without a tool call)
+  bad       200 but the answer is wrong (a tool call request without a tool call, or
+            with a call of another function than its tool_choice names)
   429       refused for load or a key limit (expected under overload)
   4xx       any other client error
   5xx       server error
@@ -164,8 +165,12 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
                 row["ptoks"], row["ctoks"] = j["usage"]["prompt_tokens"], j["usage"]["completion_tokens"]
                 m = j["choices"][0]["message"]
                 if kind == "tool_call":
+                    named = body.get("tool_choice") if isinstance(body.get("tool_choice"), dict) else None
                     if not m.get("tool_calls"):
                         row["cls"], row["err"] = "bad", "no tool call: " + (m.get("content") or "")[:100]
+                    elif named and m["tool_calls"][0]["function"]["name"] != named["function"]["name"]:
+                        row["cls"], row["err"] = "bad", (f"called {m['tool_calls'][0]['function']['name']}, "
+                                                         f"not {named['function']['name']}")[:200]
                     else:
                         json.loads(m["tool_calls"][0]["function"]["arguments"])
     except asyncio.TimeoutError:

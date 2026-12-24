@@ -6,6 +6,7 @@ Phases (--phases, in this order):
   needles   long-prompt recall, fixed cases; any miss fails                  (needles.py)
   load      realmix agent traces at a fixed session count, scorecard gates  (oracle_scorecard.py)
   overload  past capacity: 429s only, no 5xx, recovers                       (overload.py)
+  toolburst bursts of long uncached prompts, each with a new strict tool schema (tool_burst.py)
   soak      mixed traffic for a long time; no failures, no drift            (soak.py)
   fault     a control-plane fault mid-load; time to recover                 (fault.py, needs --fault-cmd)
 
@@ -21,14 +22,15 @@ STRESS_API_KEY) and is never written anywhere.
       --fault-cmd 'kubectl -n inference delete pod inference-pair-0 --wait=false'
 
 Extra options for one phase go in --func-args, --needles-args, --load-args,
---overload-args, --soak-args and --fault-args (one shell-quoted string each).
+--overload-args, --toolburst-args, --soak-args and --fault-args (one shell-quoted string each).
 
 --profile sets the defaults for one kind of deployment (PROFILES); any option
 given on the command line still wins:
 
-  qwen-short   1-GPU Qwen3.5-0.8B staging worker, ~15 minutes: func (needles up
+  qwen-short   1-GPU Qwen3.5-0.8B staging worker, ~20 minutes: func (needles up
                to 262144 - 8192 tokens), needles to 240K, overload at 16-128
-               clients, a 5-minute soak. No load or fault phase.
+               clients, two tool-schema bursts of 32, a 5-minute soak. No load
+               or fault phase.
   dsv41-full   DeepSeek-V4.1 PD: every phase, 131072 context, n=2 known to
                fail on PD, min_p and logprobs served, a 4-hour soak.
 
@@ -68,7 +70,7 @@ import live_metrics
 import prom_metrics
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PHASES = ("func", "needles", "load", "overload", "soak", "fault")
+PHASES = ("func", "needles", "load", "overload", "toolburst", "soak", "fault")
 
 # Per-deployment defaults (argparse dests). Explicit options override them.
 PROFILES = {
@@ -80,13 +82,14 @@ PROFILES = {
     # served tokenizer. The realmix load phase is a DeepSeek-V4.1 dataset, so it
     # is left out.
     "qwen-short": {
-        "phases": "func,needles,overload,soak",
+        "phases": "func,needles,overload,toolburst,soak",
         "context_length": 262144,
         "sessions": 8,
         "soak_minutes": 5,
         "func_args": "--trials 4 --concurrency 8",
         "needles_args": "--sizes 16000,64000,128000,192000,240000 --tokens-per-sentence 0",
         "overload_args": "--levels 16,32,64,128 --step-s 30 --burst 500 --recover-s 120",
+        "toolburst_args": "--bursts 2 --burst-size 32 --gap-s 20",
         "soak_args": "--max-prompt-tokens 48000",
     },
     # DeepSeek-V4.1 PD with DSpark (CLUSTER-STRESS.md "Choices to make").
@@ -154,6 +157,8 @@ def phase_argv(name, args, out):
     unsupported = ["--unsupported-params", args.unsupported_params] if args.unsupported_params else []
     if name == "overload":
         return ["overload.py", *ep, *unsupported, "--out", out, *extra]
+    if name == "toolburst":
+        return ["tool_burst.py", *ep, "--context-length", str(args.context_length), "--out", out, *extra]
     if name == "soak":
         return ["soak.py", *ep, *unsupported, "--minutes", str(args.soak_minutes), "--concurrency", str(args.sessions),
                 "--max-prompt-tokens", str(min(80000, args.context_length - 8192)), "--out", out, *extra]
@@ -263,6 +268,10 @@ def headline(r):
         shed = "shed with 429" if x.get("shed") else "NOT saturated: no 429, raise --levels/--burst"
         return (f"{shed}; recovered after {x['recovered_after_s']} s; last step {top.get('step')}: "
                 f"{top.get('ok_per_s')} ok/s, p50 {top.get('latency_s', {}).get('50')} s")
+    if name == "toolburst":
+        h = x.get("health")
+        return (f"{x['requests']} requests with new tool schemas, {x['refused_429']} x 429, recovered after "
+                f"{x['recovered_after_s']} s; health " + (f"max {h['max_s']} s" if h else "not watched"))
     if name == "soak":
         t = x["total"]
         return (f"{t['requests']} requests, {t['failures']} failed, {t['classes']['429']} x 429, "

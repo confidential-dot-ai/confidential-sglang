@@ -29,6 +29,7 @@ and faults go through the control plane.
 | needles | `needles.py` | Every one of the fixed long-prompt recall cases (default: the 64 cases that caught the CED tail-graph bug, 14K-60K tokens) returns its code. |
 | load | `oracle_scorecard.py` | Realmix agent traces at `--sessions` in flight; in the measured window: 0 failed requests and KV-transfer failures, prefix hit and output share inside the dataset's bands, TTFT p50 at most 3 s, 0 retractions. Reports served TPM per GPU. |
 | overload | `overload.py` | 64 to 512 clients of short requests (drawn from the same sampler set as soak, minus `--unsupported-params`), then a burst: only 429s refuse the excess (no 5xx, connection errors or wrong answers), and a request succeeds within 2 minutes afterwards. The report says whether any step was refused at all (`shed`); if none was, the levels never reached capacity and the refusal path is untested (`--require-shed` makes that a failure). `--shed-codes` names the error codes of a capacity shed (the gateway's `inference_capacity`): then only those count, so a 429 of a per-address cap or of the key's own limit does not prove a shed. Each step lists its 429 codes (`codes_429`). |
+| toolburst | `tool_burst.py` | `--bursts` bursts (default 3) of `--burst-size` requests (default 50) from idle, each started within `--ramp-s` (5 s). Every request has a tool schema the server has not seen (a new function name and random typed parameters, `strict`, `tool_choice` required or by name, so the answer follows a freshly compiled grammar) and a 32K-120K token prompt that starts with a random nonce (no prefix cache holds it). No 5xx, connection error, other 4xx or timeout; every 200 calls the requested function with JSON arguments; only 429 refuses; every burst completes at least one request; a request succeeds within `--recover-s` afterwards. With `--health-url` (no key is sent to it) every poll must answer 200 within `--health-max-s` (0.5 s: the pair supervisor's timeout for a warm worker). See "Tool-schema bursts" below. |
 | soak | `soak.py` | Mixed traffic (short chat, 6K-80K prompts, tool calls, thinking, full and dropped streams) at `--sessions` for `--soak-minutes`: 0 failed requests and healthy at the end. Per-minute latency and 429s show drift. |
 | fault | `fault.py` | Load at 16 clients, then `--fault-cmd` (for example deleting a worker pod): the endpoint recovers (60 s with no failures at 90% of baseline throughput) within an hour, and `--check-cmd` exits 0. Reports the requests lost and the time to recover. |
 
@@ -79,7 +80,7 @@ command line still wins over the profile.
 | Profile | For | Phases | Settings | Run time |
 |---|---|---|---|---|
 | (none) | the tools' own defaults | all | 131072 context, 32 sessions, 60-minute soak | hours |
-| `qwen-short` | a 1-GPU Qwen3.5-0.8B staging deployment (`recipes/qwen35-0.8b`) | func, needles, overload, soak | 262144 context; func with 4 trials, needles up to 253952 tokens (context - 8192); needles phase at 16K-240K tokens, calibrated on the served tokenizer; overload at 16-128 clients (30 s steps), burst 500; 8 sessions, 5-minute soak, prompts up to 48K | about 15-20 minutes (estimate; not yet run on staging) |
+| `qwen-short` | a 1-GPU Qwen3.5-0.8B staging deployment (`recipes/qwen35-0.8b`) | func, needles, overload, toolburst, soak | 262144 context; func with 4 trials, needles up to 253952 tokens (context - 8192); needles phase at 16K-240K tokens, calibrated on the served tokenizer; overload at 16-128 clients (30 s steps), burst 500; toolburst: 2 bursts of 32; 8 sessions, 5-minute soak, prompts up to 48K | about 15-20 minutes (estimate; not yet run on staging) |
 | `dsv41-full` | DeepSeek-V4.1 PD with DSpark | all (load needs `--dataset`, fault needs `--fault-cmd`) | 131072 context, 32 sessions, 240-minute soak | about 5 hours |
 
 `qwen-short` leaves out the load phase: its realmix dataset and bands are
@@ -234,6 +235,30 @@ docker run -d --name long-run --restart on-failure -e STRESS_API_KEY -e LONG_RUN
 `--needle-sizes` must fit the deployment's context (default 32K, 256K and 1M
 tokens). The run's concurrency must stay under the API key's own limit, or the
 key's 429s are counted as load.
+
+## Tool-schema bursts
+
+The other phases reuse a few tool schemas (their grammars are compiled once and
+cached) and prompts that share prefixes. Real agent traffic brings tool
+schemas the server has never seen with long prompts no cache holds, and it
+arrives in bursts. On 2026-12-24 such bursts took down both replicas of a
+production deployment: a decode worker's scheduler compiled a tool-call
+grammar on its event loop, the worker answered the pair supervisor's health
+check late once, and the supervisor of that time stopped the pair for it (fixed
+in #117); its load moved to the other replica, which stopped the same way. A
+load test of the same build passed with 32 reused tool sets and mostly cached
+prompts. `toolburst` sends that traffic.
+
+- Run it against workers that have been up longer than the pair's
+  `startupTimeoutSeconds`, or lower that value on a staging deployment. Before
+  #117 one late health answer stopped a pair only after that much uptime, so
+  a fresh deployment passes with the bug present.
+- A clean run through the gateway does not prove the pairs stayed up: a second
+  replica can carry the load while one restarts. Check the worker restarts and
+  readiness over the phase as well (`--health-url` on a worker, or the
+  cluster's restart counts and probe events).
+- Use a deployment's strict-tool setting as it is in production: a strict
+  level decides which requests get a grammar.
 
 ## Choices to make per deployment
 
