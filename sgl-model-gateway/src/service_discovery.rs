@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,7 +9,7 @@ use anyhow::Context;
 use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
-    api::Api,
+    api::{Api, ListParams},
     runtime::{
         watcher::{watcher, Config},
         WatchStreamExt,
@@ -91,7 +92,7 @@ pub enum PodType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PodInfo {
     pub name: String,
-    pub ip: String,
+    pub ip: IpAddr,
     pub status: String,
     pub is_ready: bool,
     pub pod_type: Option<PodType>,
@@ -158,7 +159,7 @@ impl PodInfo {
     pub fn from_pod(pod: &Pod, config: Option<&ServiceDiscoveryConfig>) -> Option<Self> {
         let name = pod.metadata.name.clone()?;
         let status = pod.status.clone()?;
-        let pod_ip = status.pod_ip?;
+        let ip = pod_address(&name, &status.pod_ip?)?;
 
         let is_ready = if let Some(conditions) = &status.conditions {
             conditions
@@ -254,7 +255,7 @@ impl PodInfo {
 
         Some(PodInfo {
             name,
-            ip: pod_ip,
+            ip,
             status: pod_status,
             is_ready,
             pod_type,
@@ -271,7 +272,12 @@ impl PodInfo {
 
     pub fn worker_url(&self, port: u16) -> String {
         // Default to http:// prefix; workflow will detect actual protocol (HTTP vs gRPC)
-        format!("http://{}:{}", self.ip, port)
+        format!("http://{}", SocketAddr::new(self.ip, port))
+    }
+
+    /// The router mesh address of a router pod.
+    pub fn mesh_address(&self, default_port: u16) -> String {
+        SocketAddr::new(self.ip, self.mesh_port.unwrap_or(default_port)).to_string()
     }
 
     /// The workers this pod serves. A pair pod (PD mode, pair_ports) serves a
@@ -312,6 +318,37 @@ impl PodInfo {
             labels: HashMap::new(),
         }]
     }
+}
+
+/// The address of a pod's `podIP`, or None (with a warning) when it is not an
+/// IP address or is one no pod can have: the control plane that reports it is
+/// not trusted, and the router sends worker requests to it.
+fn pod_address(name: &str, pod_ip: &str) -> Option<IpAddr> {
+    let Ok(ip) = pod_ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) else {
+        let shown: String = pod_ip.chars().take(64).collect();
+        warn!("Pod {name} refused: podIP {shown:?} is not an IP address");
+        return None;
+    };
+    let refused = match ip {
+        IpAddr::V4(ip) => {
+            ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_multicast()
+        }
+    };
+    if refused {
+        warn!("Pod {name} refused: podIP {ip} cannot be a pod address");
+        return None;
+    }
+    Some(ip)
 }
 
 /// The Kubernetes API server of service discovery and the files that
@@ -357,6 +394,133 @@ impl KubeApiConnection {
     }
 }
 
+/// The addresses of the API server at `cluster_url`: its IP, or the addresses
+/// its host name resolves to now.
+async fn api_server_addresses(cluster_url: &http::Uri) -> anyhow::Result<Vec<IpAddr>> {
+    let host = cluster_url
+        .host()
+        .context("the API server URL has no host")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![ip.to_canonical()]);
+    }
+    let port = cluster_url.port_u16().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("cannot resolve the API server host {host}"))?;
+    resolved_addresses(host, addresses.map(|address| address.ip()))
+}
+
+fn resolved_addresses(
+    host: &str,
+    addresses: impl Iterator<Item = IpAddr>,
+) -> anyhow::Result<Vec<IpAddr>> {
+    let addresses: Vec<IpAddr> = addresses.map(|ip| ip.to_canonical()).collect();
+    anyhow::ensure!(
+        !addresses.is_empty(),
+        "the API server host {host} resolves to no address"
+    );
+    Ok(addresses)
+}
+
+/// `cluster_url` with its host replaced by `ip`.
+fn pinned_url(cluster_url: &http::Uri, ip: IpAddr) -> anyhow::Result<http::Uri> {
+    let port = cluster_url.port_u16().unwrap_or(443);
+    let mut parts = cluster_url.clone().into_parts();
+    parts.authority = Some(SocketAddr::new(ip, port).to_string().parse()?);
+    Ok(http::Uri::from_parts(parts)?)
+}
+
+/// `config` pinned to each address its API server host resolves to, and those
+/// addresses. The clients dial no other address, so the addresses hold for the
+/// life of discovery. Waits `retry` between attempts until the host resolves.
+async fn pin_api_server(
+    config: kube::Config,
+    retry: Duration,
+) -> anyhow::Result<(Vec<kube::Config>, Vec<IpAddr>)> {
+    let addresses = loop {
+        match api_server_addresses(&config.cluster_url).await {
+            Ok(addresses) => break addresses,
+            Err(err) => {
+                error!("Service discovery paused: {err:#}");
+                time::sleep(retry).await;
+            }
+        }
+    };
+    let configs = addresses
+        .iter()
+        .map(|ip| {
+            let mut pinned = config.clone();
+            pinned.cluster_url = pinned_url(&config.cluster_url, *ip)?;
+            Ok(pinned)
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok((configs, addresses))
+}
+
+/// The API server that both watchers use.
+struct ApiServer {
+    addresses: Vec<IpAddr>,
+    /// One client per address, in the same order.
+    pods: Vec<Api<Pod>>,
+}
+
+impl ApiServer {
+    async fn connect(
+        config: kube::Config,
+        namespace: Option<&str>,
+        retry: Duration,
+    ) -> anyhow::Result<Self> {
+        let (configs, addresses) = pin_api_server(config, retry).await?;
+        let pods = configs
+            .into_iter()
+            .map(|config| {
+                let client = Client::try_from(config)?;
+                Ok(match namespace {
+                    Some(namespace) => Api::namespaced(client, namespace),
+                    None => Api::all(client),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self { addresses, pods })
+    }
+
+    /// The client of the first address that lists pods, or the first client
+    /// when none does, so that the watch reports the failure and retries.
+    async fn reachable_pods(&self) -> Api<Pod> {
+        const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+        for (ip, pods) in self.addresses.iter().zip(&self.pods) {
+            let probe = ListParams::default().limit(1);
+            match time::timeout(PROBE_TIMEOUT, pods.list(&probe)).await {
+                Ok(Ok(_)) => return pods.clone(),
+                Ok(Err(err)) => warn!("Kubernetes API server {ip} cannot list pods: {err}"),
+                Err(_) => warn!("Kubernetes API server {ip} does not answer"),
+            }
+        }
+        self.pods[0].clone()
+    }
+}
+
+/// The pod's discovery info, or None when `PodInfo::from_pod` refuses it or,
+/// unless it is being deleted, its address is one of the API server's.
+fn discovered_pod(
+    pod: &Pod,
+    config: &ServiceDiscoveryConfig,
+    api_server_addresses: &[IpAddr],
+) -> Option<PodInfo> {
+    let pod_info = PodInfo::from_pod(pod, Some(config))?;
+    // A deletion only withdraws workers; refusing it could leave one behind.
+    if pod.metadata.deletion_timestamp.is_none() && api_server_addresses.contains(&pod_info.ip) {
+        warn!(
+            "Pod {} refused: podIP {} is an address of the Kubernetes API server",
+            pod_info.name, pod_info.ip
+        );
+        return None;
+    }
+    Some(pod_info)
+}
+
 fn required_env(name: &str) -> anyhow::Result<String> {
     std::env::var(name).with_context(|| format!("{name} is not set"))
 }
@@ -384,7 +548,10 @@ pub async fn start_service_discovery(
 
     crate::app_context::install_crypto_provider();
 
-    let client = Client::try_from(KubeApiConnection::from_env()?.client_config()?)?;
+    let client_config = KubeApiConnection::from_env()?.client_config()?;
+    // The clients in use are built once the host resolves; report a
+    // configuration that cannot build one to the caller now.
+    Client::try_from(client_config.clone()).context("cannot build the Kubernetes client")?;
 
     // Log the appropriate selectors based on mode
     if config.pd_mode {
@@ -435,13 +602,20 @@ pub async fn start_service_discovery(
     }
 
     let handle = task::spawn(async move {
-        let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
-
-        let pods: Api<Pod> = if let Some(namespace) = &config.namespace {
-            Api::namespaced(client, namespace)
-        } else {
-            Api::all(client)
+        let api_server = match ApiServer::connect(
+            client_config,
+            config.namespace.as_deref(),
+            config.check_interval,
+        )
+        .await
+        {
+            Ok(api_server) => Arc::new(api_server),
+            Err(err) => {
+                error!("Service discovery stopped: {err:#}");
+                return;
+            }
         };
+        let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
 
         debug!("K8s service discovery initialized");
 
@@ -455,10 +629,15 @@ pub async fn start_service_discovery(
             if let (Some(cluster_state), Some(mesh_port)) = (mesh_cluster_state.clone(), mesh_port)
             {
                 let router_config = config_arc.clone();
-                let router_pods = pods.clone();
+                let router_api_server = Arc::clone(&api_server);
                 tokio::spawn(async move {
-                    start_router_discovery(router_config, router_pods, cluster_state, mesh_port)
-                        .await;
+                    start_router_discovery(
+                        router_config,
+                        router_api_server,
+                        cluster_state,
+                        mesh_port,
+                    )
+                    .await;
                 });
                 info!("Router discovery enabled (requires mesh to be enabled)");
             } else {
@@ -474,7 +653,8 @@ pub async fn start_service_discovery(
 
         loop {
             let watcher_config = Config::default();
-            let watcher_stream = watcher(pods.clone(), watcher_config).applied_objects();
+            let pods = api_server.reachable_pods().await;
+            let watcher_stream = watcher(pods, watcher_config).applied_objects();
 
             let config_clone = Arc::clone(&config_arc);
             let tracked_pods_clone = Arc::clone(&tracked_pods);
@@ -499,15 +679,17 @@ pub async fn start_service_discovery(
             let tracked_pods_clone2 = Arc::clone(&tracked_pods_clone);
             let app_context_clone = Arc::clone(&app_context);
             let config_clone2 = Arc::clone(&config_arc);
+            let api_server_clone = Arc::clone(&api_server);
 
             match filtered_stream
                 .try_for_each(move |pod| {
                     let tracked_pods_inner = Arc::clone(&tracked_pods_clone2);
                     let app_context_inner = Arc::clone(&app_context_clone);
                     let config_inner = Arc::clone(&config_clone2);
+                    let api_server = Arc::clone(&api_server_clone);
 
                     async move {
-                        let pod_info = PodInfo::from_pod(&pod, Some(&config_inner));
+                        let pod_info = discovered_pod(&pod, &config_inner, &api_server.addresses);
 
                         if let Some(pod_info) = pod_info {
                             if pod.metadata.deletion_timestamp.is_some() {
@@ -779,7 +961,7 @@ async fn handle_pod_deletion(
 /// Start router node discovery for mesh cluster
 async fn start_router_discovery(
     config: Arc<ServiceDiscoveryConfig>,
-    pods: Api<Pod>,
+    api_server: Arc<ApiServer>,
     cluster_state: ClusterState,
     default_mesh_port: u16,
 ) {
@@ -790,7 +972,8 @@ async fn start_router_discovery(
 
     loop {
         let watcher_config = Config::default();
-        let watcher_stream = watcher(pods.clone(), watcher_config).applied_objects();
+        let pods = api_server.reachable_pods().await;
+        let watcher_stream = watcher(pods, watcher_config).applied_objects();
 
         let config_clone = Arc::clone(&config);
 
@@ -814,19 +997,20 @@ async fn start_router_discovery(
 
         let config_clone2 = Arc::clone(&config);
         let cluster_state_clone2 = cluster_state.clone();
+        let api_server_clone = Arc::clone(&api_server);
 
         match filtered_stream
             .try_for_each(move |pod| {
                 let config_inner = Arc::clone(&config_clone2);
                 let cluster_state_inner = cluster_state_clone2.clone();
+                let api_server = Arc::clone(&api_server_clone);
 
                 async move {
-                    let pod_info = PodInfo::from_pod(&pod, Some(&config_inner));
+                    let pod_info = discovered_pod(&pod, &config_inner, &api_server.addresses);
 
                     if let Some(pod_info) = pod_info {
                         if pod_info.is_router {
-                            let mesh_port = pod_info.mesh_port.unwrap_or(default_mesh_port);
-                            let node_address = format!("{}:{}", pod_info.ip, mesh_port);
+                            let node_address = pod_info.mesh_address(default_mesh_port);
 
                             if pod.metadata.deletion_timestamp.is_some() {
                                 // Pod is being deleted, mark node as Down
@@ -950,21 +1134,27 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn test_discovery_starts_without_reading_the_ambient_kubeconfig() {
-        let dir = tempfile::tempdir().unwrap();
-        let connection = test_kube_api_connection(dir.path());
-        let kubeconfig = dir.path().join("kubeconfig");
+    /// Starts discovery from `connection`, with KUBECONFIG naming a file that
+    /// is not a kubeconfig. The callers are serial: it sets the environment.
+    async fn start_test_discovery(
+        dir: &std::path::Path,
+        connection: &KubeApiConnection,
+    ) -> anyhow::Result<task::JoinHandle<()>> {
+        let kubeconfig = dir.join("kubeconfig");
         std::fs::write(&kubeconfig, "not a kubeconfig").unwrap();
-        std::env::set_var("KUBECONFIG", &kubeconfig);
-        std::env::set_var("CI_ROUTER_KUBE_API_SERVER", &connection.server);
-        std::env::set_var(
-            "CI_ROUTER_KUBE_TLS_SERVER_NAME",
-            &connection.tls_server_name,
-        );
-        std::env::set_var("CI_ROUTER_KUBE_CA_FILE", &connection.ca_file);
-        std::env::set_var("CI_ROUTER_KUBE_TOKEN_FILE", &connection.token_file);
+        let environment = [
+            ("KUBECONFIG", kubeconfig.to_str().unwrap()),
+            ("CI_ROUTER_KUBE_API_SERVER", &connection.server),
+            (
+                "CI_ROUTER_KUBE_TLS_SERVER_NAME",
+                &connection.tls_server_name,
+            ),
+            ("CI_ROUTER_KUBE_CA_FILE", &connection.ca_file),
+            ("CI_ROUTER_KUBE_TOKEN_FILE", &connection.token_file),
+        ];
+        for (name, value) in environment {
+            std::env::set_var(name, value);
+        }
         let config = ServiceDiscoveryConfig {
             enabled: true,
             namespace: Some("test".to_string()),
@@ -973,17 +1163,33 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let discovery =
             start_service_discovery(config, create_test_app_context().await, None, None).await;
-        for name in [
-            "KUBECONFIG",
-            "CI_ROUTER_KUBE_API_SERVER",
-            "CI_ROUTER_KUBE_TLS_SERVER_NAME",
-            "CI_ROUTER_KUBE_CA_FILE",
-            "CI_ROUTER_KUBE_TOKEN_FILE",
-        ] {
+        for (name, _) in environment {
             std::env::remove_var(name);
         }
+        discovery
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_discovery_starts_without_reading_the_ambient_kubeconfig() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = test_kube_api_connection(dir.path());
+
+        let discovery = start_test_discovery(dir.path(), &connection).await;
 
         discovery.unwrap().abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_discovery_without_a_token_file_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = test_kube_api_connection(dir.path());
+        std::fs::remove_file(&connection.token_file).unwrap();
+
+        let discovery = start_test_discovery(dir.path(), &connection).await;
+
+        assert!(discovery.is_err());
     }
 
     #[test]
@@ -1340,7 +1546,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         );
         let pod_info = PodInfo::from_pod(&k8s_pod, None).unwrap();
         assert_eq!(pod_info.name, "test-pod");
-        assert_eq!(pod_info.ip, "10.0.0.1");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.1");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert!(pod_info.pod_type.is_none());
@@ -1354,7 +1560,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "prefill-pod");
-        assert_eq!(pod_info.ip, "10.0.0.1");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.1");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Prefill));
@@ -1368,7 +1574,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "decode-pod");
-        assert_eq!(pod_info.ip, "10.0.0.2");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.2");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Decode));
@@ -1383,7 +1589,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "regular-pod");
-        assert_eq!(pod_info.ip, "10.0.0.3");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.3");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Regular));
@@ -1397,7 +1603,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "unknown-pod");
-        assert_eq!(pod_info.ip, "10.0.0.4");
+        assert_eq!(pod_info.ip.to_string(), "10.0.0.4");
         assert_eq!(pod_info.status, "Running");
         assert!(pod_info.is_ready);
         assert_eq!(pod_info.pod_type, Some(PodType::Regular));
@@ -1474,7 +1680,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
     fn test_pod_info_is_healthy() {
         let healthy_pod = PodInfo {
             name: "p1".into(),
-            ip: "1.1.1.1".into(),
+            ip: "1.1.1.1".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: None,
@@ -1487,7 +1693,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let not_ready_pod = PodInfo {
             name: "p2".into(),
-            ip: "1.1.1.2".into(),
+            ip: "1.1.1.2".parse().unwrap(),
             status: "Running".into(),
             is_ready: false,
             pod_type: None,
@@ -1500,7 +1706,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let not_running_pod = PodInfo {
             name: "p3".into(),
-            ip: "1.1.1.3".into(),
+            ip: "1.1.1.3".parse().unwrap(),
             status: "Pending".into(),
             is_ready: true,
             pod_type: None,
@@ -1516,7 +1722,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
     fn test_pod_info_equality_with_pod_type() {
         let pod1 = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1528,7 +1734,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod2 = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1540,7 +1746,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
 
         let pod3 = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
@@ -1560,7 +1766,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Pending".into(),
             is_ready: false,
             pod_type: None,
@@ -1589,7 +1795,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "pod1".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: None,
@@ -1750,13 +1956,266 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         assert!(tracked_pods.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn test_pod_ip_that_is_not_an_ip_address_refuses_the_pod() {
+        let long = "1".repeat(10_000);
+        for ip in [
+            "10.0.0.1:8080",
+            "10.0.0.1/v1",
+            "10.0.0.1#x",
+            "10.0.0.1?x",
+            "user@10.0.0.1",
+            "worker.example",
+            "[fd00::1]",
+            "[fd00::1]:8080",
+            "fe80::1%eth0",
+            "010.0.0.1",
+            " 10.0.0.1",
+            "",
+            long.as_str(),
+        ] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            assert!(PodInfo::from_pod(&pod, None).is_none(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn test_pod_ip_that_cannot_be_a_pod_refuses_the_pod() {
+        for ip in [
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            assert!(PodInfo::from_pod(&pod, None).is_none(), "{ip}");
+        }
+    }
+
+    #[test]
+    fn test_worker_urls_bracket_ipv6_pod_addresses() {
+        for (ip, url) in [
+            ("10.0.0.1", "http://10.0.0.1:8080"),
+            ("fd00::7", "http://[fd00::7]:8080"),
+        ] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            let workers = PodInfo::from_pod(&pod, None).unwrap().workers(8080, false);
+            assert_eq!(workers.len(), 1);
+            assert_eq!(workers[0].url, url);
+        }
+
+        let pod = create_pair_k8s_pod(
+            "pair-a",
+            "fd00::7",
+            &[
+                (PD_PREFILL_PORT_ANNOTATION, "8041"),
+                (PD_DECODE_PORT_ANNOTATION, "8043"),
+            ],
+        );
+        let workers = PodInfo::from_pod(&pod, Some(&create_pair_config()))
+            .unwrap()
+            .workers(8080, true);
+        let urls: Vec<&str> = workers.iter().map(|worker| worker.url.as_str()).collect();
+        assert_eq!(urls, ["http://[fd00::7]:8041", "http://[fd00::7]:8043"]);
+    }
+
+    #[test]
+    fn test_pod_at_an_api_server_address_is_refused() {
+        let mut config = ServiceDiscoveryConfig::default();
+        config.selector = HashMap::from([("app".to_string(), "regular-worker".to_string())]);
+        let api_server: Vec<IpAddr> =
+            vec!["10.43.0.1".parse().unwrap(), "fd00::1".parse().unwrap()];
+        for ip in ["10.43.0.1", "::ffff:10.43.0.1", "fd00::1"] {
+            let pod = create_regular_k8s_pod("worker-0", ip);
+            assert!(discovered_pod(&pod, &config, &api_server).is_none(), "{ip}");
+        }
+        let pod = create_regular_k8s_pod("worker-0", "10.43.0.2");
+        assert!(discovered_pod(&pod, &config, &api_server).is_some());
+
+        let mut deleted = create_regular_k8s_pod("worker-0", "10.43.0.1");
+        deleted.metadata.deletion_timestamp = Some(Time(chrono::Utc::now()));
+        assert!(discovered_pod(&deleted, &config, &api_server).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_api_server_addresses() {
+        for (url, want) in [
+            ("https://10.43.0.1:6443", "10.43.0.1"),
+            ("https://[fd00::1]:6443", "fd00::1"),
+            ("https://[::ffff:10.43.0.1]", "10.43.0.1"),
+        ] {
+            let addresses = api_server_addresses(&url.parse().unwrap()).await.unwrap();
+            assert_eq!(addresses, [want.parse::<IpAddr>().unwrap()], "{url}");
+        }
+        let addresses = api_server_addresses(&"https://localhost:6443".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(!addresses.is_empty());
+        assert!(addresses.iter().all(IpAddr::is_loopback), "{addresses:?}");
+    }
+
+    #[tokio::test]
+    async fn test_api_server_addresses_without_an_address_are_refused() {
+        assert!(api_server_addresses(&"/api".parse().unwrap())
+            .await
+            .is_err());
+        assert!(resolved_addresses("kubernetes-api", std::iter::empty()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_pin_api_server_dials_the_refused_addresses() {
+        for (url, want_port, want_path) in [
+            ("https://localhost:6443/base", 6443, "/base"),
+            ("https://10.43.0.1", 443, "/"),
+            ("https://[fd00::1]:6443/base", 6443, "/base"),
+        ] {
+            let mut config = kube::Config::new(url.parse().unwrap());
+            config.tls_server_name = Some("kubernetes.default.svc".to_string());
+            let (configs, addresses) = pin_api_server(config, Duration::ZERO).await.unwrap();
+
+            let dialed: Vec<IpAddr> = configs
+                .iter()
+                .map(|config| {
+                    let host = config.cluster_url.host().unwrap();
+                    host.trim_matches(['[', ']']).parse().unwrap()
+                })
+                .collect();
+            assert_eq!(dialed, addresses, "{url}");
+            for config in configs {
+                assert_eq!(config.cluster_url.port_u16(), Some(want_port), "{url}");
+                assert_eq!(config.cluster_url.path(), want_path, "{url}");
+                assert_eq!(
+                    config.tls_server_name.as_deref(),
+                    Some("kubernetes.default.svc")
+                );
+            }
+        }
+    }
+
+    /// An API server on 127.0.0.1 that lists `pod` and holds watches open.
+    /// Returns its port.
+    async fn serve_pod(pod: Pod) -> u16 {
+        let list = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {"resourceVersion": "1"},
+            "items": [pod],
+        });
+        let app = axum::Router::new().fallback(move |uri: http::Uri| async move {
+            if uri.query().is_some_and(|query| query.contains("watch=")) {
+                std::future::pending::<()>().await;
+            }
+            axum::Json(list)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    #[tokio::test]
+    async fn test_discovery_skips_an_unreachable_api_server_address() {
+        crate::app_context::install_crypto_provider();
+        let port = serve_pod(create_regular_k8s_pod("router-0", "10.0.0.1")).await;
+        // Nothing listens on the first address.
+        let addresses: Vec<IpAddr> = ["127.0.0.2", "127.0.0.1"]
+            .map(|ip| ip.parse().unwrap())
+            .into();
+        let pods = addresses
+            .iter()
+            .map(|ip| {
+                let url = format!("http://{ip}:{port}").parse().unwrap();
+                Api::namespaced(Client::try_from(kube::Config::new(url)).unwrap(), "test")
+            })
+            .collect();
+        let config = ServiceDiscoveryConfig {
+            router_selector: HashMap::from([("app".to_string(), "regular-worker".to_string())]),
+            ..Default::default()
+        };
+        let cluster_state = ClusterState::default();
+
+        let discovery = tokio::spawn(start_router_discovery(
+            Arc::new(config),
+            Arc::new(ApiServer { addresses, pods }),
+            cluster_state.clone(),
+            9000,
+        ));
+        let discovered = time::timeout(Duration::from_secs(30), async {
+            while !cluster_state.read().contains_key("router-0") {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        discovery.abort();
+
+        assert!(discovered.is_ok(), "the second address was not used");
+    }
+
+    #[tokio::test]
+    async fn test_pin_api_server_waits_until_the_host_resolves() {
+        let config = kube::Config::new("/api".parse().unwrap());
+        let pinned = time::timeout(
+            Duration::from_millis(500),
+            pin_api_server(config, Duration::from_millis(10)),
+        )
+        .await;
+        assert!(
+            pinned.is_err(),
+            "discovery started without the API server addresses"
+        );
+    }
+
+    #[test]
+    fn test_watchers_share_the_address_checks() {
+        let source = include_str!("service_discovery.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("PodInfo::from_pod(").count(), 1);
+        assert_eq!(code.matches("discovered_pod(&pod, ").count(), 2);
+        assert_eq!(code.matches("= watcher(pods, ").count(), 2);
+        assert_eq!(
+            code.matches("let pods = api_server.reachable_pods().await;")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_mesh_address_brackets_ipv6_router_addresses() {
+        let mut config = ServiceDiscoveryConfig::default();
+        config.router_selector = HashMap::from([("app".to_string(), "regular-worker".to_string())]);
+        for (ip, port, want) in [
+            ("10.0.0.9", None, "10.0.0.9:39527"),
+            ("fd00::9", None, "[fd00::9]:39527"),
+            ("fd00::9", Some("40000"), "[fd00::9]:40000"),
+        ] {
+            let mut pod = create_regular_k8s_pod("router-0", ip);
+            if let Some(port) = port {
+                pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
+                    config.router_mesh_port_annotation.clone(),
+                    port.to_string(),
+                )]));
+            }
+            let pod_info = PodInfo::from_pod(&pod, Some(&config)).unwrap();
+            assert!(pod_info.is_router);
+            assert_eq!(pod_info.mesh_address(39527), want);
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_pd_pod_event_prefill_pod() {
         let app_context = create_test_app_context().await;
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "prefill-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1790,7 +2249,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "decode-pod".into(),
-            ip: "1.2.3.5".into(),
+            ip: "1.2.3.5".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
@@ -1824,7 +2283,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "test-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1861,7 +2320,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "untracked-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
@@ -1893,7 +2352,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "regular-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Regular),
@@ -1928,7 +2387,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "prefill-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Prefill),
@@ -1962,7 +2421,7 @@ GGBKxsSzMrUTfk1cEu/ZzzPHLip4
         let tracked_pods = Arc::new(Mutex::new(HashSet::new()));
         let pod_info = PodInfo {
             name: "decode-pod".into(),
-            ip: "1.2.3.4".into(),
+            ip: "1.2.3.4".parse().unwrap(),
             status: "Running".into(),
             is_ready: true,
             pod_type: Some(PodType::Decode),
