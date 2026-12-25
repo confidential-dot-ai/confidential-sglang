@@ -127,6 +127,7 @@ dev_npu = ["sglang[all_npu]", "sglang[test]"]
 
 [project.urls]
 "Homepage" = "https://github.com/sgl-project/sglang"
+"Documentation" = "https://docs.sglang.io/hardware-platforms/ascend-npus/getting-started/installation"
 "Bug Tracker" = "https://github.com/sgl-project/sglang/issues"
 
 [project.scripts]
@@ -139,6 +140,10 @@ sglang = "sglang.cli.main:main"
 ]
 
 [tool.setuptools.exclude-package-data]
+"sglang" = [
+  "kernels/aot/*",
+  "kernels/aot/**/*",
+]
 # .claude/skills is a directory symlink; setuptools build_py cannot copy it.
 "sglang.multimodal_gen" = [".claude/*"]
 
@@ -150,6 +155,7 @@ exclude = [
   "dist*",
   "playground*",
   "scripts*",
+  "sglang.kernels.aot*",
   "tests*",
 ]
 
@@ -161,6 +167,7 @@ exclude = [
   "dist*",
   "playground*",
   "scripts*",
+  "sglang/kernels/aot*",
   "tests*",
 ]
 
@@ -170,3 +177,19 @@ version_file = "sglang/_version.py"
 git_describe_command = ["python3", "scripts/release/get_version_tag.py"]
 # Allow editable installs even when .git metadata is not available.
 fallback_version = "0.0.0.dev0"
+
+# Route A PyPI wheel metadata for `sglang-npu`, consumed by
+# scripts/release/build_sglang_npu_wheel.py and .github/workflows/release-pypi-npu.yml.
+# Kept under [tool.sglang-npu] so source/CI installs via pyproject_npu.toml
+# without an Ascend wheel index (e.g. extra-a-test-npu) continue to work.
+[tool.sglang-npu]
+package-name = "sglang-npu"
+readme = "scripts/release/README_NPU.md"
+runtime-dependencies = [
+  "sgl-kernel-npu",
+  "torch",
+  "torch-npu",
+  "torchaudio",
+  "torchvision",
+  "triton-ascend",
+]

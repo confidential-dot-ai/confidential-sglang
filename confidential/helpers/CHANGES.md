@@ -524,3 +524,19 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
 - `harden_media.py`: no pinned media file changed. DeepSeek-V4.1 images now go
   through `media_artifacts/base.py` (#58559), which reads inputs with the
   hardened `read_media_bytes` and `media_io` loaders.
+
+## Upstream merge to fceeea9e1d (2026-12-25)
+
+- `harden_dist.py`: `srt/entrypoints/engine.py` shuts the shared-memory feature
+  writer down with the engine (#59345); `srt/disaggregation/decode.py` picks the
+  forward stream for resident KV admission by the decode loop's overlap mode
+  (#60779). No new listener, bind or network argument; the edits still apply
+  once. Pins moved for engine `ec9a1c98…bc7bb` and decode `73186170…9e46`;
+  other files unchanged.
+- `harden_http.py`: `/abort_request` takes its own strict body model (#58580);
+  the allowlist still removes the route. No new route. Pin moved for `http`
+  `fab6e78d…9c5a`; `launch` unchanged.
+- `harden_media.py`: `processors/inkling.py` always tries the Rust image
+  processor first (#60271 removed its switch). It reads inputs through the
+  hardened `inkling/image_processing.py` `_load_image_bytes`. Pin moved for
+  `inkling.py` `48d6b09e…c343`.

@@ -26,7 +26,7 @@ SOURCE_HASHES = {
     "srt/multimodal/processors/moss_vl.py":
         "b6a1449e2c8ee12d98288b061600d49b3b00a242e93036e7a44ad032de2e6e91",
     "srt/multimodal/processors/inkling.py":
-        "b1dc705d653be39c85feac3a8aa2590124338e518b889f775c2c4eef870b6069",
+        "48d6b09e82b8f0162f9fcd765fa2085c9c55b2f631edb10d8bb249602d29c343",
     "srt/multimodal/inkling/image_processing.py":
         "b7146ff5667b4ca61684c48e54c75ee4436ce75086b49c2c15868dfb77bb264f",
     "srt/multimodal/inkling/feature_extraction.py":

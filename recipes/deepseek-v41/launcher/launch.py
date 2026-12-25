@@ -1084,8 +1084,18 @@ def cp2_dir_env(args, role, prefill_index):
         SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS=str(args.num_prefill),
         SGLANG_DSV41_ENGRAM_CPU_STAGING="0",
         SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH="0",
-        SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE="0",
     )
+
+
+def engram_config(args, role):
+    """--engram-config for one worker: tables in host memory, or `gpu` where the
+    worker looks its rows up in CP2 only and has no fp8 table to place."""
+    if args.engram_cp2 or (args.engram_cp2_dir and role == "decode"):
+        return {"placement": "gpu"}
+    return {
+        "placement": "cpu",
+        "replication": "per_node" if args.host_layout == "shared" else "none",
+    }
 
 
 def build_plan(args):
@@ -1105,8 +1115,6 @@ def build_plan(args):
         "SGLANG_TIMEOUT_KEEP_ALIVE": str(SERVER_KEEP_ALIVE_S),
         "SGLANG_DSV41_ENGRAM_CPU_STAGING": "1" if args.cpu_engram_staging else "0",
     }
-    if args.engram_cp2:
-        common_env["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"] = "0"
     if args.oracle_decode:
         common_env.update(
             SGLANG_ENABLE_ORACLE_DECODE="1",
@@ -1169,15 +1177,10 @@ def build_plan(args):
         "256",
         "--kv-cache-dtype",
         "fp8_e4m3",
-        # Engram tables in host memory. The server refuses the old
+        # The value is per role, below. The server refuses the old
         # SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE / _HOST_TABLE_LAYOUT variables.
         "--engram-config",
-        json.dumps(
-            {
-                "placement": "cpu",
-                "replication": "per_node" if args.host_layout == "shared" else "none",
-            }
-        ),
+        "",
         *(["--disable-custom-all-reduce"] if args.custom_all_reduce == "off" else []),
         "--enforce-disable-flashinfer-allreduce-fusion",
         "--random-seed",
@@ -1276,6 +1279,9 @@ def build_plan(args):
         command[bootstrap_index] = str(spec["bootstrap_port"])
         for flag in ("--tp-size", "--ep-size"):
             command[command.index(flag) + 1] = str(spec["tp"])
+        command[command.index("--engram-config") + 1] = json.dumps(
+            engram_config(args, role)
+        )
         if role == "prefill":
             command = prefill_parallelism(
                 command,

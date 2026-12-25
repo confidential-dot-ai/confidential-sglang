@@ -267,6 +267,10 @@ class TestLaunch(unittest.TestCase):
     def args(self, *extra):
         return launch.parser().parse_args(["--model", "/missing/checkpoint", *extra])
 
+    def engram_config(self, worker):
+        command = worker["command"]
+        return json.loads(command[command.index("--engram-config") + 1])
+
     def test_engram_cp2_hosts_one_shard_per_prefill_and_decode_reads_all(self):
         """A CP2 checkpoint has no fp8 tables: the layout build's staging and holder
         flags must not reach the workers, and the shards must tile the prefills."""
@@ -285,7 +289,8 @@ class TestLaunch(unittest.TestCase):
         )
         for worker in plan["workers"]:
             self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
-            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+            self.assertEqual(self.engram_config(worker), {"placement": "gpu"})
+            self.assertNotIn("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", worker["env"])
         for worker in decodes:
             self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
             self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", worker["env"])
@@ -375,13 +380,16 @@ class TestLaunch(unittest.TestCase):
             )
         for worker in prefills:
             self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "1")
-            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "1")
+            self.assertEqual(self.engram_config(worker)["placement"], "cpu")
             self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS", worker["env"])
         (decode,) = decodes
         self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
         self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
         self.assertEqual(decode["env"]["SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH"], "0")
-        self.assertEqual(decode["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+        self.assertEqual(self.engram_config(decode), {"placement": "gpu"})
+        for worker in plan["workers"]:
+            # The server stops on this removed variable, whatever its value.
+            self.assertNotIn("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", worker["env"])
         self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", decode["env"])
         absolute = launch.build_plan(self.args(*flags[2:], "--engram-cp2-dir", "/cp2"))
         self.assertEqual(absolute["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"], "/cp2")

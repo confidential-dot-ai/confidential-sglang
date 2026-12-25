@@ -179,7 +179,7 @@ def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
     first, _ = built
     base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
     plan = json.loads((first / "dsv41-b300-4x-ced-1214-cp2.json").read_text())["plan"]
-    no_fp8 = {"SGLANG_DSV41_ENGRAM_CPU_STAGING": "0", "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0"}
+    no_fp8 = {"SGLANG_DSV41_ENGRAM_CPU_STAGING": "0"}
     roles = [
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "0/2"},
         {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "1/2"},
@@ -193,7 +193,11 @@ def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
             assert base_env.pop("SGLANG_DSV41_ENGRAM_GATHER_THREADS") == "8"
             assert base_env.pop("SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH") == "1"
         assert worker["env"] == {**base_env, **no_fp8, **role}
-        assert worker["command"] == base_worker["command"]
+        command = list(base_worker["command"])
+        placement = command.index("--engram-config") + 1
+        assert json.loads(command[placement])["placement"] == "cpu"
+        command[placement] = json.dumps({"placement": "gpu"})
+        assert worker["command"] == command
     assert base["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"] == "1"
     assert "CPU Engram" in base["topology"] and "CPU Engram" not in plan["topology"]
     # The hosted shard is in the prefill estimate, and the pinned pool still fits.

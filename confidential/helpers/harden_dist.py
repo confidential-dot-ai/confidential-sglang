@@ -15,13 +15,13 @@ import hashlib
 from pathlib import Path
 
 # The reviewed confidential-sglang source (fork main with the DeepSeek-V4.1 1M
-# line, merged with upstream 215710f142); every file of a tree must match.
+# line, merged with upstream fceeea9e1d); every file of a tree must match.
 FORK_HASHES = {
     "bootstrap": "e28be8e84aeb5f7aac27f422a8707e299b4d9644c095bcfc182cff77e3547319",
-    "engine": "c4451074d3d79f57a26b9239c79afbd41b351f92216767b8de8339ab442d44b4",
+    "engine": "ec9a1c980579126fdf67e44dc1a907d640f0aa2600a9bb5c033051fac59bc7bb",
     "network": "806bd271701198f1d636871e958a16228fdd037ae4aad64d65eb81cc34923e5e",
     "disagg_service": "4f6fd14d8c45b3d6e79d73771e6b75ef761bc593f5e6131ee4708ba157f8c275",
-    "decode": "1383a85690ce41ac274a92d4bc783d76ea0cfc481bb492b7c8e77ca109761880",
+    "decode": "7318617084700adca1ef90325ae8c748b13505bd0873bcb9cf51c3da32d29e46",
     "conn": "de6a75c7683adc07cfd6984e6a4cf38945d2349d028e1c25c0939d59b1ca90bd",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
