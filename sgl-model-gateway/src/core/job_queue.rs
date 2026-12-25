@@ -108,6 +108,9 @@ impl Job {
     }
 }
 
+/// Pause before the registration of a configured worker starts over
+const CONFIGURED_WORKER_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// Job queue configuration
 #[derive(Clone, Debug)]
 pub struct JobQueueConfig {
@@ -343,33 +346,62 @@ impl JobQueue {
                             .await
                     }
                     _ => {
-                        let workflow_data = create_local_worker_workflow_data(
-                            (**config).clone(),
-                            Arc::clone(context),
-                        );
-                        let instance_id = engines
-                            .local_worker
-                            .start_workflow(
-                                WorkflowId::new("local_worker_registration"),
-                                workflow_data,
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "Failed to start local worker registration workflow: {:?}",
-                                    e
+                        // Nothing else adds a configured worker again, so its
+                        // registration must outlast any start of the worker.
+                        // Its workflow is awaited to its end: a second one must
+                        // not run beside it.
+                        let configured = context.router_config.mode.has_worker(&config.url);
+                        let timeout_duration = if configured {
+                            Duration::MAX
+                        } else {
+                            timeout_duration
+                        };
+
+                        loop {
+                            let workflow_data = create_local_worker_workflow_data(
+                                (**config).clone(),
+                                Arc::clone(context),
+                            );
+                            let instance_id = engines
+                                .local_worker
+                                .start_workflow(
+                                    WorkflowId::new("local_worker_registration"),
+                                    workflow_data,
                                 )
-                            })?;
+                                .await
+                                .map_err(|e| {
+                                    format!(
+                                        "Failed to start local worker registration workflow: {:?}",
+                                        e
+                                    )
+                                })?;
 
-                        debug!(
-                            "Started local worker registration workflow for {} (instance: {})",
-                            config.url, instance_id
-                        );
+                            debug!(
+                                "Started local worker registration workflow for {} (instance: {})",
+                                config.url, instance_id
+                            );
 
-                        engines
-                            .local_worker
-                            .wait_for_completion(instance_id, &config.url, timeout_duration)
-                            .await
+                            let result = engines
+                                .local_worker
+                                .wait_for_completion(instance_id, &config.url, timeout_duration)
+                                .await;
+                            match result {
+                                Err(error)
+                                    if configured
+                                        && context
+                                            .worker_registry
+                                            .get_by_url(&config.url)
+                                            .is_none() =>
+                                {
+                                    warn!(
+                                        "Configured worker {} is not registered yet, trying again: {}",
+                                        config.url, error
+                                    );
+                                    tokio::time::sleep(CONFIGURED_WORKER_RETRY_DELAY).await;
+                                }
+                                result => return result,
+                            }
+                        }
                     }
                 }
             }

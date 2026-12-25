@@ -58,6 +58,16 @@ values instead of `Client::try_default()`, as confidential-inference's
 Upstream's `sgl-model-gateway/e2e_test/k8s_integration` manifests do not set
 the values, so their discovery tests fail; this fork does not run them.
 
+## A configured worker is registered however late it starts
+
+A worker named in the router's own configuration (`--prefill`, `--decode`,
+`--worker-urls`) is looked for only once, when the router starts. Upstream
+gives up after a number of tries derived from `--worker-startup-timeout-secs`;
+the router then stays not ready while its liveness check passes, so nothing
+restarts it. `job_queue.rs` now starts the registration again until it
+succeeds. Workers added by discovery or by the API keep the limit, because
+they can be gone for good. Test: `tests/routing/late_worker_test.rs`.
+
 ## Launcher: router memory gauges
 
 `private_router.py` serves the router's metrics endpoint itself and adds
