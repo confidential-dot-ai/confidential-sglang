@@ -219,6 +219,7 @@ from sglang.srt.utils.json_response import (
     orjson_response,
 )
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.process import stop_children_on_sigterm
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -3304,6 +3305,9 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    # The HTTP server installs its own handler once it runs.
+    stop_children_on_sigterm()
+
     # Launch subprocesses
     (
         tokenizer_manager,

@@ -366,6 +366,19 @@ commit, tagged `sha-<commit>`. See `confidential/engine/README.md`.
   the pair, silence for the progress timeout stops it, and a worker that was
   never ready still times out).
 
+## A server stopped while it starts lets its GPU workers exit first (2026-12-25)
+
+- `srt/utils/process.py` `stop_children_on_sigterm`, installed first in
+  `http_server.launch_server`: until the HTTP server installs its own handler,
+  SIGTERM runs `kill_process_tree` on the children (GPU processes get SIGTERM
+  and up to `SGLANG_KILL_TREE_GPU_WAIT_S`) and then ends the server with the
+  same exit status as before. Before, the server died at once, and its
+  schedulers got SIGKILL from the kernel (`PR_SET_PDEATHSIG`) within their 1 s
+  GPU drain. sglang-pair stops a pair this way at `startupTimeoutSeconds`.
+- `harden_http.py`: the `http_server.py` hash is re-pinned. No route changes.
+- Tests: `test_sigterm_while_starting.py` (a real server process, scheduler
+  exit path and process-group signal; the GPU work is a stand-in). Not GPU-run.
+
 ## A stream refused before any output gets its HTTP status (2026-11-23)
 
 - `python/sglang/srt/entrypoints/openai/serving_base.py`
