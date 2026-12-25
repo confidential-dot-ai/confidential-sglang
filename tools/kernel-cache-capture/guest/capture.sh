@@ -8,6 +8,10 @@ phase=$2
 K=$W/kit
 # shellcheck source=/dev/null
 . "$K/params.env"
+# capture.py checks these; numbers only, because bash arithmetic and URLs below take them as root.
+for name in STATUS_PORT STOP_SECONDS VERITY_DATA_BLOCKS VERITY_HASH_OFFSET PAIR_UID WORKER_LOGS; do
+  [[ ${!name} =~ ^[0-9]+$ ]] || { echo "capture: $name is not a number" >&2; exit 1; }
+done
 PAIR=kernel-cache-pair
 ROUTER=kernel-cache-router
 MAPPER=c8s-verity-capture-model
@@ -62,16 +66,18 @@ start)
   mkdir -p "$W/runtime-tmp" "$W/capture"
   chown "$PAIR_UID:$PAIR_UID" "$W/runtime-tmp" "$W/capture"
   ! exists "$PAIR" || die "container $PAIR exists: another capture runs, or one was not cleaned up"
+  logs=()
+  [ "$WORKER_LOGS" = 1 ] || logs=(--no-worker-logs)
   docker run -d --name "$PAIR" --label "$LABEL=$W" --user "$PAIR_UID:$PAIR_UID" --hostname "$PAIR_HOSTNAME" \
     --cap-drop ALL --security-opt no-new-privileges --ipc private --shm-size 64g \
-    --device nvidia.com/gpu=all --network host --stop-timeout "$((STOP_TIMEOUT + 15))" \
+    --device nvidia.com/gpu=all --network host --stop-timeout "$STOP_SECONDS" \
     --mount "type=bind,src=$W/model,dst=$MODEL_PATH,readonly" \
     --mount type=bind,src=/sys/dev/block,dst=/sys/dev/block,readonly \
     --mount type=bind,src=/sys/devices/virtual/block,dst=/sys/devices/virtual/block,readonly \
     --mount "type=bind,src=$W/runtime-tmp,dst=/tmp" \
     --mount "type=bind,src=$W/capture,dst=/capture" \
     --mount "type=bind,src=$K,dst=/kit,readonly" \
-    --entrypoint "$PAIR_PYTHON" "$ENGINE" /kit/run_pair.py --spec /kit/pair-container.json --logs /capture >/dev/null
+    --entrypoint "$PAIR_PYTHON" "$ENGINE" /kit/run_pair.py --spec /kit/pair-container.json --logs /capture "${logs[@]}" >/dev/null
   log "pair started"
   ;;
 status)
@@ -95,7 +101,7 @@ smoke)
   body=$(python3 -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "temperature": 0, "max_tokens": 32,
     "messages": [{"role": "user", "content": "Reply with exactly: kernel cache capture"}],
     "chat_template_kwargs": {"thinking": False}}))' "$SMOKE_MODEL")
-  # At most about 26 minutes, so the workflow's job timeout covers the whole capture.
+  # At most 26 minutes (capture.py SMOKE_SECONDS), part of the workflow's time budget.
   for _ in $(seq 12); do
     if curl -sf -m 120 -H 'Content-Type: application/json' -d "$body" \
       http://127.0.0.1:18000/v1/chat/completions > "$W/logs/smoke.json"; then
@@ -110,8 +116,8 @@ smoke)
   log "smoke answered"
   ;;
 stop)
-  # More than the supervisor's own shutdown timeout, as the chart's termination grace period.
-  docker stop -t "$((STOP_TIMEOUT + 15))" "$PAIR" >/dev/null
+  # capture.py STOP_SECONDS: an idle pair stops in far less; a slower stop fails the capture.
+  docker stop -t "$STOP_SECONDS" "$PAIR" >/dev/null
   state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$PAIR")
   log "pair $state"
   [ "$state" = "exited 0" ] || die "the pair did not stop cleanly"
@@ -144,9 +150,9 @@ try:
     seed_files = snapshot.seed_files(work / "seed", [f["path"] for f in files])
 except (snapshot.SnapshotError, OSError) as error:
     sys.exit(f"the manifest does not list the seed's files: {error}")
-unmapped = sorted({f["path"].split("/")[0] for f in files} - set(fingerprint.CACHE_DIRS))
+unmapped = snapshot.unnamed(work / "seed", fingerprint.CACHE_DIRS)
 if unmapped:
-    sys.exit(f"the seed has cache directories that fingerprint.py CACHE_DIRS does not name: {unmapped}")
+    sys.exit(f"the seed has top-level entries that are not cache directories fingerprint.py CACHE_DIRS names: {unmapped}")
 (work / "seed-files.txt").write_bytes(seed_files)
 summary = {
     "revision": revision,

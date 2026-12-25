@@ -9,9 +9,16 @@ name: kernel-cache-seed
 # The builder's address and SSH credentials come from the protected
 # environment kernel-cache-builder (secrets BUILDER_SSH_TARGET,
 # BUILDER_SSH_KEY, BUILDER_KNOWN_HOSTS). That environment must allow only the
-# main branch and need a reviewer; the job also runs only from main. The
+# main branch and need a reviewer; the jobs also run only from main. The
 # inputs, the step summary and the artifact are public with this repository:
 # the pair spec must hold no secret values.
+#
+# framework_ref must be a commit on confidential-inference's main. The check
+# job, which has no secrets, verifies that and runs the manifest script's
+# contract check and capture.py --dry-run on the inputs. The capture job
+# verifies the commit again with git only and runs no framework code on the
+# runner: the manifest script runs only in the engine image on the builder,
+# without network.
 
 on:
   workflow_dispatch:
@@ -60,15 +67,57 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    name: check the inputs
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/kernel-cache-capture
+
+      - name: manifest script of framework_ref
+        env:
+          ENGINE_IMAGE: ${{ inputs.engine_image }}
+          FRAMEWORK_REF: ${{ inputs.framework_ref }}
+        run: tools/kernel-cache-capture/framework-script.sh "$RUNNER_TEMP/kcc"
+
+      - name: dry run
+        env:
+          ENGINE_IMAGE: ${{ inputs.engine_image }}
+          PLAN: ${{ inputs.plan }}
+          PAIR_SPEC: ${{ inputs.pair_spec }}
+          MODEL_DEVICE: ${{ inputs.model_device }}
+          VERITY_SALT: ${{ inputs.verity_salt }}
+          VERITY_DATA_BLOCKS: ${{ inputs.verity_data_blocks }}
+          PARALLEL_START: ${{ inputs.parallel_start }}
+          SEED_URL_TEMPLATE: ${{ inputs.seed_url_template }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PAIR_SPEC" | base64 -d | gunzip > "$RUNNER_TEMP/kcc/pair-container.json"
+          python3 -I tools/kernel-cache-capture/capture.py --dry-run \
+            --engine-image "$ENGINE_IMAGE" --plan "$PLAN" \
+            --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" --parallel-start "$PARALLEL_START" \
+            --model-device "$MODEL_DEVICE" --verity-salt "$VERITY_SALT" --verity-data-blocks "$VERITY_DATA_BLOCKS" \
+            --manifest-script "$RUNNER_TEMP/kcc/kernel-cache-manifest.py" \
+            ${SEED_URL_TEMPLATE:+--seed-url-template "$SEED_URL_TEMPLATE"} > /dev/null
+
   capture:
     name: capture
+    needs: check
     runs-on: ubuntu-24.04
     if: github.ref == 'refs/heads/main'
     environment: kernel-cache-builder
-    # GitHub-hosted runners stop a job at 6 hours: the pull, a 4-hour ready
-    # timeout, the bounded smoke and the snapshot fit in it. A cancelled job
-    # leaves the pair and the model mapping on the builder; the next capture
-    # refuses to start until `capture.sh <work directory> cleanup` runs there.
+    # GitHub-hosted runners stop a job at 6 hours. The budget: a 3-hour ready
+    # timeout, at most 26 minutes of smoke and 10 minutes of stop
+    # (capture.py SMOKE_SECONDS, STOP_SECONDS), which leaves about 2 hours for
+    # the image pull, fingerprint, snapshot, downloads and the upload. A
+    # cancelled job leaves the pair and the model mapping on the builder; the
+    # next capture refuses to start until `capture.sh <work directory> cleanup`
+    # runs there.
     timeout-minutes: 360
     steps:
       - name: checkout
@@ -77,24 +126,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: tools/kernel-cache-capture
 
-      - name: check the image and the framework ref
+      - name: manifest script of framework_ref
         env:
           ENGINE_IMAGE: ${{ inputs.engine_image }}
           FRAMEWORK_REF: ${{ inputs.framework_ref }}
-        run: |
-          [[ "$ENGINE_IMAGE" =~ ^ghcr\.io/confidential-dot-ai/confidential-sglang/engine@sha256:[0-9a-f]{64}$ ]] ||
-            { echo "engine_image is not an engine image of this repository" >&2; exit 1; }
-          [[ "$FRAMEWORK_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "framework_ref is not a commit SHA" >&2; exit 1; }
-
-      - name: checkout the manifest script
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: confidential-dot-ai/confidential-inference
-          ref: ${{ inputs.framework_ref }}
-          path: framework
-          persist-credentials: false
-          sparse-checkout: scripts/kernel-cache-manifest.py
-          sparse-checkout-cone-mode: false
+        run: tools/kernel-cache-capture/framework-script.sh "$RUNNER_TEMP/kcc"
 
       - name: inputs
         env:
@@ -104,7 +140,6 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p "$RUNNER_TEMP/kcc"
           printf '%s' "$PAIR_SPEC" | base64 -d | gunzip > "$RUNNER_TEMP/kcc/pair-container.json"
           printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/kcc/id"
           printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/kcc/known_hosts"
@@ -126,10 +161,10 @@ jobs:
             --engine-image "$ENGINE_IMAGE" --plan "$PLAN" \
             --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" --parallel-start "$PARALLEL_START" \
             --model-device "$MODEL_DEVICE" --verity-salt "$VERITY_SALT" --verity-data-blocks "$VERITY_DATA_BLOCKS" \
-            --manifest-script framework/scripts/kernel-cache-manifest.py \
+            --manifest-script "$RUNNER_TEMP/kcc/kernel-cache-manifest.py" --skip-manifest-check \
             --builder "$BUILDER" --ssh-key "$RUNNER_TEMP/kcc/id" --known-hosts "$RUNNER_TEMP/kcc/known_hosts" \
             --key "$KEY" ${SEED_URL_TEMPLATE:+--seed-url-template "$SEED_URL_TEMPLATE"} \
-            --ready-timeout 14400 --out "$RUNNER_TEMP/kcc/out"
+            --ready-timeout 10800 --out "$RUNNER_TEMP/kcc/out"
           python3 - "$RUNNER_TEMP/kcc/out/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
           s = json.load(open(sys.argv[1]))
@@ -148,6 +183,8 @@ jobs:
             ${{ runner.temp }}/kcc/out/manifest.json
             ${{ runner.temp }}/kcc/out/summary.json
             ${{ runner.temp }}/kcc/out/fingerprint.json
+            ${{ runner.temp }}/kcc/out/layout.json
+            ${{ runner.temp }}/kcc/out/gpus.csv
             ${{ runner.temp }}/kcc/out/seed.tar
             ${{ runner.temp }}/kcc/out/logs.tar.gz
           if-no-files-found: warn

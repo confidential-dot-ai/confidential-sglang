@@ -25,6 +25,7 @@ import os
 import shutil
 import stat
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 DRIVER_KEYED = "nv"
@@ -65,6 +66,11 @@ def seed_files(seed: Path, paths: list[str]) -> bytes:
         if not stat.S_ISREG(os.lstat(seed.joinpath(*parts)).st_mode):
             raise SnapshotError(f"{path!r} is not a regular file")
     return b"".join(path.encode() + b"\0" for path in paths)
+
+
+def unnamed(seed: Path, names: Iterable[str]) -> list[str]:
+    """The top-level entries of `seed` that are not a directory in `names` (an empty one too)."""
+    return sorted(path.name for path in seed.iterdir() if path.name not in names or path.is_symlink() or not path.is_dir())
 
 
 def snapshot(cache: Path, out: Path) -> list[dict]:

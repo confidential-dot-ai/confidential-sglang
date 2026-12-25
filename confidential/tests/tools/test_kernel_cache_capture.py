@@ -34,23 +34,33 @@ run_pair = load("kernel_cache_run_pair", TOOL / "guest/run_pair.py")
 fingerprint = load("kernel_cache_fingerprint", TOOL / "guest/fingerprint.py")
 
 
-def worker(mode, port, bootstrap=None):
-    command = ["/opt/dsv41/bin/python", "-m", "sglang.launch_server", "--served-model-name=org/model",
+PYTHON = "/opt/dsv41/bin/python"
+HOLDER = "/opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py"
+
+
+def worker(mode, port, bootstrap=None, gpus=1):
+    command = [PYTHON, "-m", "sglang.launch_server", "--served-model-name=org/model",
                "--disaggregation-mode", mode, "--port", str(port)]
     if bootstrap:
         command += ["--disaggregation-bootstrap-port", str(bootstrap)]
     cache = "/tmp/dsv41/kernel-cache"
-    return {"command": command, "env": {"SGLANG_CACHE_DIR": cache,
-                                        **{name: f"{cache}/{name.lower()}" for name in capture.CACHE_ENV}}}
+    return {"role": mode, "gpus": gpus, "ranks": gpus, "port": port, "command": command,
+            "env": {"SGLANG_CACHE_DIR": cache, **{name: f"{cache}/{name.lower()}" for name in capture.CACHE_ENV}}}
+
+
+def gate(*options, path="/mnt/models/persistent"):
+    return ["/usr/local/bin/wait-for-model", f"--path={path}", "--timeout-seconds=600",
+            "--revision-metadata=.model-lock-local-manifest.json", *options,
+            "--", PYTHON, HOLDER, "--model", path, "--ready-file", "/run/dsv41/engram.ready"]
 
 
 def pair_spec(**config):
-    config = {"modelGate": ["/usr/local/bin/wait-for-model", "--path=/mnt/models/persistent",
-                            f"--expected-verity-root={ROOT}", "--", "true"],
-              "statusPort": 8050, "shutdownTimeoutSeconds": 3600,
-              "workers": [worker("prefill", 8041, 8999), worker("prefill", 8042, 9000), worker("decode", 8043)],
+    config = {"modelGate": gate(f"--expected-verity-root={ROOT}"),
+              "statusPort": 8050, "progressTimeoutSeconds": 600, "startupTimeoutSeconds": 7200,
+              "shutdownTimeoutSeconds": 3600,
+              "workers": [worker("prefill", 8041, 8999), worker("prefill", 8042, 9000), worker("decode", 8043, gpus=2)],
               **config}
-    return {"image": ENGINE, "command": ["/opt/dsv41/bin/python", "/usr/local/bin/sglang-pair"],
+    return {"image": ENGINE, "command": [PYTHON, "/usr/local/bin/sglang-pair"],
             "args": ["--run-dir=/tmp/dsv41/pair", "--config-json", json.dumps(config)],
             "env": [{"name": "HOME", "value": "/tmp"}, {"name": "HOSTNAME", "value": "inference-pair"}]}
 
@@ -103,11 +113,15 @@ def test_parallel_start_is_the_only_change_and_is_recorded():
     assert config_of(same) == config_of(spec) and none == []
 
 
+def guest_args(**overrides):
+    return capture.argparse.Namespace(**{
+        "engine_image": ENGINE, "plan": "dsv41-b300-4x-ced-1214", "model_device": "/dev/vdb", "verity_salt": SALT,
+        "verity_data_blocks": 124587735, "verity_hash_offset": 0, "dmsetup": "dmsetup", "no_worker_logs": False,
+        **overrides})
+
+
 def test_guest_params_come_from_the_spec(tmp_path):
-    args = capture.argparse.Namespace(engine_image=ENGINE, plan="dsv41-b300-4x-ced-1214", model_device="/dev/vdb",
-                                      verity_salt=SALT, verity_data_blocks=124587735, verity_hash_offset=0,
-                                      dmsetup="dmsetup")
-    params = capture.guest_params(args, pair_spec())
+    params = capture.guest_params(guest_args(), pair_spec())
     assert params["CACHE_DIR"] == "/tmp/dsv41/kernel-cache"
     assert params["MODEL_PATH"] == "/mnt/models/persistent"
     assert params["VERITY_ROOT"] == ROOT
@@ -116,6 +130,8 @@ def test_guest_params_come_from_the_spec(tmp_path):
     assert params["SMOKE_ROUTER_ARGS"] == ("--prefill http://127.0.0.1:8041 8999 --prefill http://127.0.0.1:8042 9000 "
                                            "--decode http://127.0.0.1:8043")
     assert params["PAIR_HOSTNAME"] == "inference-pair"
+    assert params["STOP_SECONDS"] == str(capture.STOP_SECONDS) and params["WORKER_LOGS"] == "1"
+    assert capture.guest_params(guest_args(no_worker_logs=True), pair_spec())["WORKER_LOGS"] == "0"
     env = tmp_path / "params.env"
     env.write_text(capture.env_file(params))
     shown = subprocess.run(["bash", "-c", f". {env}; printf '%s' \"$SMOKE_ROUTER_ARGS\""], check=True,
@@ -173,21 +189,59 @@ print(json.dumps({"files": files, "immutable_revision": "sha256-" + image.split(
         capture.check_manifest_script(bad, "dsv41")
 
 
+def test_spec_numbers_are_checked_before_the_builder():
+    # capture.sh uses statusPort as root in a URL; shell arithmetic would run a string as a command.
+    for key, value in (("statusPort", "8050@example.com"), ("statusPort", 80), ("statusPort", True),
+                       ("shutdownTimeoutSeconds", "x[$(id)]"), ("shutdownTimeoutSeconds", 0),
+                       ("startupTimeoutSeconds", 1.5), ("parallelStart", "true")):
+        with pytest.raises(capture.InputError, match=key):
+            capture.guest_params(guest_args(), pair_spec(**{key: value}))
+    for key, value in (("port", "8041"), ("port", 22), ("gpus", 9), ("ranks", 2), ("role", "router")):
+        spec = pair_spec()
+        config = config_of(spec)
+        config["workers"][0][key] = value
+        spec["args"][-1] = json.dumps(config)
+        with pytest.raises(capture.InputError, match=f"worker 0 {key}"):
+            capture.pair_config(spec)
+
+
+def test_model_gate_is_the_charts_command():
+    config = config_of(pair_spec())
+    assert capture.model_gate(config, PYTHON) == ("/mnt/models/persistent", ROOT)
+    pinned = f"--expected-verity-root={ROOT}"
+    bad = [
+        [PYTHON, "-c", "pass", "--path=/mnt/models/persistent", pinned],
+        ["/bin/sh", "-c", "fetch-model ...", "sh", *gate(pinned)],
+        gate(pinned, "--plain-cache"),
+        gate(pinned, "--sysfs=/tmp/sys"),
+        gate(pinned)[:-1],
+        gate(pinned)[:-6] + ["/usr/bin/curl", HOLDER, "--model", "/mnt/models/persistent", "--ready-file",
+                             "/run/dsv41/engram.ready"],
+        gate(pinned)[:-6] + [PYTHON, HOLDER, "--model", "/etc", "--ready-file", "/run/dsv41/engram.ready"],
+    ]
+    for item in bad:
+        config["modelGate"] = item
+        with pytest.raises(capture.InputError, match="model gate"):
+            capture.model_gate(config, PYTHON)
+
+
 def test_model_path_cannot_inject_mount_options():
     config = config_of(pair_spec())
     for path in ("/mnt/models/persistent,src=/etc", "/mnt/models/../etc", "/mnt/models persistent", "relative"):
-        config["modelGate"] = ["/usr/local/bin/wait-for-model", f"--path={path}", f"--expected-verity-root={ROOT}"]
+        config["modelGate"] = gate(f"--expected-verity-root={ROOT}", path=path)
         with pytest.raises(capture.InputError, match="path"):
-            capture.model_gate(config)
+            capture.model_gate(config, PYTHON)
 
 
 def layout(config):
     workers = []
     for item in config["workers"]:
         command = [arg for arg in item["command"] if not arg.startswith("--served-model-name")]
-        workers.append({"name": "w", "command": command[:3] + ["--model-path", "/mnt/c8s-data/models/m"] + command[3:],
-                        "env": {**item["env"], "CUDA_VISIBLE_DEVICES": "0"}})
-    return {"layout": "p", "paths": {"model": "/mnt/c8s-data/models/m"}, "plan": {"workers": workers},
+        workers.append({"name": "w", "port": item["port"],
+                        "command": command[:3] + ["--model-path", "/mnt/c8s-data/models/m"] + command[3:],
+                        "env": {**item["env"], "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(item["gpus"])))}})
+    return {"layout": "p", "paths": {"model": "/mnt/c8s-data/models/m", "python": PYTHON, "engram_holder": HOLDER},
+            "plan": {"workers": workers},
             "target": {"gpu_count": 4, "gpu_models": ["B300", "GB300"]}}
 
 
@@ -217,24 +271,44 @@ def test_spec_and_builder_must_match_the_plan():
     other["plan"]["workers"].pop()
     with pytest.raises(capture.InputError, match="workers"):
         capture.check_plan(other, config, GPUS)
+    for key, value in (("gpus", 2), ("port", 8050), ("role", "decode")):
+        shape = json.loads(json.dumps(config))
+        shape["workers"][0][key] = value
+        with pytest.raises(capture.InputError, match="role, gpus and port"):
+            capture.check_plan(plan, shape, GPUS)
+    holder = json.loads(json.dumps(plan))
+    holder["paths"]["engram_holder"] = "/opt/sglang/other.py"
+    with pytest.raises(capture.InputError, match="Engram holder"):
+        capture.check_plan(holder, config, GPUS)
 
 
 def test_kit_modes_and_owners(monkeypatch):
     sent = {}
     monkeypatch.setattr(capture.subprocess, "run", lambda command, **kw: sent.setdefault(len(sent), kw.get("input")))
     builder = capture.Builder("root@builder", Path("key"), Path("known"), "/var/lib/w")
-    builder.put({"run_pair.py": b"x"}, {"pair-container.json": b"{}"})
+    builder.put(capture.kit_files({"PLAN": "p"}, pair_spec(), [], b"script"))
     with tarfile.open(fileobj=io.BytesIO(sent[1])) as tar:
-        found = {info.name: (oct(info.mode), info.uid) for info in tar.getmembers()}
-    assert found == {"kit": ("0o755", 0), "kit/run_pair.py": ("0o644", 0),
-                     "kit/pair-container.json": ("0o600", capture.UID)}
+        found = {info.name: (oct(info.mode), info.uid, info.gid) for info in tar.getmembers()}
+    # Root sources params.env and runs the helpers: nothing there is owned or writable by the pair's uid.
+    assert {name: mode for name, mode in found.items() if mode != ("0o644", 0, 0)} == {
+        "kit": ("0o755", 0, 0), "kit/pair-container.json": ("0o640", 0, capture.UID),
+        "kit/params.env": ("0o600", 0, 0)}
+    assert {"kit/capture.sh", "kit/run_pair.py", "kit/kernel-cache-manifest.py"} <= set(found)
 
 
 def test_model_gate_must_pin_a_verity_root():
     config = config_of(pair_spec())
-    config["modelGate"] = ["/usr/local/bin/wait-for-model", "--path=/mnt/models/persistent"]
+    config["modelGate"] = gate()
     with pytest.raises(capture.InputError, match="verity"):
-        capture.model_gate(config)
+        capture.model_gate(config, PYTHON)
+
+
+def test_phases_fit_the_workflow_job():
+    workflow = (REPO / ".github/workflows/kernel-cache-seed.yml").read_text()
+    ready = int(workflow.split("--ready-timeout ")[1].split()[0])
+    job = int(workflow.split("environment: kernel-cache-builder")[1].split("timeout-minutes: ")[1].split()[0])
+    # At least an hour left for the pull, fingerprint, snapshot, downloads and upload.
+    assert ready + capture.SMOKE_SECONDS + capture.STOP_SECONDS + 3600 <= job * 60
 
 
 def test_dry_run_prints_the_parameters(tmp_path):
@@ -287,6 +361,18 @@ def test_snapshot_rules(tmp_path):
     assert (out / "flashinfer/kernel.h").read_text() == "header"
     assert not any(path.is_symlink() for path in out.rglob("*"))
     assert sorted(entry["path"] for entry in replaced) == ["flashinfer/generated/include", "flashinfer/kernel.h"]
+
+
+def test_seed_entries_must_be_named_cache_directories(tmp_path):
+    seed = tmp_path / "seed"
+    (seed / "triton/abc").mkdir(parents=True)
+    (seed / "newcache").mkdir()
+    (seed / "jit.lock").write_bytes(b"")
+    (seed / "inductor").write_bytes(b"")
+    assert snapshot.unnamed(seed, fingerprint.CACHE_DIRS) == ["inductor", "jit.lock", "newcache"]
+    for name in ("newcache", "jit.lock", "inductor"):
+        (seed / name).rmdir() if (seed / name).is_dir() else (seed / name).unlink()
+    assert snapshot.unnamed(seed, fingerprint.CACHE_DIRS) == []
 
 
 def test_snapshot_refuses_a_broken_link(tmp_path):
@@ -382,14 +468,44 @@ def test_fingerprint_changes_with_a_kernel_or_a_library(tmp_path):
     assert fingerprint_of(root) != changed
 
 
-def test_fingerprint_changes_with_the_plan(tmp_path):
+def plan_file(revision="1" * 40, host_gpus=(0, 1, 2, 3)):
+    """A plan file as confidential/layouts/build_layouts.py writes it."""
+    workers = [{"name": "prefill0", "port": 8041, "url": "http://127.0.0.1:8041", "bootstrap_port": 8999,
+                "command": [PYTHON, "-m", "sglang.launch_server", "--disaggregation-mode", "prefill",
+                            "--cuda-graph-config", '{"prefill": {"bs": [256, 512]}}'],
+                "env": {"CUDA_VISIBLE_DEVICES": "0", "SGLANG_CACHE_DIR": "/tmp/dsv41/kernel-cache"}}]
+    return {"schema": 1, "layout": "p", "source_env": "recipes/deepseek-v41/container/p.env", "revision": revision,
+            "target": {"gpu_count": 4, "gpu_models": ["B300", "GB300"], "memory_profile": "B300",
+                       "host_available_gib": None, "host_gpus": list(host_gpus)},
+            "paths": {"python": PYTHON, "kernel_cache_dir": "/tmp/dsv41/kernel-cache", "install_root": "/opt/sglang"},
+            "launch_argv": ["--model", "m", "--source-revision", revision],
+            "plan": {"revision": revision, "status": "unqualified", "topology": "2x prefill + decode",
+                     "router": {"command": [PYTHON, "-m", "sglang_router.launch_router", "--port", "8040"]},
+                     "workers": workers}}
+
+
+def test_fingerprint_follows_the_plans_kernel_fields_only(tmp_path):
     root = package(tmp_path / "sglang")
-    plan = tmp_path / "plan.json"
-    plan.write_text('{"workers": 3}')
-    base = fingerprint.collect(root, {}, plan)
-    plan.write_text('{"workers": 4}')
-    assert fingerprint.fingerprint(fingerprint.collect(root, {}, plan)) != fingerprint.fingerprint(base)
-    assert "layout" not in fingerprint.collect(root, {})
+    path = tmp_path / "plan.json"
+
+    def of(plan):
+        path.write_text(json.dumps(plan))
+        return fingerprint.fingerprint(fingerprint.collect(root, {}, path))
+
+    base = of(plan_file())
+    assert of(plan_file(revision="2" * 40, host_gpus=(4, 5, 6, 7))) == base
+    changed = plan_file()
+    changed["plan"]["router"]["command"].append("--prometheus-port=1")
+    changed["plan"]["status"] = "qualified"
+    assert of(changed) == base
+    for change in (lambda p: p["plan"]["workers"][0]["command"].append("--enable-dp-attention"),
+                   lambda p: p["plan"]["workers"][0]["env"].update(SGLANG_OPT_X="1"),
+                   lambda p: p["plan"]["workers"][0]["command"].__setitem__(-1, '{"prefill": {"bs": [256]}}'),
+                   lambda p: p["target"].update(gpu_count=8)):
+        changed = plan_file()
+        change(changed)
+        assert of(changed) != base
+    assert "plan" not in fingerprint.collect(root, {})
 
 
 def test_fingerprint_ignores_other_python(tmp_path):
@@ -404,6 +520,8 @@ def test_fingerprint_ignores_other_python(tmp_path):
 def test_every_seed_cache_directory_has_its_packages():
     # The top-level directories of a captured 4x B300 seed, and the plan's cache variables.
     seen = {"triton", "jit", "deep_gemm", "tilelang", "inductor", "flashinfer", "torch_extensions", "cute_dsl"}
+    # SGLang's defaults under SGLANG_CACHE_DIR (environ.py): CUTE AOT and Humming.
+    seen |= {"cute_aot", "humming"}
     assert seen <= set(fingerprint.CACHE_DIRS)
     assert all(fingerprint.CACHE_DIRS[name] for name in seen)
 

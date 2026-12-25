@@ -26,10 +26,16 @@ The inputs, as canonical JSON (sorted keys, no spaces):
   time, or (2) a Python file whose text matches KERNEL_PATTERN: it defines a
   Triton, TileLang or CuTe DSL kernel or calls torch.compile. Other Python
   files do not change the fingerprint.
-- "layout": with --layout, the SHA-256 of the launch plan file. The plan's
-  name is the other half of the revision; its content (worker flags, env,
-  CUDA-graph shapes) also decides what is compiled, so a plan changed under
-  the same name gets a new fingerprint.
+- "plan": with --layout, the fields of the launch plan file that decide what
+  is compiled (PLAN_FIELDS, plan_inputs): each worker's command (flags, CUDA
+  graph shapes) and env, the GPU count and models, and the kernel cache
+  directory. The plan's name is the other half of the revision; a plan
+  changed in these fields under the same name gets a new fingerprint. The
+  plan's provenance and descriptions are left out: the source revision (top
+  level, plan.revision and the --source-revision in launch_argv), source_env,
+  launch_argv (the launcher's input; the worker commands are its output),
+  target.host_gpus and host_available_gib, the router, which compiles no
+  kernel, and the plan's memory, status, topology and collectives notes.
 """
 
 from __future__ import annotations
@@ -55,6 +61,10 @@ CACHE_DIRS = {
     "deep_gemm": ["sgl-deep-gemm"],
     "tilelang": ["tilelang", "apache-tvm-ffi"],
     "cute_dsl": ["nvidia-cutlass-dsl", "quack-kernels"],
+    # SGLANG_CUTE_AOT_CACHE_DIR's default, <SGLANG_CACHE_DIR>/cute_aot.
+    "cute_aot": ["nvidia-cutlass-dsl", "quack-kernels"],
+    # HUMMING_CACHE_DIR and HUMMING_TMP_DIR's defaults, <SGLANG_CACHE_DIR>/humming/{cache,tmp}.
+    "humming": ["humming-kernels"],
     # SGLANG_JIT_CACHE_DIR: the in-tree C++/CUDA kernels (kernel_sources), built by nvcc.
     "jit": ["nvidia-cuda-nvcc", "cuda-python"],
 }
@@ -65,6 +75,8 @@ KERNEL_PATTERN = re.compile(
     rb"@cute\.(?:jit|kernel)\b|\btorch\.compile\(|@torch\.compile\b"
 )
 SKIPPED_PARTS = {"__pycache__", "test", "tests", "benchmark"}
+# The plan file fields that decide what is compiled (module docstring, "plan").
+PLAN_FIELDS = {"workers": ("command", "env"), "target": ("gpu_count", "gpu_models"), "paths": ("kernel_cache_dir",)}
 
 
 def distributions() -> list[str]:
@@ -113,6 +125,16 @@ def fingerprint(inputs: dict) -> str:
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def plan_inputs(layout: dict) -> dict:
+    """The PLAN_FIELDS of a plan file (confidential/layouts/build_layouts.py)."""
+    worker_fields = PLAN_FIELDS["workers"]
+    return {
+        "workers": [{key: worker[key] for key in worker_fields} for worker in layout["plan"]["workers"]],
+        "target": {key: layout["target"][key] for key in PLAN_FIELDS["target"]},
+        "paths": {key: layout["paths"][key] for key in PLAN_FIELDS["paths"]},
+    }
+
+
 def collect(root: Path, environ: dict[str, str], layout: Path | None = None) -> dict:
     inputs = {
         "distributions": versions(distributions()),
@@ -121,7 +143,7 @@ def collect(root: Path, environ: dict[str, str], layout: Path | None = None) -> 
         "kernel_sources": kernel_sources(root),
     }
     if layout is not None:
-        inputs["layout"] = hashlib.sha256(layout.read_bytes()).hexdigest()
+        inputs["plan"] = plan_inputs(json.loads(layout.read_text()))
     return inputs
 
 

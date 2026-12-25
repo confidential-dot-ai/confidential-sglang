@@ -13,8 +13,32 @@ launch plan. Its revision is `sha256-<engine image digest>-<plan>`, or with
 image that changes no kernel reuses the seed of the one before. This tool captures a seed on a GPU
 builder, with one command or one workflow run, by hand: the image release does
 not run it. Its inputs come from the release's chart values (`helm template`,
-no running deployment needed) and the plan's model volume, so run it for each
-image and plan a release deploys, before the deployment rolls out.
+no running deployment needed) and the plan's model volume.
+
+## Goals and acceptance
+
+The goal: a deployment of a released engine image and plan starts from a seed
+instead of a cold compile. Capturing is a manual step before the deployment,
+not part of the image release; whoever rolls out a release that enables
+`inference.pair.kernelCache.seed` owns it:
+
+1. Capture the seed of each image and plan the release deploys (this tool).
+2. Publish it (below) and pin its `manifest.json` in the release's values.
+3. Accept it with one seeded start of the pair on the plan's GPUs before the
+   deployment rolls out: the seed is accepted when the workers log no
+   `jit_compile` event after `worker_ready` and no autotuner line (a validated
+   seeded 4x B300 start logged 0 autotuner lines, against 154 cold).
+
+The capture itself checks a cold pair, not the seed: its smoke chat shows the
+pair served, and a seed holds what the pair compiled during its start and that
+chat. Kernels that only other request shapes compile are not in it; step 3
+shows how much is left.
+
+A seed is captured on one GPU model of the plan's `target.gpu_models` (the
+builder's, recorded in `summary.json` `gpus`). The compiler caches key their
+entries by GPU architecture, so a seed used on another model of the plan
+(B300 and GB300) is correct, but whatever that model compiles differently is
+compiled again at start; accept a seed on the model it is deployed to.
 
 ## The kernel fingerprint
 
@@ -33,15 +57,24 @@ cache:
   CUDA file, and every Python file that defines a Triton, TileLang or CuTe DSL
   kernel or calls `torch.compile` (`KERNEL_PATTERN`). Tests and benchmarks are
   left out;
-- the SHA-256 of the plan file, `/opt/sglang/layouts/<plan>.json`: its worker
-  flags, env and CUDA-graph shapes decide what is compiled, so a plan changed
-  under the same name gets a new seed.
+- the plan's fields that decide what is compiled (`PLAN_FIELDS`), from
+  `/opt/sglang/layouts/<plan>.json`: each worker's command (flags, CUDA-graph
+  shapes) and env, the GPU count and models, and the kernel cache directory.
+  A plan changed in these under the same name gets a new seed. The plan's
+  source revision (top level, `plan.revision`, `--source-revision` in
+  `launch_argv`), `source_env`, `launch_argv`, `target.host_gpus`, the router
+  and the plan's descriptive notes are not inputs, so a new release of the
+  same plan keeps the fingerprint.
 
 A change to anything else (the pair supervisor, the model gate, fetch-model,
-grammar or HTTP code) keeps the fingerprint, so the seed is reused. Diff the
+grammar or HTTP code, the source revision) keeps the fingerprint, so the seed
+is reused. Diff the
 `inputs` of two images to see why their fingerprints differ. A capture fails
-when the seed has a top-level cache directory that `CACHE_DIRS` does not name,
-so a new cache gets its packages listed before a seed relies on it.
+when the seed has a top-level entry that is not a directory `CACHE_DIRS` names
+(an empty one too), so a new cache gets its packages listed before a seed
+relies on it. `CACHE_DIRS` also names SGLang's defaults under
+`SGLANG_CACHE_DIR` that the current plans do not fill: `cute_aot` (CUTE AOT)
+and `humming` (Humming's cache and temporary files).
 
 `--key fingerprint` keys the seed by it. The default, `--key engine`, keys
 the seed by the engine image digest, `sha256-<engine image digest>-<plan>`,
@@ -67,11 +100,10 @@ files are served.
 
 ### Is a seed stale?
 
-After a seeded start, the workers should compile and autotune almost nothing:
-the `jit_compile` events after `worker_ready` and the autotuner's log lines
-should be about 0 (a validated seeded 4x B300 start logged 0 autotuner lines,
-against 154 cold). More than that means the seed does not cover this image:
-capture a new one, and add the input that changed to the fingerprint.
+A seeded start that fails the acceptance check above (a `jit_compile` event
+after `worker_ready`, or an autotuner line) means the seed does not cover
+this image: capture a new one, and add the input that changed to the
+fingerprint.
 
 ### Risks
 
@@ -87,7 +119,9 @@ capture a new one, and add the input that changed to the fingerprint.
 ## What it does
 
 `capture.py` copies `guest/` to the builder over SSH and runs these phases
-(`guest/capture.sh <work> <phase>`), each as root. After **fingerprint**, a
+(`guest/capture.sh <work> <phase>`), each as root. The copy, `<work>/kit`, is
+root-owned: `params.env`, which every phase sources, is readable only by
+root, and the pair spec by root and the pair's group. After **fingerprint**, a
 seed whose URL (`--seed-url-template` with `{revision}`) answers 200 is not
 captured again.
 
@@ -110,11 +144,15 @@ captured again.
    64 GiB `/dev/shm`, all GPUs through CDI, a fresh `/tmp`, the model at the
    gate's path, `/sys/dev/block` and `/sys/devices/virtual/block` read-only so
    the unmodified gate sees the mapping. `guest/run_pair.py` runs the image's
-   own `sglang-pair` and only sends worker and gate output to log files.
+   own `sglang-pair` and only sends worker and gate output to log files
+   (`--no-worker-logs` runs the supervisor unpatched, for an image whose
+   supervisor the patch no longer fits).
 5. **status** (polled): ready when the supervisor's `/readyz` answers 200.
 6. **smoke**: one chat through the image's PD router on 127.0.0.1 (at most 12
    tries of 2 minutes).
-7. **stop**: stop the pair; it must exit 0.
+7. **stop**: stop the pair; it must exit 0 within 10 minutes
+   (`STOP_SECONDS`). An idle pair stops in far less; the chart's longer
+   shutdown grace is for draining requests, which a capture pair has none of.
 8. **snapshot**: `guest/snapshot.py` copies the cache: it leaves out the
    top-level `nv/` (the CUDA cache, the only one the NVIDIA driver keys),
    replaces every symbolic link with its target's bytes, and keeps empty files
@@ -156,22 +194,35 @@ driver, phase times, the spec changes) and `logs.tar.gz`.
   the compiler caches whose default is elsewhere (`CACHE_ENV` in
   `capture.py`) inside it, as the plans do; any other compiler cache it sets
   must be inside it too, so the seed holds every cache.
+
+  The spec's numbers must be integers within the supervisor's bounds
+  (`statusPort` and worker ports 1024 to 65534, timeouts 1 to 86400 s, worker
+  `gpus` 1 to 8 and `ranks` equal to it); the tool checks them before it
+  connects, since the builder side uses some of them as root. Each worker's
+  role, GPU count and port must be its plan worker's. The model gate must be
+  the chart's command for a verity model volume: `wait-for-model` with only
+  its documented `--name=value` options (`GATE_OPTIONS`), then `--` and the
+  plan's Engram holder for the gate's `--path`. Render the spec without
+  `inference.pair.kernelCache.seed` and `inference.model.download`: the gate
+  they wrap is refused.
 - `--model-device`, `--verity-salt`, `--verity-data-blocks`
   (`--verity-hash-offset`, default data blocks x 4096): the model volume the
   spec's model gate pins, as a block device on the builder. The root hash is
   the gate's `--expected-verity-root`.
 - `--manifest-script`: `scripts/kernel-cache-manifest.py` of the
   confidential-inference release that will deploy the seed (the workflow
-  takes its commit SHA, `framework_ref`). Before connecting to the builder
-  the tool runs it on a one-file cache and stops unless it writes the
-  expected revision and files.
+  takes its commit SHA, `framework_ref`, which must be on
+  confidential-inference's `main`). Before connecting to the builder the tool
+  runs it on a one-file cache and stops unless it writes the expected
+  revision and files (`--skip-manifest-check` leaves that to the caller, as
+  the workflow's capture job does: its check job ran it without secrets).
 - `--builder`, `--ssh-key`, `--known-hosts`: the builder.
 - `--key engine|fingerprint` (default `engine`) and
   `--seed-url-template`, for example
   `https://<model server>/<repository>/resolve/{revision}/<a file every seed has>`.
 
-`--dry-run` checks the inputs and prints the guest parameters and the spec it
-would run, without a builder.
+`--dry-run` checks the inputs (and the manifest script when given) and
+prints the guest parameters and the spec it would run, without a builder.
 
 ## The builder
 
@@ -204,9 +255,17 @@ tools/kernel-cache-capture/capture.py \
 
 Or run the **kernel-cache-seed** workflow (Actions, Run workflow) with the same
 inputs (it takes only engine images of this repository); the pair spec goes in as `gzip -c pair-container.json | base64 -w0`.
-The workflow runs only from `main`, one capture at a time, with a 4-hour
-ready timeout, and uploads the output as the artifact `kernel-cache-seed`.
-Its inputs, summary and artifact are public with this repository.
+The workflow runs only from `main`, one capture at a time. Its first job has
+no secrets: `framework-script.sh` checks that `framework_ref` is a commit on
+confidential-inference's `main` and takes the manifest script from it with
+git, then `capture.py --dry-run` checks every input and runs the script's
+check. The capture job, with the builder's secrets, takes the script again
+the same way and runs no framework code on the runner. It has a 3-hour ready
+timeout within the 6-hour job limit and uploads the output directory
+(`manifest.json`, `seed.tar`, `summary.json`, `fingerprint.json`,
+`layout.json`, `gpus.csv`, `logs.tar.gz`) as the artifact
+`kernel-cache-seed`. Its inputs, summary and artifact are public with this
+repository.
 
 The workflow needs the protected environment `kernel-cache-builder`, limited
 to the `main` branch with a required reviewer (its secrets reach the builder
