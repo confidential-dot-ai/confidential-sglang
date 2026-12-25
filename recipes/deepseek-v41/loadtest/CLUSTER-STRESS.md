@@ -29,7 +29,7 @@ and faults go through the control plane.
 | needles | `needles.py` | Every one of the fixed long-prompt recall cases (default: the 64 cases that caught the CED tail-graph bug, 14K-60K tokens) returns its code. |
 | load | `oracle_scorecard.py` | Realmix agent traces at `--sessions` in flight; in the measured window: 0 failed requests and KV-transfer failures, prefix hit and output share inside the dataset's bands, TTFT p50 at most 3 s, 0 retractions. Reports served TPM per GPU. |
 | overload | `overload.py` | 64 to 512 clients of short requests (drawn from the same sampler set as soak, minus `--unsupported-params`), then a burst: only 429s refuse the excess (no 5xx, connection errors or wrong answers), and a request succeeds within 2 minutes afterwards. The report says whether any step was refused at all (`shed`); if none was, the levels never reached capacity and the refusal path is untested (`--require-shed` makes that a failure). `--shed-codes` names the error codes of a capacity shed (the gateway's `inference_capacity`): then only those count, so a 429 of a per-address cap or of the key's own limit does not prove a shed. Each step lists its 429 codes (`codes_429`). |
-| toolburst | `tool_burst.py` | `--bursts` bursts (default 3) of `--burst-size` requests (default 50) from idle, each started within `--ramp-s` (5 s). Every request has `--tools` (40) tool schemas the server has not seen (each a new function name and random typed parameters, `strict`, `tool_choice` required for 9 in 10 requests and the first by name for the rest, so the server compiles a new grammar for the set and the answer follows it; a named `tool_choice` may compile only the named function, so it stays a small share) and a 32K-120K token prompt that starts with a random nonce (no prefix cache holds it). No 5xx, connection error, other 4xx or timeout; every tool call of a 200 names one of the request's functions (the requested one under a named `tool_choice`) with JSON arguments that hold its required keys; only 429 refuses (with `--shed-codes`, only those codes); every burst completes at least `--min-ok-per-burst` requests (1); names and nonces come from `--seed`, new each run (a rerun with the same seed meets warm caches); a request succeeds within `--recover-s` afterwards. With `--health-url` (no key is sent to it) every poll must answer 200 within `--health-max-s` (0.5 s: the pair supervisor's timeout for a warm worker), and a run without a recorded poll fails. See "Tool-schema bursts" below. |
+| toolburst | `tool_burst.py` | `--bursts` bursts (default 3) of `--burst-size` requests (default 50) from idle, each started within `--ramp-s` (5 s). Every request has `--tools` (40) tool schemas the server has not seen (each a new function name and random typed parameters, `strict`, `tool_choice` required for 9 in 10 requests and the first by name for the rest, so the server compiles a new grammar for the set and the answer follows it; a named `tool_choice` may compile only the named function, so it stays a small share) and a 32K-120K token prompt that starts with a random nonce (no prefix cache holds it). No 5xx, connection error, other 4xx or timeout; every tool call of a 200 names one of the request's functions (the requested one under a named `tool_choice`) with arguments that are a JSON object holding its required keys and following its strict schema (types, enums, `maxLength`, `maxItems`, no undeclared keys, at every level); a 429 counts as a refusal only with one of `--shed-codes` (default `prefill_busy`, `rate_limited`, `inference_capacity`: the router's prefill admission, the gateway's mapping of an upstream 429, a full gateway queue or slot; any other 429 fails, `--shed-codes ''` accepts all); every burst completes at least `--min-ok-per-burst` requests (default a tenth of the burst, at least 2; one 4-GPU DeepSeek-V4.1 pair completed 8-12 of 50); names and nonces come from `--seed`, new each run (a rerun with the same seed meets warm caches); a request succeeds within `--recover-s` afterwards. The run needs `--health-url` or `--health-checked-by` (see "Tool-schema bursts" below): with `--health-url` (no key is sent to it) every poll must answer 200 within `--health-max-s` (0.5 s: the pair supervisor's timeout for a warm worker), and a run without a recorded poll fails. |
 | soak | `soak.py` | Mixed traffic (short chat, 6K-80K prompts, tool calls, thinking, full and dropped streams) at `--sessions` for `--soak-minutes`: 0 failed requests and healthy at the end. Per-minute latency and 429s show drift. |
 | fault | `fault.py` | Load at 16 clients, then `--fault-cmd` (for example deleting a worker pod): the endpoint recovers (60 s with no failures at 90% of baseline throughput) within an hour, and `--check-cmd` exits 0. Reports the requests lost and the time to recover. |
 
@@ -45,6 +45,7 @@ python cluster_stress.py --url https://GATEWAY --context-length 131072 --session
     --prom-prefill 'environment="candidate",role="prefill"' --prom-decode 'environment="candidate",role="decode"' \
     --fault-cmd 'kubectl -n inference delete pod inference-pair-0 --wait=false' \
     --check-cmd './check-node-gpus.sh' \
+    --health-url http://127.0.0.1:30000/v1/models \
     --require-metrics \
     --soak-minutes 240 --out-dir stress-candidate
 ```
@@ -80,7 +81,7 @@ command line still wins over the profile.
 | Profile | For | Phases | Settings | Run time |
 |---|---|---|---|---|
 | (none) | the tools' own defaults | all | 131072 context, 32 sessions, 60-minute soak | hours |
-| `qwen-short` | a 1-GPU Qwen3.5-0.8B staging deployment (`recipes/qwen35-0.8b`) | func, needles, overload, toolburst, soak | 262144 context; func with 4 trials, needles up to 253952 tokens (context - 8192); needles phase at 16K-240K tokens, calibrated on the served tokenizer; overload at 16-128 clients (30 s steps), burst 500; toolburst: 2 bursts of 32; 8 sessions, 5-minute soak, prompts up to 48K | about 15-20 minutes (estimate; not yet run on staging) |
+| `qwen-short` | a 1-GPU Qwen3.5-0.8B staging deployment (`recipes/qwen35-0.8b`) | func, needles, overload, toolburst, soak | 262144 context; func with 4 trials, needles up to 253952 tokens (context - 8192); needles phase at 16K-240K tokens, calibrated on the served tokenizer; overload at 16-128 clients (30 s steps), burst 500; toolburst: 2 bursts of 16, 8K-48K prompts (needs `--health-url` or `--health-checked-by`); 8 sessions, 5-minute soak, prompts up to 48K | about 15-20 minutes (estimate; not yet run on staging) |
 | `dsv41-full` | DeepSeek-V4.1 PD with DSpark | all (load needs `--dataset`, fault needs `--fault-cmd`) | 131072 context, 32 sessions, 240-minute soak | about 5 hours |
 
 `qwen-short` leaves out the load phase: its realmix dataset and bands are
@@ -249,14 +250,26 @@ in #117); its load moved to the other replica, which stopped the same way. A
 load test of the same build passed with 32 reused tool sets and mostly cached
 prompts. `toolburst` sends that traffic.
 
-- Run it against workers that have been up longer than the pair's
-  `startupTimeoutSeconds`, or lower that value on a staging deployment. Before
-  #117 one late health answer stopped a pair only after that much uptime, so
-  a fresh deployment passes with the bug present.
-- A clean run through the gateway does not prove the pairs stayed up: a second
-  replica can carry the load while one restarts. Check the worker restarts and
-  readiness over the phase as well (`--health-url` on a worker, or the
-  cluster's restart counts and probe events).
+- A clean run through the gateway does not show that the workers stayed up:
+  a second replica can carry the load while one restarts. So `toolburst`
+  (and `cluster_stress.py` when it runs the phase) refuses to start without
+  one of:
+  - `--health-url`: a URL the pair supervisor probes, for example a decode
+    worker's `/v1/models` through a port-forward, polled every second during
+    the bursts; one poll that is not 200 within 0.5 s fails the run. Poll
+    from close to the worker: a remote port-forward adds its round trip.
+  - `--health-checked-by TEXT`: the caller checks the worker restarts and
+    readiness over the phase itself (for example the cluster's restart
+    counts and probe events) and the result records TEXT. The tool checks
+    nothing then; the caller's check is the gate.
+- The two signals have different conditions:
+  - The `--health-url` poll sees a late answer directly, at any worker
+    uptime. It needs no warm pair.
+  - A pair stop (a worker restart, a supervisor event, gateway errors) shows
+    a late answer only on pairs older than their `startupTimeoutSeconds`, or
+    with that value lowered on a staging deployment: before #117 one late
+    answer stopped a pair only after that much uptime. A check of restarts
+    alone on a fresh deployment passes with the bug present.
 - Use a deployment's strict-tool setting as it is in production: a strict
   level decides which requests get a grammar.
 

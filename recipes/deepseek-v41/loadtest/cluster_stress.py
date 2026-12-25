@@ -6,7 +6,8 @@ Phases (--phases, in this order):
   needles   long-prompt recall, fixed cases; any miss fails                  (needles.py)
   load      realmix agent traces at a fixed session count, scorecard gates  (oracle_scorecard.py)
   overload  past capacity: 429s only, no 5xx, recovers                       (overload.py)
-  toolburst bursts of long uncached prompts, each with a new strict tool schema (tool_burst.py)
+  toolburst bursts of long uncached prompts, each with a new strict tool schema (tool_burst.py, needs
+            --health-url or --health-checked-by)
   soak      mixed traffic for a long time; no failures, no drift            (soak.py)
   fault     a control-plane fault mid-load; time to recover                 (fault.py, needs --fault-cmd)
 
@@ -19,7 +20,8 @@ STRESS_API_KEY) and is never written anywhere.
   python cluster_stress.py --url https://GATEWAY --context-length 131072 \\
       --dataset oracle-realmix-...json --gpus 8 --gpu-model B200 --topology "2 pairs, 1P1D TP2" \\
       --prom-url https://PROMETHEUS --prom-worker 'environment="candidate",job="inference-workers"' \\
-      --fault-cmd 'kubectl -n inference delete pod inference-pair-0 --wait=false'
+      --fault-cmd 'kubectl -n inference delete pod inference-pair-0 --wait=false' \
+      --health-url http://127.0.0.1:30000/v1/models   # a decode worker through a port-forward
 
 Extra options for one phase go in --func-args, --needles-args, --load-args,
 --overload-args, --toolburst-args, --soak-args and --fault-args (one shell-quoted string each).
@@ -29,8 +31,9 @@ given on the command line still wins:
 
   qwen-short   1-GPU Qwen3.5-0.8B staging worker, ~20 minutes: func (needles up
                to 262144 - 8192 tokens), needles to 240K, overload at 16-128
-               clients, two tool-schema bursts of 32, a 5-minute soak. No load
-               or fault phase.
+               clients, two tool-schema bursts of 16 (8K-48K prompts), a
+               5-minute soak. No load or fault phase. Its toolburst phase needs
+               --health-url or --health-checked-by, like any other.
   dsv41-full   DeepSeek-V4.1 PD: every phase, 131072 context, n=2 known to
                fail on PD, min_p and logprobs served, a 4-hour soak.
 
@@ -89,7 +92,8 @@ PROFILES = {
         "func_args": "--trials 4 --concurrency 8",
         "needles_args": "--sizes 16000,64000,128000,192000,240000 --tokens-per-sentence 0",
         "overload_args": "--levels 16,32,64,128 --step-s 30 --burst 500 --recover-s 120",
-        "toolburst_args": "--bursts 2 --burst-size 32 --gap-s 20",
+        # One GPU: smaller bursts and prompts inside the soak's 48K, so the excess is refused, not queued for long.
+        "toolburst_args": "--bursts 2 --burst-size 16 --gap-s 20 --min-prompt-tokens 8000 --max-prompt-tokens 48000",
         "soak_args": "--max-prompt-tokens 48000",
     },
     # DeepSeek-V4.1 PD with DSpark (CLUSTER-STRESS.md "Choices to make").
@@ -158,7 +162,9 @@ def phase_argv(name, args, out):
     if name == "overload":
         return ["overload.py", *ep, *unsupported, "--out", out, *extra]
     if name == "toolburst":
-        return ["tool_burst.py", *ep, "--context-length", str(args.context_length), "--out", out, *extra]
+        health = (["--health-url", args.health_url] if args.health_url
+                  else ["--health-checked-by", args.health_checked_by])
+        return ["tool_burst.py", *ep, "--context-length", str(args.context_length), *health, "--out", out, *extra]
     if name == "soak":
         return ["soak.py", *ep, *unsupported, "--minutes", str(args.soak_minutes), "--concurrency", str(args.sessions),
                 "--max-prompt-tokens", str(min(80000, args.context_length - 8192)), "--out", out, *extra]
@@ -269,10 +275,11 @@ def headline(r):
         return (f"{shed}; recovered after {x['recovered_after_s']} s; last step {top.get('step')}: "
                 f"{top.get('ok_per_s')} ok/s, p50 {top.get('latency_s', {}).get('50')} s")
     if name == "toolburst":
-        h = x.get("health")
+        h = x.get("health") or {}
         codes = sorted({c for b in x["bursts"] for c in b.get("codes_429") or {}})
         return (f"{x['requests']} requests with new tool schemas, {x['refused_429']} x 429 {codes}, recovered after "
-                f"{x['recovered_after_s']} s; health " + (f"max {h['max_s']} s" if h else "not watched"))
+                f"{x['recovered_after_s']} s; health " + (f"max {h['max_s']} s" if "polls" in h
+                                                           else f"checked by {h.get('checked_by')}"))
     if name == "soak":
         t = x["total"]
         return (f"{t['requests']} requests, {t['failures']} failed, {t['classes']['429']} x 429, "
@@ -337,6 +344,11 @@ def parser(profile=None):
     p.add_argument("--soak-minutes", type=float, default=60)
     p.add_argument("--fault-cmd", default="")
     p.add_argument("--check-cmd", default="")
+    health = p.add_mutually_exclusive_group()
+    health.add_argument("--health-url", default="",
+                        help="toolburst: a worker URL to poll during the bursts, what the pair supervisor probes")
+    health.add_argument("--health-checked-by", default="",
+                        help="toolburst: the caller checks worker restarts and readiness itself; this says how")
     prom_metrics.add_args(p)
     for flag in ("prefill", "decode", "worker"):
         p.add_argument(f"--metrics-{flag}", action="append", default=[], help=f"{flag} /metrics base URL (direct)")
@@ -370,6 +382,10 @@ def main(argv=None):
     if "load" in phases and args.dataset and not (args.prom_url or direct_metrics_argv(args)):
         raise SystemExit("the load phase needs server counters: --prom-url on a cluster, "
                          "or --metrics-worker / --metrics-prefill + --metrics-decode URLs")
+    if "toolburst" in phases and not (args.health_url or args.health_checked_by):
+        raise SystemExit("the toolburst phase needs --health-url (a worker URL the pair supervisor probes) or "
+                         "--health-checked-by (how the caller checks worker restarts): a clean run through the "
+                         "gateway does not show that the workers stayed up")
     endpoint.resolve_model(args)
     args.out_dir = args.out_dir or time.strftime("stress-%Y%m%dT%H%M%SZ", time.gmtime())
     os.makedirs(args.out_dir, exist_ok=True)

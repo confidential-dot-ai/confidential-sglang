@@ -27,29 +27,49 @@ Passes when:
 
   - no request fails: no 5xx, no connection error, no other 4xx, no timeout,
     and every tool call of a 200 names one of the request's functions (the
-    requested one under a named tool_choice), with JSON arguments that hold its
-    required keys (a 429 is the correct refusal and is counted, not failed;
-    with --shed-codes only those 429 codes);
-  - every burst completes at least --min-ok-per-burst requests (default 1: a
-    burst that is all 429 tested nothing);
+    requested one under a named tool_choice), with arguments that are a JSON
+    object holding its required keys and, for a strict function, following
+    its schema (types, enums, maxLength, maxItems, no undeclared keys, at
+    every level);
+  - every 429 has one of --shed-codes (default prefill_busy, rate_limited,
+    inference_capacity: the router's prefill admission, the gateway's mapping
+    of an upstream 429, and a full gateway queue or concurrency slot). Those
+    are counted as refusals, not failures; another 429 (a key's own rate
+    limit, a per-address cap) fails. --shed-codes '' accepts any 429;
+  - every burst completes at least --min-ok-per-burst requests (default a
+    tenth of --burst-size, at least 2: a burst refused almost whole did not
+    load the server; one 4-GPU DeepSeek-V4.1 pair completed 8 to 12 of 50);
   - a tool-call request succeeds within --recover-s after the last burst;
-  - with --health-url: the URL answers 200 within --health-max-s at every poll
-    (--health-every-s) while the bursts run, and at least one poll ran. Point it at what the supervisor
-    probes, for example a worker's /v1/models through a port-forward; the
-    default 0.5 s is the pair supervisor's timeout for a warm worker on
-    loopback, so poll from close to the worker (a remote port-forward adds its
-    round trip). The poll runs in its own thread and the key is never sent to it.
+  - the workers stayed healthy, and the run says how that was observed. A
+    clean run through the gateway does not show it: another replica can carry
+    the load while one restarts. So the tool needs one of:
+      --health-url: polled every --health-every-s while the bursts run; every
+        poll must answer 200 within --health-max-s and at least one poll must
+        run. Point it at what the pair supervisor probes, for example a decode
+        worker's /v1/models through a port-forward. The default 0.5 s is the
+        supervisor's timeout for a warm worker on loopback, so poll from close
+        to the worker (a remote port-forward adds its round trip). The poll
+        runs in its own thread and the key is never sent to it.
+      --health-checked-by TEXT: the caller checks worker restarts and
+        readiness over the run itself (for example the cluster's restart
+        counts); TEXT is recorded in the result. The tool cannot check it.
+
+Two signals, with different conditions:
+
+  - The --health-url poll sees a late answer directly, at any worker uptime.
+  - A pair stop (a worker restart, a gateway error, a supervisor event) shows
+    a late answer only on pairs older than the pair supervisor's
+    startupTimeoutSeconds (or with that value lowered on a staging
+    deployment): before #117 one late answer stopped a pair only after that
+    much uptime. A check of restarts alone on a fresh deployment passes with
+    the bug present.
 
 The names and nonces come from --seed, new for each run by default (the result
 records it): a rerun with the same seed meets compiled grammars and cached
 prefixes.
 
-Run it against workers that have been up longer than the pair supervisor's
-startupTimeoutSeconds (or with that value lowered on a staging deployment):
-before #117 a single late health answer stopped a pair only after that much
-uptime, so a fresh deployment passes this test with the bug present.
-
-  python tool_burst.py --url https://GATEWAY --context-length 131072 --bursts 3 --burst-size 50
+  python tool_burst.py --url https://GATEWAY --context-length 131072 --bursts 3 --burst-size 50 \
+      --health-url http://127.0.0.1:30000/v1/models
 """
 
 from __future__ import annotations
@@ -69,6 +89,9 @@ import overload
 import traffic
 
 TYPES = ("string", "integer", "number", "boolean")
+# 429 codes of a capacity shed: the router's prefill admission, the gateway's mapping of an upstream 429, and a
+# full gateway queue or concurrency slot. Not a key's own rate limit (rate_limit_exceeded) or a per-address cap.
+SHED_CODES = ["prefill_busy", "rate_limited", "inference_capacity"]
 
 
 def leaf(rnd):
@@ -218,12 +241,17 @@ def gates(bursts, recovered, health, args):
             out.append(f"burst {b['burst']}: 429 with codes {other}, not a shed of --shed-codes {args.shed_codes}")
     if recovered is None:
         out.append(f"no tool-call request succeeded within {args.recover_s} s after the last burst")
-    if health is not None and not health["polls"]:
+    if health.get("polls") == 0:
         out.append(f"health: no poll of {args.health_url} was recorded")
-    if health and health["late_or_failed"]:
+    if health.get("late_or_failed"):
         out.append(f"health: {health['late_or_failed']} of {health['polls']} polls of {args.health_url} were not "
                    f"200 within {args.health_max_s} s (max {health['max_s']} s): {health['first_late'][:3]}")
     return out
+
+
+def default_min_ok(burst_size):
+    """A tenth of the burst, at least 2 (or the whole burst when it is smaller)."""
+    return min(burst_size, max(2, -(-burst_size // 10)))
 
 
 def parser():
@@ -240,12 +268,17 @@ def parser():
     p.add_argument("--max-prompt-tokens", type=int, default=120000, help="capped at --context-length - 8192")
     p.add_argument("--request-timeout", type=float, default=900)
     p.add_argument("--recover-s", type=float, default=300)
-    p.add_argument("--health-url", default="", help="a URL to poll during the bursts (no key is sent to it)")
+    health = p.add_mutually_exclusive_group(required=True)
+    health.add_argument("--health-url", default="",
+                        help="a worker URL to poll during the bursts, what the pair supervisor probes (no key is sent)")
+    health.add_argument("--health-checked-by", default="",
+                        help="the caller checks worker restarts and readiness over the run itself; this says how")
     p.add_argument("--health-every-s", type=float, default=1)
     p.add_argument("--health-max-s", type=float, default=0.5, help="a poll slower than this fails")
-    p.add_argument("--min-ok-per-burst", type=int, default=1, help="requests of each burst that must complete")
-    p.add_argument("--shed-codes", type=overload.codes, default=[],
-                   help="429 error codes that count as a shed (default: any 429); another 429 fails")
+    p.add_argument("--min-ok-per-burst", type=int, default=None,
+                   help="requests of each burst that must complete (default a tenth of --burst-size, at least 2)")
+    p.add_argument("--shed-codes", type=overload.codes, default=SHED_CODES,
+                   help=f"429 error codes that count as a shed (default {','.join(SHED_CODES)}; '' accepts any 429)")
     p.add_argument("--seed", type=int, default=None,
                    help="names, prompts and timing (default: new each run, so a rerun meets cold caches)")
     p.add_argument("--out", default="toolburst.json")
@@ -261,10 +294,12 @@ def main(argv=None):
     if not 0 < args.min_prompt_tokens <= args.max_prompt_tokens or min(args.bursts, args.burst_size, args.tools) < 1:
         p.error("need 0 < --min-prompt-tokens <= --max-prompt-tokens (capped at --context-length - 8192), "
                 "and --bursts, --burst-size and --tools of at least 1")
+    if args.min_ok_per_burst is None:
+        args.min_ok_per_burst = default_min_ok(args.burst_size)
     endpoint.raise_nofile(args.burst_size)
     endpoint.resolve_model(args)
     bursts, recovered, polls = asyncio.run(run(args))
-    health = health_summary(polls, args.health_max_s)
+    health = health_summary(polls, args.health_max_s) or {"checked_by": args.health_checked_by}
     failures = gates(bursts, recovered, health, args)
     result = {"endpoint": endpoint.describe(args), "seed": args.seed, "bursts": bursts, "recovered_after_s": recovered,
               "prompt_tokens": [args.min_prompt_tokens, args.max_prompt_tokens], "health": health,
