@@ -45,12 +45,19 @@ def pool_for_stage(start, end):
     return pool
 
 
+def owner_storage(pool):
+    """The owner region a StaticKVStorage reports: its ids are the pool's own."""
+    region = SimpleNamespace(layer_ids=tuple(pool.get_kv_layer_ids()))
+    return SimpleNamespace(owner="kv", regions=lambda sub_pool: region)
+
+
 class TestCEDPPTransfer(unittest.TestCase):
     def test_both_stages_cover_decode_encoder_entries_once(self):
         """KV and index buffers must land at their global source layers across PP."""
         decode = pool_for_stage(0, 40)
         dst_ids = build_kv_layer_ids(
             token_to_kv_pool=decode,
+            storage=owner_storage(decode),
             draft_token_to_kv_pool=None,
             num_draft_entries=0,
             num_hidden_layers=40,
@@ -61,6 +68,7 @@ class TestCEDPPTransfer(unittest.TestCase):
             stage = pool_for_stage(start, end)
             src_ids = build_kv_layer_ids(
                 token_to_kv_pool=stage,
+                storage=owner_storage(stage),
                 draft_token_to_kv_pool=None,
                 num_draft_entries=0,
                 num_hidden_layers=40,
