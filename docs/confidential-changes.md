@@ -795,3 +795,91 @@ name; the DSV4.1 launcher watches its marker path):
 - Tests: `test_launch.py` (the flag reaches all three workers, and only when
   set), `test_build_layouts.py` (the -dfsm plan is the 1214 plan plus that
   flag on every worker, same env). device_fsm is CPU-tested only; not GPU-run.
+
+## CP2 checkpoints: 2-bit CP Engram tables in place of the fp8 ones (2026-12-21)
+
+- A CP2 checkpoint is a DeepSeek-V4.1 checkpoint whose Engram lookup tables
+  (`layers.{L}.engram.embed.{weight,scale}`) are replaced by 2-bit CP trellis
+  tables: `config.json` declares `quantization_config.engram_embed_quant: "cp2"`,
+  and `cp2_index.json`, `cp2_tlut.safetensors` and the CP2 row shards sit beside
+  the weights. Every other tensor, including the Engram layers' `q_weight`,
+  `k_weight` and `wkv.*`, is the base checkpoint's, byte for byte. The weight
+  index lists neither the fp8 tables nor the CP2 shards.
+- `recipes/deepseek-v41/launcher/pack_engram_cp2.py` (new) builds one from a base
+  checkpoint and a CP2 table directory: base files hard-linked, the Engram shards
+  rewritten without the two tables (bytes copied, not decoded), index and config
+  derived, the CP2 files added. Refused before anything is written: tables whose
+  layers or shapes differ from the checkpoint's, a missing or truncated CP2 file, a
+  shard name that is a path or a base file's, and an `--out` in `--base` or equal to
+  `--cp2`. Packing again replaces every file that is not already the source's.
+- `python/sglang/srt/layers/engram.py`, `engram_cp2.py`: on a CP2 checkpoint the
+  Engram layer owns no fp8 parameters and looks every row up in CP2, from the model
+  directory (`SGLANG_DSV41_ENGRAM_CP2_DIR` still overrides). A host
+  (`SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD=k/n`) also reads the other hosts' shards,
+  its own in place, and maps them only after it serves its own (mapping earlier
+  deadlocks the hosts); a reader (`..._READ_SHARDS=n`) maps every host's shard; a
+  worker with neither keeps the whole table in its own GPU memory. CPU staging is
+  refused. An fp8 checkpoint with a CP2 directory behaves as before (hosts look up
+  in fp8, only readers use CP2).
+- `launch.py --engram-cp2` (CP2 checkpoints): prefill i gets
+  `HOST_SHARD=i/num_prefill`, decode `READ_SHARDS=num_prefill`, CPU staging and
+  the host table off; it overrides the layout build's `--cpu-engram-staging` /
+  `--resident-engram-pid` and needs TP1 prefills. Preflight fails when the flag and
+  the checkpoint's `engram_embed_quant` disagree, counts no Engram host RAM,
+  skips the host mapping probe, and checks every CP2 file (`pack_engram_cp2.check_cp2_dir`).
+  The `--memory-profile` prefill estimate counts the hosted shard (23.6 GiB with two
+  prefills), so `--max-total-tokens auto` gives a smaller pool; the `-1214-cp2` plan pins
+  the 1214 plan's 43450368 tokens, which left 32 GiB free per prefill GPU under load. `hold_engram_cache.py` marks ready at once
+  (`mode=none`) on a CP2 checkpoint instead of failing on a missing fp8 table.
+  The prefills map each other's shards while loading, so such a pair must start its
+  workers together: sglang-pair needs `parallelStart: true`, which it defaults to false
+  and confidential-inference's chart sets (`inference.pair.parallelStart`). One by
+  one, the first prefill waits for the second until the startup timeout (4x B300,
+  2026-12-21 and 2026-12-23). With more than one prefill the flag turns on
+  `--parallel-load`, which otherwise needs CPU staging.
+- `launch.py --engram-cp2-dir DIR` (fp8 checkpoints; DIR relative to `--model`
+  unless absolute): every worker gets `SGLANG_DSV41_ENGRAM_CP2_DIR`; prefill i keeps
+  its fp8 lookups, staging and holder and also hosts `HOST_SHARD=i/num_prefill`;
+  decode gets `READ_SHARDS=num_prefill` with CPU staging, staging prefetch and the
+  host table off, and a `--decode-env` override of those is refused. Exclusive with
+  `--engram-cp2`; needs TP1 prefills. Preflight wants fp8 tables in the checkpoint
+  and `cp2_index.json` in DIR. No prefill reads another's shard, so the default
+  one-by-one start works.
+- `dsv41-b300-4x-ced-1214-cp2.env` (new): the 1214 plan on the CP2 checkpoint
+  (Confidentialai/DeepSeek-V4.1-Flash-1214-Engram-CP2bit) with `--engram-cp2`,
+  minus the decode-only staging settings; no HiCache. 4x B300, 128 realmix sessions
+  (2026-12-23, same engine): 59.9 ms per decode step, 11.4K output tok/s, TTFT
+  p50/p99 0.56/0.84 s, ready in 541 s, vs 53.7 ms, 12.5K, 0.64/1.33 s and 1474 s with
+  `--engram-cp2-dir` (fp8 prefills, decode on CP2), which also pins ~203 GB of fp8
+  tables in host RAM; single stream on short chat prompts 127-145 tok/s. The extra
+  decode time is in the forward (run_batch 18.4 -> 24.0 ms per step); not profiled.
+  With a 256 GiB HiCache tier the same plan ran 68 ms per step (2026-12-21).
+- Tests: `test_engram_cp2_export.py` (a host maps its tables only once it serves;
+  shard addresses; a CP2 checkpoint builds no fp8 tables in any role, refuses CPU
+  staging), `test_engram_table_format.py`, `test_launch.py`,
+  `test_hold_engram_cache.py`, `test_pack_engram_cp2.py`, `test_build_layouts.py`.
+  On GPU, decode reading CP2 with fp8 prefills (2026-12-16, 4x B300: GPQA Diamond
+  91.41% vs 91.67%). The plan as baked by the launcher, with the workers started
+  together, booted and ran the numbers above (2026-12-23). Again on engine
+  images-2f18f91b70fd plus these files (2026-12-24): functional 168/168, needles 64/64,
+  128 sessions 11.7K output tok/s, TTFT p50/p99 0.56/1.87 s. Release image not booted.
+
+## 1214 plans: prefill graphs for short prompts, decode polling every step (2026-12-23)
+
+- `dsv41-b300-4x-ced-1214.env`, `-1214-dfsm.env` and `-1214-cp2.env` add
+  `--prefill-graph-bs 16,32,64,128,256,512,1024,2048,4096,8192` (the chunk, 12288,
+  is still added) and set `--decode-polling-interval 1` (was 2).
+- A prefill graph replays only when padding at most doubles the token count
+  (`_MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR`), so with 256 as the smallest bucket
+  every prompt under 128 tokens ran eager. 4x B300, idle, one request at a time:
+  prefill forward ~240 -> ~70 ms and TTFT 540-570 -> 340-370 ms for 14-110 token
+  prompts; 128+ token prompts unchanged (~165-185 ms). Startup 1474 s, no NVRM.
+  The other half of the short-prompt cost, decode's eager tail replay for tails
+  under the 128-row window (~220 vs ~52 ms), is not addressed here.
+- Decode reserves a new request's KV, which prefill waits for before it starts,
+  in its polling pass; every step instead of every other one. Realmix 128 sessions
+  (cluster-stress, 90 s warmup + 240 s): TTFT p50 0.72 -> 0.64 s, p99 1.47 -> 1.33 s,
+  8.35 vs 8.29 steps/s, 12.4K vs 12.5K output tok/s (one run each).
+- Measured on the `dsv41-b300-4x-ced-1214-cp2` layout as it was then (fp8
+  prefills, decode on CP2); the 1017 plan
+  (`dsv41-b300-4x-ced.env`) is unchanged.

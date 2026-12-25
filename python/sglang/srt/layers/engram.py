@@ -16,6 +16,7 @@ import mmap
 import os
 import re
 import time
+from pathlib import Path
 from typing import Optional
 
 import msgspec
@@ -66,10 +67,11 @@ from sglang.srt.layers.dp_attention import (
     world_dp_gather_enabled,
 )
 from sglang.srt.layers.engram_cp2 import (
-    Cp2PeerTable,
-    cp2_host_add_layer,
+    Cp2Table,
+    cp2_finish_layer,
     cp2_host_shard,
     cp2_read_shards,
+    cp2_table_dir,
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -1084,16 +1086,18 @@ def _table_views(
     return weight, scale
 
 
-def _engram_table_is_mxfp4(config) -> bool:
-    """Whether the checkpoint stores the Engram tables as packed MXFP4, declared by
-    quantization_config.engram_embed_quant; absent means the fp8 table."""
+def _engram_table_quant(config) -> str:
+    """How the checkpoint stores the Engram tables, declared by
+    quantization_config.engram_embed_quant: "fp8" (also when absent), "mxfp4" (packed
+    E2M1), or "cp2" (2-bit trellis codes in cp2_* files beside the weights, see
+    engram_cp2.py)."""
     quant_config = _quant_config_to_dict(getattr(config, "quantization_config", None))
     quant = (quant_config or {}).get("engram_embed_quant", "fp8")
-    if quant not in ("fp8", "mxfp4"):
+    if quant not in ("fp8", "mxfp4", "cp2"):
         raise ValueError(
-            f"unsupported engram_embed_quant {quant!r}; expected 'fp8' or 'mxfp4'"
+            f"unsupported engram_embed_quant {quant!r}; expected 'fp8', 'mxfp4' or 'cp2'"
         )
-    return quant == "mxfp4"
+    return quant
 
 
 class EngramEmbedding(nn.Module):
@@ -1116,6 +1120,7 @@ class EngramEmbedding(nn.Module):
         column_bounds: tuple[int, ...],
         *,
         mxfp4: bool = False,
+        cp2_checkpoint: bool = False,
         num_engram_layers: int = 1,
     ):
         super().__init__()
@@ -1136,23 +1141,35 @@ class EngramEmbedding(nn.Module):
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
         self.staged_table = None
-        self.cp2_reader: Optional[Cp2PeerTable] = None
-        if cp2_host_shard() is not None and self.tp_size != 1:
+        self.cp2_table: Optional[Cp2Table] = None
+        self.cp2_dir: Optional[Path] = None
+        host = cp2_host_shard()
+        if host is not None and self.tp_size != 1:
             raise ValueError("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD needs --tp-size 1")
-        if cp2_host_shard() is not None and cp2_read_shards() > 0:
-            # A host only serves once all its layers load; reading first deadlocks.
+        if host is not None and cp2_read_shards() > 0:
+            # A host reads the other hosts itself (CP2 checkpoint) or not at all.
             raise ValueError(
                 "Set SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD or "
                 "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS on a worker, not both"
             )
-        if cp2_read_shards() > 0:
+        if cp2_checkpoint or host is not None or cp2_read_shards() > 0:
+            self.cp2_dir = cp2_table_dir(
+                get_model().model_path if cp2_checkpoint else None
+            )
+        if cp2_checkpoint or cp2_read_shards() > 0:
             if envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.get():
                 raise ValueError(
-                    "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS reads the CP2 hosts' tables; "
+                    "This worker looks its Engram rows up in CP2 tables; "
                     "unset SGLANG_DSV41_ENGRAM_CPU_STAGING"
                 )
             # No weight / scale parameters: the loader skips this layer's own table.
-            self.cp2_reader = Cp2PeerTable(layer_id, num_embeddings, dim)
+            self.cp2_table = Cp2Table(
+                layer_id,
+                num_embeddings,
+                dim,
+                directory=self.cp2_dir,
+                num_shards=host[1] if host is not None else cp2_read_shards(),
+            )
             self.lookup = None
             self._cols_per_rank = None
             return
@@ -1256,11 +1273,15 @@ class EngramEmbedding(nn.Module):
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
         it after loading."""
-        if self.cp2_reader is not None:
-            self.cp2_reader.connect(label)
-        if cp2_host_shard() is not None:
-            cp2_host_add_layer(
-                self.layer_id, self.num_embeddings, self.dim, self.num_engram_layers
+        if self.cp2_table is not None or cp2_host_shard() is not None:
+            cp2_finish_layer(
+                table=self.cp2_table,
+                layer_id=self.layer_id,
+                num_rows=self.num_embeddings,
+                dim=self.dim,
+                expected_layers=self.num_engram_layers,
+                directory=self.cp2_dir,
+                label=label,
             )
         if self.peer is not None:
             self.peer.connect(self.row_start, label)
@@ -1274,10 +1295,10 @@ class EngramEmbedding(nn.Module):
         *,
         cp_all_tokens: bool = False,
     ) -> torch.Tensor:
-        if self.cp2_reader is not None:
-            assert self.cp2_reader.ready, "CP2 host shards are mapped in finish_load"
+        if self.cp2_table is not None:
+            assert self.cp2_table.ready, "CP2 tables are mapped in finish_load"
             # Every row is mapped here, as with peer shards: no collective.
-            return self.cp2_reader.lookup(indices)
+            return self.cp2_table.lookup(indices)
         if self.staged_table is not None:
             return self.staged_table.lookup(indices)
         if self.peer is not None:
@@ -1594,7 +1615,8 @@ class Engram(nn.Module):
             layout.head_dim,
             layer_id,
             column_bounds=layout.column_bounds(self.layer_hash_index),
-            mxfp4=_engram_table_is_mxfp4(config),
+            mxfp4=_engram_table_quant(config) == "mxfp4",
+            cp2_checkpoint=_engram_table_quant(config) == "cp2",
             num_engram_layers=len(layout.layer_ids),
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads

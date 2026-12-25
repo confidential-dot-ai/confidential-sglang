@@ -1,5 +1,6 @@
-"""DeepSeek-V4.1 Engram table formats: fp8 rows, or the mxfp4 rows of
-nvidia/DeepSeek-V4.1-Flash-NVFP4 (packed e2m1, one e8m0 scale per 32 values)."""
+"""DeepSeek-V4.1 Engram table formats: fp8 rows, the mxfp4 rows of
+nvidia/DeepSeek-V4.1-Flash-NVFP4 (packed e2m1, one e8m0 scale per 32 values), or 2-bit
+CP trellis codes (engram_cp2.py)."""
 
 import unittest
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.embeddings.engram_gather import unpack_mxfp4_rows
-from sglang.srt.layers.engram import _engram_table_is_mxfp4
+from sglang.srt.layers.engram import _engram_table_quant
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -22,8 +23,8 @@ def _config(**quant):
 
 class TestEngramTableFormat(unittest.TestCase):
     def test_format_comes_from_the_checkpoint_quantization_config(self):
-        self.assertFalse(_engram_table_is_mxfp4(SimpleNamespace()))
-        self.assertFalse(_engram_table_is_mxfp4(_config()))
+        self.assertEqual(_engram_table_quant(SimpleNamespace()), "fp8")
+        self.assertEqual(_engram_table_quant(_config()), "fp8")
         # The keys as nvidia/DeepSeek-V4.1-Flash-NVFP4 writes them in config.json.
         nvfp4 = _config(
             engram_embed_quant="mxfp4",
@@ -31,9 +32,10 @@ class TestEngramTableFormat(unittest.TestCase):
             engram_embed_scale_dtype="ue8m0",
             engram_embed_layers=[1, 14],
         )
-        self.assertTrue(_engram_table_is_mxfp4(nvfp4))
+        self.assertEqual(_engram_table_quant(nvfp4), "mxfp4")
+        self.assertEqual(_engram_table_quant(_config(engram_embed_quant="cp2")), "cp2")
         with self.assertRaisesRegex(ValueError, "unsupported engram_embed_quant"):
-            _engram_table_is_mxfp4(_config(engram_embed_quant="nvfp4"))
+            _engram_table_quant(_config(engram_embed_quant="nvfp4"))
 
     def test_mxfp4_rows_decode_low_nibble_first_with_e8m0_scales(self):
         # Byte k holds code 2k in its low nibble and code 2k + 1 in its high one,

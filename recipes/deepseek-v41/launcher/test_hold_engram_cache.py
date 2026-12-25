@@ -59,6 +59,18 @@ class TestHoldEngramCache(unittest.TestCase):
         self.assertEqual(locked_kib(status), 0)
         self.assertNotIn("c.safetensors", out)  # only Engram shards
 
+    def test_cp2_checkpoint_marks_ready_without_holding_anything(self):
+        """The chart gates the pair on this holder; a CP2 checkpoint has no host-side
+        tables, so it must become ready instead of failing on a missing fp8 table."""
+        (self.model / "model.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": {"model.layers.0.mlp.weight": "c.safetensors"}}))
+        (self.model / "config.json").write_text(json.dumps(
+            {"quantization_config": {"engram_embed_quant": "cp2"}}))
+        ready, out, status, proc = run(self.model)
+        self.assertEqual(ready.strip(), str(proc.pid))
+        self.assertIn("READY: mode=none", out)
+        self.assertEqual(locked_kib(status), 0)
+
     @unittest.skipIf(os.geteuid() == 0, "root has CAP_IPC_LOCK: mlock is never refused")
     def test_auto_falls_back_when_mlock_is_refused(self):
         # 64 KiB: the first 3 MiB shard cannot be locked, as under C8s.
