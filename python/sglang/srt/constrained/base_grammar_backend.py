@@ -23,6 +23,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
@@ -233,7 +234,11 @@ class BaseGrammarBackend:
     NOMINAL_GRAMMAR_BYTES = 1 << 20
 
     def __init__(self, cache_limit_bytes: Optional[int] = None):
-        self.executor = ThreadPoolExecutor()
+        self.executor = ThreadPoolExecutor(
+            max_workers=envs.SGLANG_GRAMMAR_COMPILE_WORKERS.get(),
+            thread_name_prefix="grammar-compile",
+        )
+        self.max_spec_bytes = envs.SGLANG_GRAMMAR_MAX_SPEC_BYTES.get()
         if cache_limit_bytes is None:
             cache_limit_bytes = self.DEFAULT_CACHE_LIMIT_BYTES
         # <= 0 disables the bound.
@@ -347,8 +352,31 @@ class BaseGrammarBackend:
             copied_value = value.copy()
             copied_value.maybe_init_reasoning(require_reasoning)
             return copied_value, True
-        value = self.executor.submit(self._init_value_dispatch, key, require_reasoning)
+        # A string has at least as many UTF-8 bytes as characters, so the O(1)
+        # length rejects most oversized specs without copying them to bytes.
+        if 0 < self.max_spec_bytes and (
+            len(key[1]) > self.max_spec_bytes
+            or len(key[1].encode("utf-8", "replace")) > self.max_spec_bytes
+        ):
+            return (
+                InvalidGrammarObject(
+                    f"{key[0]} spec is over the {self.max_spec_bytes}-byte limit"
+                ),
+                True,
+            )
+        value = self.executor.submit(self._compile, key, require_reasoning)
         return value, False
+
+    def _compile(
+        self, key: Tuple[str, str], require_reasoning: bool
+    ) -> Optional[BaseGrammarObject]:
+        grammar = self._init_value_dispatch(key, require_reasoning)
+        if grammar is not None:
+            # Size it here so the scheduler thread does not when it caches the
+            # grammar: xgrammar walks the compiled token tables, which takes
+            # milliseconds for a large tool set.
+            grammar.memory_size_bytes()
+        return grammar
 
     @staticmethod
     def key_bytes(key: Tuple[str, str]) -> int:
