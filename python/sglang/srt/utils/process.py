@@ -315,3 +315,4 @@ def _stop_children_then_exit(signum, _frame) -> None:
     finally:
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
+        os._exit(128 + signum)  # The kernel spares PID 1 the default action.

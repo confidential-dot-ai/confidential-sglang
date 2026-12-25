@@ -10,6 +10,8 @@ import signal
 import subprocess
 import sys
 
+import pytest
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
@@ -58,11 +60,23 @@ if __name__ == "__main__":
 """
 
 
-def test_a_starting_server_outlives_its_schedulers_gpu_work(tmp_path):
+# In a container without a supervisor the server is PID 1, which survives its own
+# SIGTERM. A new PID namespace makes it that.
+_AS_PID_1 = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc"]
+
+
+@pytest.mark.parametrize(
+    "prefix, exit_status", [([], -signal.SIGTERM), (_AS_PID_1, 128 + signal.SIGTERM)]
+)
+def test_a_starting_server_outlives_its_schedulers_gpu_work(
+    tmp_path, prefix, exit_status
+):
+    if prefix and subprocess.run([*prefix, "true"], capture_output=True).returncode:
+        pytest.skip("can't make a PID namespace here")
     script = tmp_path / "server.py"
     script.write_text(_STARTING_SERVER)
     server = subprocess.Popen(
-        [sys.executable, str(script), str(tmp_path)],
+        [*prefix, sys.executable, str(script), str(tmp_path)],
         stdout=subprocess.PIPE,
         text=True,
         start_new_session=True,
@@ -70,7 +84,7 @@ def test_a_starting_server_outlives_its_schedulers_gpu_work(tmp_path):
     try:
         assert server.stdout.readline().strip() == "starting"
         os.killpg(server.pid, signal.SIGTERM)
-        assert server.wait(timeout=30) == -signal.SIGTERM
+        assert server.wait(timeout=30) == exit_status
         assert (tmp_path / "released").exists()
     finally:
         try:
