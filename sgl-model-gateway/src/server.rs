@@ -30,7 +30,7 @@ use crate::{
     core::{
         job_queue::{JobQueue, JobQueueConfig},
         steps::{TokenizerConfigRequest, WorkflowEngines},
-        worker::WorkerType,
+        worker::{Worker, WorkerType},
         worker_manager::WorkerManager,
         Job,
     },
@@ -100,29 +100,28 @@ async fn liveness() -> Response {
     (StatusCode::OK, "OK").into_response()
 }
 
+/// Whether the healthy workers can answer a request. In prefill/decode mode that
+/// takes a prefill and a decode.
+fn can_serve(state: &AppState, healthy_workers: &[&Arc<dyn Worker>]) -> bool {
+    match &state.context.router_config.mode {
+        RoutingMode::PrefillDecode { .. } if !state.context.router_config.enable_igw => {
+            let has_prefill = healthy_workers
+                .iter()
+                .any(|w| matches!(w.worker_type(), WorkerType::Prefill { .. }));
+            let has_decode = healthy_workers
+                .iter()
+                .any(|w| matches!(w.worker_type(), WorkerType::Decode));
+            has_prefill && has_decode
+        }
+        _ => !healthy_workers.is_empty(),
+    }
+}
+
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     let workers = state.context.worker_registry.get_all();
     let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
 
-    let is_ready = if state.context.router_config.enable_igw {
-        !healthy_workers.is_empty()
-    } else {
-        match &state.context.router_config.mode {
-            RoutingMode::PrefillDecode { .. } => {
-                let has_prefill = healthy_workers
-                    .iter()
-                    .any(|w| matches!(w.worker_type(), WorkerType::Prefill { .. }));
-                let has_decode = healthy_workers
-                    .iter()
-                    .any(|w| matches!(w.worker_type(), WorkerType::Decode));
-                has_prefill && has_decode
-            }
-            RoutingMode::Regular { .. } => !healthy_workers.is_empty(),
-            RoutingMode::OpenAI { .. } => !healthy_workers.is_empty(),
-        }
-    };
-
-    if is_ready {
+    if can_serve(&state, &healthy_workers) {
         (
             StatusCode::OK,
             Json(json!({
@@ -149,6 +148,15 @@ async fn health(_state: State<Arc<AppState>>) -> Response {
 }
 
 async fn health_generate(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let workers = state.context.worker_registry.get_all();
+    let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
+    if !can_serve(&state, &healthy_workers) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "insufficient healthy workers",
+        )
+            .into_response();
+    }
     state.router.health_generate(req).await
 }
 

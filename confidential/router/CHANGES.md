@@ -69,6 +69,14 @@ succeeds. A worker added by discovery or by the API keeps the limit, also when
 the configuration names it too, because it can be gone for good.
 Test: `tests/routing/late_worker_test.rs`.
 
+## `/health_generate` of a PD router needs a prefill and a decode
+
+Upstream's router manager answers 200 once any worker is healthy. A router in
+front of several PD routers checks them with this endpoint, so it counted a pair
+with only a prefill up as healthy and sent it requests, which all failed. It now
+answers 503 until a prefill and a decode are healthy, as `/readiness` does.
+Test: `tests/routing/half_started_pair_test.rs`.
+
 ## Launcher: router memory gauges
 
 `private_router.py` serves the router's metrics endpoint itself and adds
