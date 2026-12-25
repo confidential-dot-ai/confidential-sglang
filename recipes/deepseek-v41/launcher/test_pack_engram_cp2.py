@@ -75,14 +75,18 @@ def write_base(base: Path) -> None:
     (base / "encoding" / "encoding_dsv4.py").write_text("# chat encoding")
 
 
-def write_cp2(cp2: Path, rows: int = ROWS) -> None:
+def write_cp2(cp2: Path, rows: int = ROWS, fill: bytes = b"\4") -> None:
     shards = [
         {"file": "engram-cp2-L1-00-of-02.safetensors", "row_start": 0, "row_end": 4},
         {"file": "engram-cp2-L1-01-of-02.safetensors", "row_start": 4, "row_end": rows},
     ]
     for s in shards:
-        (cp2 / s["file"]).write_bytes(b"codes")
-    (cp2 / "cp2_tlut.safetensors").write_bytes(b"tlut")
+        n = s["row_end"] - s["row_start"]
+        write_safetensors(cp2 / s["file"], {
+            "layers.1.engram.embed.cp2_codes": ("U16", [n, DIM // 8], fill * (n * DIM // 4)),
+            "layers.1.engram.embed.cp2_scale": ("BF16", [n], fill * (n * 2)),
+        })
+    write_safetensors(cp2 / "cp2_tlut.safetensors", {"cp2_tlut": ("F32", [512, 2], fill * 4096)})
     (cp2 / "cp2_stats.json").write_text("{}")
     (cp2 / "README.md").write_text("cp2 card")
     (cp2 / "cp2_index.json").write_text(json.dumps({
@@ -132,6 +136,61 @@ class TestPackEngramCp2(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "the checkpoint's table"):
             pack_engram_cp2.pack(self.base, self.cp2, self.out)
         self.assertFalse(self.out.exists())
+
+    def test_an_output_that_would_overwrite_an_input_is_refused(self):
+        """--out equal to --base would strip the base's only copy of its fp8 tables."""
+        write_cp2(self.cp2)
+        for out in (self.base, self.base / "sub", self.cp2, self.base / ".." / "base"):
+            with self.subTest(out=out), self.assertRaisesRegex(ValueError, "new directory"):
+                pack_engram_cp2.pack(self.base, self.cp2, out)
+        _, tensors = read_safetensors(self.base / "model-2.safetensors")
+        self.assertEqual(tensors["layers.1.engram.embed.weight"], b"\2" * ROWS * DIM)
+        self.assertFalse((self.base / "sub").exists())
+
+    def test_packing_again_takes_the_new_tables_and_leaves_the_base_alone(self):
+        """Regenerated tables have the same size, and --out may hold hard links to the
+        base's own config, which must not be written through."""
+        write_cp2(self.cp2)
+        self.out.mkdir()
+        os.link(self.base / "config.json", self.out / "config.json")
+        pack_engram_cp2.pack(self.base, self.cp2, self.out)
+        self.assertNotIn("engram_embed_quant", (self.base / "config.json").read_text())
+        new = self.cp2.with_name("cp2-new")
+        new.mkdir()
+        write_cp2(new, fill=b"\5")
+        pack_engram_cp2.pack(self.base, new, self.out)
+        for name in ("cp2_tlut.safetensors", "engram-cp2-L1-00-of-02.safetensors"):
+            self.assertEqual((self.out / name).read_bytes(), (new / name).read_bytes(), name)
+
+    def test_bad_cp2_file_lists_are_refused_before_anything_is_written(self):
+        first = "engram-cp2-L1-00-of-02.safetensors"
+
+        def rename(name):
+            index = json.loads((self.cp2 / "cp2_index.json").read_text())
+            index["layers"]["1"]["shards"][0]["file"] = name
+            (self.cp2 / "cp2_index.json").write_text(json.dumps(index))
+
+        def clash():
+            os.link(self.cp2 / first, self.cp2 / "model-1.safetensors")
+            rename("model-1.safetensors")
+
+        cases = (
+            (lambda: rename("encoding/../../escape.safetensors"), "file name"),
+            (lambda: rename("tokenizer.json"), "file name"),
+            (clash, "replace base files"),
+            (lambda: (self.cp2 / first).unlink(), "has no"),
+            (lambda: (self.cp2 / "cp2_tlut.safetensors").unlink(), "has no"),
+            (lambda: os.truncate(self.cp2 / first, 50), "truncated"),
+            (lambda: os.truncate(self.cp2 / first, (self.cp2 / first).stat().st_size - 1), "truncated"),
+        )
+        for breakage, reason in cases:
+            for old in self.cp2.iterdir():
+                old.unlink()
+            write_cp2(self.cp2)
+            breakage()
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                pack_engram_cp2.pack(self.base, self.cp2, self.out)
+            self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

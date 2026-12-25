@@ -794,8 +794,10 @@ name; the DSV4.1 launcher watches its marker path):
 - `recipes/deepseek-v41/launcher/pack_engram_cp2.py` (new) builds one from a base
   checkpoint and a CP2 table directory: base files hard-linked, the Engram shards
   rewritten without the two tables (bytes copied, not decoded), index and config
-  derived, the CP2 files added; tables whose layers or shapes differ from the
-  checkpoint's are refused.
+  derived, the CP2 files added. Refused before anything is written: tables whose
+  layers or shapes differ from the checkpoint's, a missing or truncated CP2 file, a
+  shard name that is a path or a base file's, and an `--out` in `--base` or equal to
+  `--cp2`. Packing again replaces every file that is not already the source's.
 - `python/sglang/srt/layers/engram.py`, `engram_cp2.py`: on a CP2 checkpoint the
   Engram layer owns no fp8 parameters and looks every row up in CP2, from the model
   directory (`SGLANG_DSV41_ENGRAM_CP2_DIR` still overrides). A host
@@ -809,11 +811,15 @@ name; the DSV4.1 launcher watches its marker path):
   `HOST_SHARD=i/num_prefill`, decode `READ_SHARDS=num_prefill`, CPU staging and
   the host table off; it overrides the layout build's `--cpu-engram-staging` /
   `--resident-engram-pid` and needs TP1 prefills. Preflight fails when the flag and
-  the checkpoint's `engram_embed_quant` disagree, counts no Engram host RAM, and
-  skips the host mapping probe. `hold_engram_cache.py` marks ready at once
+  the checkpoint's `engram_embed_quant` disagree, counts no Engram host RAM,
+  skips the host mapping probe, and checks every CP2 file (`pack_engram_cp2.check_cp2_dir`).
+  The `--memory-profile` prefill estimate counts the hosted shard (23.6 GiB with two
+  prefills), so `--max-total-tokens auto` gives a smaller pool; the `-1214-cp2` plan pins
+  the 1214 plan's 43450368 tokens, which left 32 GiB free per prefill GPU under load. `hold_engram_cache.py` marks ready at once
   (`mode=none`) on a CP2 checkpoint instead of failing on a missing fp8 table.
   The prefills map each other's shards while loading, so such a pair must start its
-  workers together (sglang-pair `parallelStart: true`, the chart default); one by
+  workers together: sglang-pair needs `parallelStart: true`, which it defaults to false
+  and confidential-inference's chart sets (`inference.pair.parallelStart`). One by
   one, the first prefill waits for the second until the startup timeout (4x B300,
   2026-12-21 and 2026-12-23). With more than one prefill the flag turns on
   `--parallel-load`, which otherwise needs CPU staging.
@@ -840,7 +846,9 @@ name; the DSV4.1 launcher watches its marker path):
   `test_hold_engram_cache.py`, `test_pack_engram_cp2.py`, `test_build_layouts.py`.
   On GPU, decode reading CP2 with fp8 prefills (2026-12-16, 4x B300: GPQA Diamond
   91.41% vs 91.67%). The plan as baked by the launcher, with the workers started
-  together, booted and ran the numbers above (2026-12-23); release image not booted.
+  together, booted and ran the numbers above (2026-12-23). Again on engine
+  images-2f18f91b70fd plus these files (2026-12-24): functional 168/168, needles 64/64,
+  128 sessions 11.7K output tok/s, TTFT p50/p99 0.56/1.87 s. Release image not booted.
 
 ## 1214 plans: prefill graphs for short prompts, decode polling every step (2026-12-23)
 

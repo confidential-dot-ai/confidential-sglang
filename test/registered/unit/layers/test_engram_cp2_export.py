@@ -181,6 +181,59 @@ class TestEngramCp2Checkpoint(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uncovered"):
             table._bind("layer 1", [own])
 
+    def _table(self, num_shards):
+        table = Cp2Table.__new__(Cp2Table)
+        table.layer_id, table.num_rows, table.dim = 1, 10, 256
+        table.num_shards, table.directory, table._entry = num_shards, Path("/t"), {}
+        table.tlut, table.starts, table._local = torch.zeros(512, 2), None, None
+        return table
+
+    def test_a_worker_with_no_hosts_looks_up_in_its_own_copy(self):
+        """num_shards 0: the whole table, codes then scales, is loaded here and bound."""
+        table, loaded = self._table(num_shards=0), []
+        with patch.object(
+            engram_cp2, "_load_device_rows", side_effect=lambda *a: loaded.append(a)
+        ):
+            table.load("layer 1")
+        ((raw, directory, _, start, end, dim),) = loaded
+        self.assertEqual((directory, start, end, dim), (Path("/t"), 0, 10, 256))
+        self.assertEqual(raw.numel(), 10 * (256 // 4 + 2))
+        self.assertEqual(table.starts.tolist(), [0])
+        self.assertEqual(table.code_bias.tolist(), [raw.data_ptr()])
+        self.assertEqual(table.scale_bias.tolist(), [raw.data_ptr() + 10 * 64])
+
+    def test_a_host_reads_its_own_shard_in_place_and_only_the_peers_sockets(self):
+        """Waiting on its own socket would work but map its shard twice."""
+        table, asked, peer_base = self._table(num_shards=2), [], 1 << 41
+
+        def recv_header(k, timeout_s):
+            asked.append(k)
+            info = Cp2ShardInfo(layer_id=1, row_start=0, rows=5, size=5 * 66)
+            header = engram_cp2._Cp2Header(
+                format=engram_cp2.CP2_FORMAT,
+                shard=k,
+                num_shards=2,
+                dim=256,
+                layers=[info],
+            )
+            return header, [os.open(os.devnull, os.O_RDONLY)]
+
+        own = SimpleNamespace(row_start=5, rows=5, base=1 << 40)
+        with (
+            patch.object(engram_cp2, "_reader", None),
+            patch.object(engram_cp2, "cp2_host_shard", return_value=(1, 2)),
+            patch.object(engram_cp2, "_recv_header", side_effect=recv_header),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.import_and_map_alloc",
+                return_value=peer_base,
+            ),
+        ):
+            table.connect("layer 1", own=own)
+        self.assertEqual(asked, [0])
+        self.assertEqual(table.starts.tolist(), [0, 5])
+        self.assertEqual(table.code_bias.tolist(), [peer_base, own.base - 5 * 64])
+
     def test_a_cp2_checkpoint_never_builds_fp8_tables(self):
         """Without fp8 tables in the checkpoint, every role must look up in CP2 and own
         no weight/scale parameters (the loader would expect fp8 tensors for them)."""

@@ -62,19 +62,40 @@ def check_cp2(config: dict, cp2_index: dict) -> None:
 
 
 def cp2_files(cp2_index: dict, cp2_dir: Path) -> list[str]:
-    names = list(CP2_REQUIRED)
-    names += sorted(
+    """The files of a CP2 table directory; every required one must be there."""
+    shards = sorted(
         {s["file"] for e in cp2_index["layers"].values() for s in e["shards"]}
     )
-    names += [n for n in CP2_OPTIONAL if (cp2_dir / n).is_file()]
-    return names
+    for name in shards:
+        if Path(name).name != name or not name.endswith(".safetensors"):
+            raise ValueError(f"cp2_index.json: shard {name!r} is not a .safetensors file name")
+    for name in (*CP2_REQUIRED, *shards):
+        if not (cp2_dir / name).is_file():
+            raise ValueError(f"{cp2_dir} has no {name}")
+    return [*CP2_REQUIRED, *shards, *(n for n in CP2_OPTIONAL if (cp2_dir / n).is_file())]
+
+
+def check_cp2_dir(config: dict, cp2_dir: Path) -> dict:
+    """Check a CP2 table directory against a checkpoint's config, headers only."""
+    cp2_index = json.loads((cp2_dir / "cp2_index.json").read_text())
+    check_cp2(config, cp2_index)
+    for name in cp2_files(cp2_index, cp2_dir):
+        if name.endswith(".safetensors"):
+            try:
+                header, start = read_header(cp2_dir / name)
+            except ValueError as exc:
+                raise ValueError(f"{cp2_dir / name} is truncated or not safetensors") from exc
+            end = max(v["data_offsets"][1] for k, v in header.items() if k != "__metadata__")
+            if (cp2_dir / name).stat().st_size != start + end:
+                raise ValueError(f"{cp2_dir / name} is truncated")
+    return cp2_index
 
 
 def place(src, dst) -> None:
-    """Hard link src to dst when possible, else copy it."""
+    """Hard link src to dst when possible, else copy it; replaces any other dst."""
     src, dst = Path(src), Path(dst)
     if dst.exists():
-        if dst.stat().st_size == src.stat().st_size:
+        if os.path.samefile(src, dst):
             return
         dst.unlink()
     try:
@@ -131,11 +152,23 @@ def rewrite_shard(src: Path, dst: Path) -> None:
     tmp.replace(dst)
 
 
+def write_json(path: Path, value: dict) -> None:
+    # Replaced, not rewritten in place: an existing file may be a hard link to the base's.
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2) + "\n")
+    tmp.replace(path)
+
+
 def pack(base: Path, cp2_dir: Path, out: Path) -> dict:
+    target = out.resolve()
+    if target.is_relative_to(base.resolve()) or target == cp2_dir.resolve():
+        raise ValueError(f"--out {out} must be outside --base and not --cp2: choose a new directory")
     config = json.loads((base / CONFIG).read_text())
     index = json.loads((base / INDEX).read_text())
-    cp2_index = json.loads((cp2_dir / "cp2_index.json").read_text())
-    check_cp2(config, cp2_index)
+    cp2_names = cp2_files(check_cp2_dir(config, cp2_dir), cp2_dir)
+    clash = sorted({p.name for p in base.iterdir()} & set(cp2_names))
+    if clash:
+        raise ValueError(f"The CP2 tables would replace base files: {clash}")
     weight_map = index["weight_map"]
     tables = sorted(k for k in weight_map if is_table(k))
     if not tables:
@@ -152,21 +185,17 @@ def pack(base: Path, cp2_dir: Path, out: Path) -> dict:
     for name in rewritten:
         dropped += table_bytes(base / name)
         rewrite_shard(base / name, out / name)
-    for name in cp2_files(cp2_index, cp2_dir):
+    for name in cp2_names:
         place(cp2_dir / name, out / name)
 
     new_map = {k: v for k, v in weight_map.items() if not is_table(k)}
     metadata = dict(index.get("metadata", {}))
     if "total_size" in metadata:
         metadata["total_size"] = metadata["total_size"] - dropped
-    (out / INDEX).write_text(
-        json.dumps({**index, "metadata": metadata, "weight_map": new_map}, indent=2) + "\n"
-    )
+    write_json(out / INDEX, {**index, "metadata": metadata, "weight_map": new_map})
     quant = dict(config.get("quantization_config") or {})
     quant["engram_embed_quant"] = "cp2"
-    (out / CONFIG).write_text(
-        json.dumps({**config, "quantization_config": quant}, indent=2) + "\n"
-    )
+    write_json(out / CONFIG, {**config, "quantization_config": quant})
     return dict(rewritten=rewritten, dropped_tensors=tables, dropped_bytes=dropped)
 
 

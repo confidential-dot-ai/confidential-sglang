@@ -301,6 +301,58 @@ class TestLaunch(unittest.TestCase):
             launch.validate(args)
             self.assertIs(args.parallel_load, parallel, num_prefill)
 
+    def test_engram_cp2_shard_counts_in_the_prefill_budget(self):
+        """The hosted shard leaves the KV pool less room; decode only maps it."""
+        flags = (
+            "--memory-profile", "B300", "--ced-split", "--num-prefill", "2", "--prefill-tp", "1",
+            "--max-total-tokens", "auto", "--cpu-engram-staging", "--split-cuda-graphs",
+        )
+        fp8 = self.args(*flags)
+        base = launch.pool_estimate(fp8, "prefill", 1)
+        for extra in (("--engram-cp2",), ("--engram-cp2-dir", "/cp2")):
+            args = self.args(*flags, *extra)
+            pool = launch.pool_estimate(args, "prefill", 1)
+            lost = (base["max_pool_tokens"] - pool["max_pool_tokens"]) * pool["kv_bytes_per_token"]
+            self.assertAlmostEqual(lost / launch.GIB, launch.ENGRAM_CP2_GIB / 2, delta=0.2)
+            self.assertEqual(
+                launch.pool_estimate(args, "decode", 2), launch.pool_estimate(fp8, "decode", 2)
+            )
+
+    def test_engram_cp2_auto_hicache_does_not_read_the_checkpoint(self):
+        """CP2 tables take no host RAM, so a layout build needs no local --model."""
+        args = self.args(
+            "--engram-cp2", "--ced-split", "--prefill-tp", "1", "--num-prefill", "2",
+            "--prefill-hicache-ratio", "auto", "--host-available-gib", "1000",
+        )
+        launch.validate(args)
+        launch.resolve_hicache_ratio(args)
+        self.assertEqual(args.prefill_hicache_auto["engram_gib"], 0)
+
+    def test_engram_cp2_dir_is_absolute_for_the_workers(self):
+        args = launch.parser().parse_args(["--model", "ckpt", "--engram-cp2-dir", "cp2"])
+        self.assertEqual(
+            launch.cp2_dir_env(args, "prefill", 0)["SGLANG_DSV41_ENGRAM_CP2_DIR"],
+            str(Path.cwd() / "ckpt" / "cp2"),
+        )
+
+    def test_missing_cp2_tables_fail_before_a_worker_starts(self):
+        """The weight index does not list the CP2 files, so nothing else checks them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "config.json").write_text(json.dumps(dict(
+                engram_layer_ids=[1], engram_num_embeddings=[8], engram_head_dim=256)))
+            (model / "cp2_index.json").write_text(json.dumps(dict(
+                format="cp2-hyb-L16-K2-V2-Q9-tailbiting",
+                layers={"1": dict(rows=8, dim=256, shards=[
+                    dict(file="s0.safetensors", row_start=0, row_end=8)])})))
+            args = launch.parser().parse_args(["--model", tmp, "--engram-cp2"])
+            for name in ("cp2_tlut.safetensors", "s0.safetensors"):
+                with self.assertRaisesRegex(ValueError, f"has no {name}"):
+                    launch.check_cp2_tables(args)
+                header = json.dumps({"t": dict(dtype="U8", shape=[4], data_offsets=[0, 4])}).encode()
+                (model / name).write_bytes(len(header).to_bytes(8, "little") + header + b"data")
+            self.assertEqual(launch.check_cp2_tables(args)["files"], 3)
+
     def test_engram_cp2_dir_keeps_fp8_prefills_and_decode_reads_cp2(self):
         """With an fp8 checkpoint, prefills keep fp8 lookups and staging and host a
         CP2 shard each; decode reads only CP2, so its staging must be off."""

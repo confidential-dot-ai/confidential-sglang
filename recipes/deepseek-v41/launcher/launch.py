@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -74,6 +75,9 @@ CED_TP1_ENCODER = dict(
     kv_bytes=sum(s["kv_bytes"] for s in CED_PP2_STAGES),
     ring_share=sum(s["ring_share"] for s in CED_PP2_STAGES),
 )
+# The 1017/1214 Engram tables at 2 bits: 768,022,850 rows of 66 bytes. Each CP2
+# prefill keeps 1/--num-prefill of them in its GPU memory.
+ENGRAM_CP2_GIB = 768022850 * 66 / GIB
 
 
 def ced_tp1_prefill(args):
@@ -688,12 +692,16 @@ def pool_estimate(args, role, tp, tokens=None):
             estimated="per-stage weights, KV bytes, graphs and SWA share",
         )
     if role == "prefill" and ced_tp1_prefill(args):
+        # validate() allows CP2 tables only with these TP1 prefills.
+        hosts_cp2 = args.engram_cp2 or args.engram_cp2_dir
+        cp2_gib = ENGRAM_CP2_GIB / args.num_prefill if hosts_cp2 else 0.0
         return dict(
             layers=CED_TP1_ENCODER["layers"],
+            **(dict(engram_cp2_gib=round(cp2_gib, 2)) if hosts_cp2 else {}),
             **rank_budget(
                 args,
                 role,
-                weights=CED_TP1_ENCODER["weights_gib"],
+                weights=CED_TP1_ENCODER["weights_gib"] + cp2_gib,
                 kv_bytes=CED_TP1_ENCODER["kv_bytes"],
                 ring_share=CED_TP1_ENCODER["ring_share"],
                 tokens=tokens,
@@ -766,7 +774,7 @@ def resolve_hicache_ratio(args):
     else:
         available = host_available_bytes()
     engram = 0
-    if not args.resident_engram_pid:
+    if not args.resident_engram_pid and not args.engram_cp2:
         try:
             budget = checkpoint_budget(args.model, (args.prefill_tp, args.decode_tp))
         except (OSError, ValueError) as exc:
@@ -1048,7 +1056,20 @@ SERVER_KEEP_ALIVE_S = 300
 
 def engram_cp2_dir(args):
     path = Path(args.engram_cp2_dir)
-    return path if path.is_absolute() else Path(args.model) / path
+    # Absolute: the workers do not start in the launcher's working directory.
+    return path if path.is_absolute() else Path(args.model).resolve() / path
+
+
+def check_cp2_tables(args):
+    """Every CP2 file is there and fits the checkpoint, before a worker loads weights."""
+    path = Path(__file__).with_name("pack_engram_cp2.py")
+    spec = importlib.util.spec_from_file_location("pack_engram_cp2", path)
+    packer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packer)
+    directory = engram_cp2_dir(args) if args.engram_cp2_dir else args.model
+    config = json.loads((args.model / "config.json").read_text())
+    index = packer.check_cp2_dir(config, directory)
+    return dict(directory=str(directory), files=len(packer.cp2_files(index, directory)))
 
 
 def cp2_dir_env(args, role, prefill_index):
@@ -1401,7 +1422,8 @@ def build_plan(args):
         revision=revision,
         status="unqualified",
         physical_gpus=gpus,
-        topology=topology + "; CPU Engram; DP=1 per worker",
+        topology=f"{topology}; {'CP2 Engram in prefill GPU memory' if args.engram_cp2 else 'CPU Engram'}; "
+        "DP=1 per worker",
         collectives=dict(
             custom_all_reduce=args.custom_all_reduce,
             flashinfer_allreduce_fusion="off",
@@ -1712,8 +1734,8 @@ def preflight(args, plan):
     if args.engram_cp2_dir and "checkpoint" in results:
         if results["checkpoint"]["engram_quant"] == "cp2":
             errors.append("checkpoint: --engram-cp2-dir needs fp8 tables in the checkpoint")
-        if not (engram_cp2_dir(args) / "cp2_index.json").is_file():
-            errors.append(f"engram-cp2-dir: no cp2_index.json in {engram_cp2_dir(args)}")
+    if args.engram_cp2 or args.engram_cp2_dir:
+        check("engram-cp2", lambda: check_cp2_tables(args))
     if args.engram_cp2 and "checkpoint" in results:
         budget = results["checkpoint"]
         budget["engram_bytes_pd_pair"] = 0

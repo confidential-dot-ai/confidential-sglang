@@ -195,3 +195,7 @@ def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
         assert worker["env"] == {**base_env, **no_fp8, **role}
         assert worker["command"] == base_worker["command"]
     assert base["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"] == "1"
+    assert "CPU Engram" in base["topology"] and "CPU Engram" not in plan["topology"]
+    # The hosted shard is in the prefill estimate, and the pinned pool still fits.
+    memory = plan["memory"]["per_rank"]["prefill"]
+    assert memory["engram_cp2_gib"] == 23.6 and memory["free_gib"] > 0
