@@ -23,6 +23,7 @@ import resource
 import shutil
 import signal
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -39,6 +40,7 @@ __all__ = [
     "delete_directory",
     "set_gpu_proc_affinity",
     "kill_itself_when_parent_died",
+    "stop_children_on_sigterm",
 ]
 
 
@@ -292,3 +294,25 @@ def kill_itself_when_parent_died():
         logger.warning(
             "kill_itself_when_parent_died is only supported on linux and macOS."
         )
+
+
+def stop_children_on_sigterm() -> None:
+    """Until something else handles SIGTERM, stop this process's children before
+    it ends this process, with the same exit status as the default action.
+
+    A server that is still starting has no SIGTERM handler of its own, so the
+    signal would end it at once. Its schedulers ask the kernel for SIGKILL when
+    their parent dies (kill_itself_when_parent_died), and that would cut off
+    their own exit while the GPU still works."""
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _stop_children_then_exit)
+
+
+def _stop_children_then_exit(signum, _frame) -> None:
+    signal.signal(signum, signal.SIG_IGN)  # A second one must not end the wait.
+    try:
+        kill_process_tree(os.getpid(), include_parent=False)
+    finally:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        os._exit(128 + signum)  # The kernel spares PID 1 the default action.
