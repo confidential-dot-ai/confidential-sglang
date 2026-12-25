@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 try:
     from aiohttp import web
@@ -256,6 +257,27 @@ class ProfileTest(unittest.TestCase):
     def test_unknown_profile_is_refused(self):
         with self.assertRaises(SystemExit):
             self.cs.parse_args(self.argv("--profile", "nope"))
+
+
+class LongOutputTest(unittest.TestCase):
+    """t_long_output: the model may end by itself, but not early (no server)."""
+
+    @unittest.skipIf(web is None, "needs aiohttp")  # func_tests imports aiohttp
+    def test_only_a_truncated_answer_fails(self):
+        sys.path.insert(0, HERE)
+        import func_tests
+
+        for finish, tokens, passes in (("length", 8192, True), ("stop", 5000, True), ("stop", 2048, True),
+                                       ("stop", 2047, False), ("length", 5000, False), ("abort", 5000, False)):
+            with self.subTest(finish=finish, tokens=tokens):
+                answer = {"usage": {"completion_tokens": tokens}, "choices": [{"finish_reason": finish}]}
+                with mock.patch.object(func_tests, "chat", mock.AsyncMock(return_value=(answer, 1.0))) as chat:
+                    if passes:
+                        self.assertEqual(asyncio.run(func_tests.t_long_output(None, {})), 1.0)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            asyncio.run(func_tests.t_long_output(None, {}))
+                self.assertNotIn("ignore_eos", chat.call_args.args[1])
 
 
 @unittest.skipIf(web is None, "needs aiohttp")

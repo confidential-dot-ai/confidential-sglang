@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -74,6 +75,9 @@ CED_TP1_ENCODER = dict(
     kv_bytes=sum(s["kv_bytes"] for s in CED_PP2_STAGES),
     ring_share=sum(s["ring_share"] for s in CED_PP2_STAGES),
 )
+# The 1017/1214 Engram tables at 2 bits: 768,022,850 rows of 66 bytes. Each CP2
+# prefill keeps 1/--num-prefill of them in its GPU memory.
+ENGRAM_CP2_GIB = 768022850 * 66 / GIB
 
 
 def ced_tp1_prefill(args):
@@ -521,6 +525,23 @@ def parser():
         help="Experimental eager CPU gather from shared checkpoint mappings",
     )
     p.add_argument(
+        "--engram-cp2",
+        action="store_true",
+        help="The checkpoint stores 2-bit CP Engram tables (engram_embed_quant "
+        "cp2): prefill i keeps row shard i of --num-prefill on its GPU and every "
+        "worker reads the tables over NVLink. Overrides --cpu-engram-staging and "
+        "--resident-engram-pid, which need fp8 tables; needs TP1 prefills. With "
+        "several prefills the workers start together (--parallel-load): each "
+        "prefill waits for the others' shards before it is ready",
+    )
+    p.add_argument(
+        "--engram-cp2-dir",
+        help="Directory with 2-bit CP Engram tables (cp2_index.json) for an fp8 "
+        "checkpoint, relative to --model unless absolute. Prefills keep their fp8 "
+        "lookups and staging and also host row shard i of --num-prefill on their GPU; "
+        "decode reads only the CP2 tables, over NVLink. Needs TP1 prefills",
+    )
+    p.add_argument(
         "--compact-host-memory",
         action="store_true",
         help="Before each worker starts, drop the page cache and compact host memory "
@@ -671,12 +692,16 @@ def pool_estimate(args, role, tp, tokens=None):
             estimated="per-stage weights, KV bytes, graphs and SWA share",
         )
     if role == "prefill" and ced_tp1_prefill(args):
+        # validate() allows CP2 tables only with these TP1 prefills.
+        hosts_cp2 = args.engram_cp2 or args.engram_cp2_dir
+        cp2_gib = ENGRAM_CP2_GIB / args.num_prefill if hosts_cp2 else 0.0
         return dict(
             layers=CED_TP1_ENCODER["layers"],
+            **(dict(engram_cp2_gib=round(cp2_gib, 2)) if hosts_cp2 else {}),
             **rank_budget(
                 args,
                 role,
-                weights=CED_TP1_ENCODER["weights_gib"],
+                weights=CED_TP1_ENCODER["weights_gib"] + cp2_gib,
                 kv_bytes=CED_TP1_ENCODER["kv_bytes"],
                 ring_share=CED_TP1_ENCODER["ring_share"],
                 tokens=tokens,
@@ -717,6 +742,9 @@ def hicache_host_bytes(args, tp, tokens, ratio=None):
 
 def engram_host_bytes(args, budget):
     """Host RAM the workers' Engram tables need, given checkpoint_budget()."""
+    if args.engram_cp2:
+        # The prefills keep the CP2 tables in GPU memory.
+        return 0
     if args.cpu_engram_staging:
         # Staging shares the checkpoint's page cache across every worker.
         return budget["engram_bytes_per_instance"]
@@ -746,7 +774,7 @@ def resolve_hicache_ratio(args):
     else:
         available = host_available_bytes()
     engram = 0
-    if not args.resident_engram_pid:
+    if not args.resident_engram_pid and not args.engram_cp2:
         try:
             budget = checkpoint_budget(args.model, (args.prefill_tp, args.decode_tp))
         except (OSError, ValueError) as exc:
@@ -790,6 +818,18 @@ def resolve_pool_sizes(args):
 
 
 def validate(args):
+    if args.engram_cp2 and args.engram_cp2_dir:
+        raise ValueError("--engram-cp2 and --engram-cp2-dir are exclusive")
+    if (args.engram_cp2 or args.engram_cp2_dir) and (
+        args.prefill_tp != 1 or args.prefill_pp != 1
+    ):
+        raise ValueError("CP2 tables keep one shard per prefill: needs TP1 PP1 prefills")
+    if args.engram_cp2:
+        # Layout builds pass the fp8 flags for every plan; CP2 tables replace them.
+        args.cpu_engram_staging = False
+        args.resident_engram_pid = None
+        # A CP2 prefill is ready only after it maps every other prefill's shard.
+        args.parallel_load = args.num_prefill > 1
     if args.oracle_commit_len and not args.oracle_decode:
         raise ValueError("--oracle-commit-len needs --oracle-decode")
     if args.oracle_commit_len < 0 or (
@@ -876,14 +916,14 @@ def validate(args):
         )
     if args.prefill_bounded_replay and not args.split_cuda_graphs:
         raise ValueError("--prefill-bounded-replay requires --split-cuda-graphs")
-    if args.split_cuda_graphs and not args.cpu_engram_staging:
-        raise ValueError("Split graphs require CPU staging")
+    if args.split_cuda_graphs and not (args.cpu_engram_staging or args.engram_cp2):
+        raise ValueError("Split graphs require CPU staging or --engram-cp2")
     if args.resident_engram_pid is not None and args.resident_engram_pid <= 0:
         raise ValueError("Resident Engram PID must be positive")
-    if (args.parallel_load or args.resident_engram_pid) and not args.cpu_engram_staging:
-        raise ValueError(
-            "Parallel loading and resident-page credit require CPU staging"
-        )
+    if args.parallel_load and not (args.cpu_engram_staging or args.engram_cp2):
+        raise ValueError("Parallel loading requires CPU staging or --engram-cp2")
+    if args.resident_engram_pid and not args.cpu_engram_staging:
+        raise ValueError("Resident-page credit requires CPU staging")
     if args.num_prefill <= 0 or args.num_decode <= 0:
         raise ValueError("num_prefill and num_decode must be positive")
     if args.prefill_pp > 1 and args.prefill_tp != 2:
@@ -1014,6 +1054,40 @@ ROUTER_POOL_IDLE_S = 90
 SERVER_KEEP_ALIVE_S = 300
 
 
+def engram_cp2_dir(args):
+    path = Path(args.engram_cp2_dir)
+    # Absolute: the workers do not start in the launcher's working directory.
+    return path if path.is_absolute() else Path(args.model).resolve() / path
+
+
+def check_cp2_tables(args):
+    """Every CP2 file is there and fits the checkpoint, before a worker loads weights."""
+    path = Path(__file__).with_name("pack_engram_cp2.py")
+    spec = importlib.util.spec_from_file_location("pack_engram_cp2", path)
+    packer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packer)
+    directory = engram_cp2_dir(args) if args.engram_cp2_dir else args.model
+    config = json.loads((args.model / "config.json").read_text())
+    index = packer.check_cp2_dir(config, directory)
+    return dict(directory=str(directory), files=len(packer.cp2_files(index, directory)))
+
+
+def cp2_dir_env(args, role, prefill_index):
+    """--engram-cp2-dir: prefills host a CP2 shard beside their fp8 tables, decode reads CP2 only."""
+    env = {"SGLANG_DSV41_ENGRAM_CP2_DIR": str(engram_cp2_dir(args))}
+    if role == "prefill":
+        env["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] = f"{prefill_index}/{args.num_prefill}"
+        return env
+    # The engine refuses CPU staging on a worker that looks up in CP2.
+    return dict(
+        env,
+        SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS=str(args.num_prefill),
+        SGLANG_DSV41_ENGRAM_CPU_STAGING="0",
+        SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH="0",
+        SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE="0",
+    )
+
+
 def build_plan(args):
     gpus, _ = validate(args)
     revision = getattr(args, "source_revision", None) or source_record()["revision"]
@@ -1031,6 +1105,8 @@ def build_plan(args):
         "SGLANG_TIMEOUT_KEEP_ALIVE": str(SERVER_KEEP_ALIVE_S),
         "SGLANG_DSV41_ENGRAM_CPU_STAGING": "1" if args.cpu_engram_staging else "0",
     }
+    if args.engram_cp2:
+        common_env["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"] = "0"
     if args.oracle_decode:
         common_env.update(
             SGLANG_ENABLE_ORACLE_DECODE="1",
@@ -1119,6 +1195,7 @@ def build_plan(args):
     bootstrap_index = common.index("--disaggregation-bootstrap-port") + 1
     workers = []
     first_gpu = 0
+    prefill_index = 0
     for spec in worker_specs(args):
         role = spec["role"]
         worker_gpus = gpus[first_gpu : first_gpu + spec["tp"]]
@@ -1146,6 +1223,14 @@ def build_plan(args):
         )
         if args.prefill_bounded_replay:
             env["SGLANG_OPT_DSV41_PREFILL_TAIL"] = "1"
+        if args.engram_cp2 and role == "prefill":
+            env["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] = f"{prefill_index}/{args.num_prefill}"
+            prefill_index += 1
+        elif args.engram_cp2:
+            env["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"] = str(args.num_prefill)
+        if args.engram_cp2_dir:
+            env.update(cp2_dir_env(args, role, prefill_index))
+            prefill_index += role == "prefill"
         if args.ced_split:
             env["SGLANG_OPT_DSV41_CED_SPLIT"] = "1"
             if role == "prefill":
@@ -1181,6 +1266,10 @@ def build_plan(args):
                 or not key.isidentifier()
             ):
                 raise ValueError(f"Invalid worker environment override: {assignment!r}")
+            if args.engram_cp2_dir and env.get(key, value) != value and key in cp2_dir_env(
+                args, role, 0
+            ):
+                raise ValueError(f"--engram-cp2-dir sets {key} on {role}: drop {assignment!r}")
             env[key] = value
         requests = args.prefill_requests if role == "prefill" else args.decode_requests
         command = [*common]
@@ -1340,7 +1429,8 @@ def build_plan(args):
         revision=revision,
         status="unqualified",
         physical_gpus=gpus,
-        topology=topology + "; CPU Engram; DP=1 per worker",
+        topology=f"{topology}; {'CP2 Engram in prefill GPU memory' if args.engram_cp2 else 'CPU Engram'}; "
+        "DP=1 per worker",
         collectives=dict(
             custom_all_reduce=args.custom_all_reduce,
             flashinfer_allreduce_fusion="off",
@@ -1464,10 +1554,15 @@ def checkpoint_budget(model, tp_sizes=(2,)):
                     f"TP{tp}/EP{tp} requires positive {name} divisible by {tp}, "
                     f"got {value!r}"
                 )
-    # MXFP4 tables (nvidia/DeepSeek-V4.1-Flash-NVFP4) pack two values per byte.
+    # MXFP4 tables (nvidia/DeepSeek-V4.1-Flash-NVFP4) pack two values per byte;
+    # CP2 rows are 2 bits per value plus one bf16 scale.
     quant = config.get("quantization_config", {})
-    fp4 = str(quant.get("engram_embed_quant") or "").lower() == "mxfp4"
-    per_instance = sum(rows) * ((dim // 2 if fp4 else dim) + dim // 32)
+    engram_quant = str(quant.get("engram_embed_quant") or "fp8").lower()
+    if engram_quant == "cp2":
+        per_instance = sum(rows) * (dim // 4 + 2)
+    else:
+        fp4 = engram_quant == "mxfp4"
+        per_instance = sum(rows) * ((dim // 2 if fp4 else dim) + dim // 32)
     shards = list(model.glob("*.safetensors"))
     if not shards:
         raise ValueError("No local safetensors checkpoint shards found")
@@ -1489,6 +1584,7 @@ def checkpoint_budget(model, tp_sizes=(2,)):
             )
     return dict(
         config_sha256=hashlib.sha256(raw).hexdigest(),
+        engram_quant=engram_quant,
         engram_bytes_per_instance=per_instance,
         engram_bytes_pd_pair=2 * per_instance,
         checkpoint_files=len(shards),
@@ -1635,7 +1731,23 @@ def preflight(args, plan):
         "checkpoint",
         lambda: checkpoint_budget(args.model, (args.prefill_tp, args.decode_tp)),
     )
-    if args.cpu_engram_staging and "checkpoint" in results:
+    if "checkpoint" in results and (
+        (results["checkpoint"]["engram_quant"] == "cp2") != args.engram_cp2
+    ):
+        errors.append(
+            f"checkpoint: Engram tables are {results['checkpoint']['engram_quant']}; "
+            "--engram-cp2 is for exactly the CP2 checkpoints"
+        )
+    if args.engram_cp2_dir and "checkpoint" in results:
+        if results["checkpoint"]["engram_quant"] == "cp2":
+            errors.append("checkpoint: --engram-cp2-dir needs fp8 tables in the checkpoint")
+    if args.engram_cp2 or args.engram_cp2_dir:
+        check("engram-cp2", lambda: check_cp2_tables(args))
+    if args.engram_cp2 and "checkpoint" in results:
+        budget = results["checkpoint"]
+        budget["engram_bytes_pd_pair"] = 0
+        budget["note"] = "CP2 tables live in the prefills' GPU memory, not host RAM."
+    elif args.cpu_engram_staging and "checkpoint" in results:
         budget = results["checkpoint"]
         budget["engram_bytes_pd_pair"] = budget["engram_bytes_per_instance"]
         budget["note"] = (
@@ -1775,7 +1887,8 @@ def preflight(args, plan):
     )
     # A small subprocess per GPU tests real host access before allocating tables.
     # An unsupported mapping must never be bypassed by disabling pinning.
-    for gpu in idle_gpus:
+    # CP2 tables stay in GPU memory: no host mapping to test.
+    for gpu in [] if args.engram_cp2 else idle_gpus:
         env = clean_environment(
             {
                 "CUDA_VISIBLE_DEVICES": str(gpu),

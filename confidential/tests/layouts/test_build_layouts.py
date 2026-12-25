@@ -47,7 +47,8 @@ def test_every_env_profile_has_a_layout():
     assert LAYOUTS == [
         "dsv41", "dsv41-1m", "dsv41-1m-ced", "dsv41-262k", "dsv41-b200-1m",
         "dsv41-b300-1m", "dsv41-b300-1m-ced", "dsv41-b300-4x-ced",
-        "dsv41-b300-4x-ced-1214", "dsv41-b300-4x-ced-1214-dfsm",
+        "dsv41-b300-4x-ced-1214", "dsv41-b300-4x-ced-1214-cp2",
+        "dsv41-b300-4x-ced-1214-dfsm",
     ]
 
 
@@ -119,20 +120,41 @@ def test_revision_is_required_without_git(tmp_path):
     assert "revision" in completed.stderr
 
 
+def _without_graph_and_polling(command):
+    """The command minus the prefill graph sizes and the decode polling interval."""
+    command = list(command)
+    i = command.index("--cuda-graph-config")
+    graphs = json.loads(command[i + 1])
+    graphs["prefill"].pop("bs", None)
+    command[i + 1] = json.dumps(graphs, sort_keys=True)
+    if "--disaggregation-decode-polling-interval" in command:
+        j = command.index("--disaggregation-decode-polling-interval")
+        del command[j : j + 2]
+    return command
+
+
 def test_1214_plan_differs_from_its_base_only_by_the_1214_env(built):
     """The 1214 plan is the 4x B300 CED plan plus the non-BOS guard and strict tool
-    calls on every worker; the 1017 plan must carry neither (the guard's expert ids
-    are 1214's)."""
+    calls on every worker, prefill graphs down to 16 tokens and decode polling every
+    step; the 1017 plan must carry neither env (the guard's expert ids are 1214's)."""
     first, _ = built
     base = json.loads((first / "dsv41-b300-4x-ced.json").read_text())["plan"]
     plan = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
     added = {"SGLANG_DSV41_NON_BOS_EXPERT_GUARD": "1", "SGLANG_TOOL_STRICT_LEVEL": "1"}
     assert len(plan["workers"]) == len(base["workers"]) == 3
     for worker, base_worker in zip(plan["workers"], base["workers"]):
-        assert worker["command"] == base_worker["command"]
+        assert _without_graph_and_polling(worker["command"]) == _without_graph_and_polling(
+            base_worker["command"]
+        )
         for key in added:
             assert key not in base_worker["env"]
         assert worker["env"] == {**base_worker["env"], **added}
+    prefill, decode = plan["workers"][0]["command"], plan["workers"][2]["command"]
+    graphs = json.loads(prefill[prefill.index("--cuda-graph-config") + 1])["prefill"]["bs"]
+    assert graphs[:5] == [16, 32, 64, 128, 256] and graphs[-1] == 12288
+    # The launcher passes the interval only when it is not the server default 1.
+    assert "--disaggregation-decode-polling-interval" not in decode
+    assert "--disaggregation-decode-polling-interval" in base["workers"][2]["command"]
 
 
 def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
@@ -149,3 +171,31 @@ def test_1214_dfsm_plan_adds_only_the_grammar_backend(built):
         assert command[i + 1] == "device_fsm"
         assert command[:i] + command[i + 2:] == base_worker["command"]
         assert worker["env"] == base_worker["env"]
+
+
+def test_1214_cp2_plan_changes_only_where_the_engram_tables_live(built):
+    """The -cp2 plan is the 1214 plan on the CP2 checkpoint: each prefill hosts one
+    CP2 shard, every worker reads CP2 only, with no fp8 staging or host table."""
+    first, _ = built
+    base = json.loads((first / "dsv41-b300-4x-ced-1214.json").read_text())["plan"]
+    plan = json.loads((first / "dsv41-b300-4x-ced-1214-cp2.json").read_text())["plan"]
+    no_fp8 = {"SGLANG_DSV41_ENGRAM_CPU_STAGING": "0", "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "0"}
+    roles = [
+        {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "0/2"},
+        {"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD": "1/2"},
+        {"SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS": "2"},
+    ]
+    assert len(plan["workers"]) == len(base["workers"]) == 3
+    for worker, base_worker, role in zip(plan["workers"], base["workers"], roles):
+        base_env = dict(base_worker["env"])
+        if "SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS" in role:
+            # The fp8 plan's decode-only staging settings.
+            assert base_env.pop("SGLANG_DSV41_ENGRAM_GATHER_THREADS") == "8"
+            assert base_env.pop("SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH") == "1"
+        assert worker["env"] == {**base_env, **no_fp8, **role}
+        assert worker["command"] == base_worker["command"]
+    assert base["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"] == "1"
+    assert "CPU Engram" in base["topology"] and "CPU Engram" not in plan["topology"]
+    # The hosted shard is in the prefill estimate, and the pinned pool still fits.
+    memory = plan["memory"]["per_rank"]["prefill"]
+    assert memory["engram_cp2_gib"] == 23.6 and memory["free_gib"] > 0

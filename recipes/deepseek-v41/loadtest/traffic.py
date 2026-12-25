@@ -87,7 +87,7 @@ def mixed(rnd, max_prompt_tokens=80000, samplers=SAMPLERS):
             "max_tokens": rnd.randint(256, 2048), **sp}
     return "stream_cancel", True, {
         "messages": [{"role": "user", "content": "Write an essay about " + _text(8, rnd)}],
-        "max_tokens": 4096, "ignore_eos": True, **sp}
+        "max_tokens": 4096, **sp}
 
 
 def short(rnd, samplers=None):

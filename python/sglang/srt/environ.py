@@ -2661,10 +2661,11 @@ class Envs:
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
     # 2-bit CP (trellis) Engram tables, served from GPU memory of host workers
-    # (engram_cp2.py). Directory with cp2_index.json, the row shards and cp2_tlut.
+    # (engram_cp2.py). Directory with cp2_index.json, the row shards and cp2_tlut;
+    # unset, a CP2 checkpoint (engram_embed_quant "cp2") reads its own directory.
     SGLANG_DSV41_ENGRAM_CP2_DIR = EnvStr(None)
     # "k/n": this worker keeps row shard k of n of every CP2 table on its GPU and
-    # exports it to readers on the same host.
+    # exports it to readers on the same host; on a CP2 checkpoint it also reads all n.
     SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD = EnvStr(None)
     # >0: this worker reads its Engram rows from that many CP2 host shards over
     # NVLink instead of its own tables.

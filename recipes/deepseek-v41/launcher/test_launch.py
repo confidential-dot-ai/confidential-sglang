@@ -267,6 +267,133 @@ class TestLaunch(unittest.TestCase):
     def args(self, *extra):
         return launch.parser().parse_args(["--model", "/missing/checkpoint", *extra])
 
+    def test_engram_cp2_hosts_one_shard_per_prefill_and_decode_reads_all(self):
+        """A CP2 checkpoint has no fp8 tables: the layout build's staging and holder
+        flags must not reach the workers, and the shards must tile the prefills."""
+        plan = launch.build_plan(
+            self.args(
+                "--engram-cp2", "--cpu-engram-staging", "--split-cuda-graphs",
+                "--resident-engram-pid", "1", "--num-prefill", "2", "--ced-split",
+                "--prefill-tp", "1", "--decode-tp", "2", "--gpus", "0,1,2,3",
+            )
+        )
+        prefills = [w for w in plan["workers"] if "prefill" in w["name"]]
+        decodes = [w for w in plan["workers"] if "decode" in w["name"]]
+        self.assertEqual(
+            [w["env"].get("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD") for w in prefills],
+            ["0/2", "1/2"],
+        )
+        for worker in plan["workers"]:
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
+            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+        for worker in decodes:
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
+            self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", worker["env"])
+        with self.assertRaisesRegex(ValueError, "TP1 PP1"):
+            launch.validate(self.args("--engram-cp2", "--prefill-tp", "2"))
+
+    def test_engram_cp2_starts_several_prefills_together(self):
+        """Each CP2 prefill waits for the other prefills' shards before it is ready,
+        so starting them one at a time never finishes."""
+        flags = ("--engram-cp2", "--cpu-engram-staging", "--ced-split", "--prefill-tp", "1")
+        for num_prefill, parallel in (("2", True), ("1", False)):
+            args = self.args(*flags, "--num-prefill", num_prefill)
+            launch.validate(args)
+            self.assertIs(args.parallel_load, parallel, num_prefill)
+
+    def test_engram_cp2_shard_counts_in_the_prefill_budget(self):
+        """The hosted shard leaves the KV pool less room; decode only maps it."""
+        flags = (
+            "--memory-profile", "B300", "--ced-split", "--num-prefill", "2", "--prefill-tp", "1",
+            "--max-total-tokens", "auto", "--cpu-engram-staging", "--split-cuda-graphs",
+        )
+        fp8 = self.args(*flags)
+        base = launch.pool_estimate(fp8, "prefill", 1)
+        for extra in (("--engram-cp2",), ("--engram-cp2-dir", "/cp2")):
+            args = self.args(*flags, *extra)
+            pool = launch.pool_estimate(args, "prefill", 1)
+            lost = (base["max_pool_tokens"] - pool["max_pool_tokens"]) * pool["kv_bytes_per_token"]
+            self.assertAlmostEqual(lost / launch.GIB, launch.ENGRAM_CP2_GIB / 2, delta=0.2)
+            self.assertEqual(
+                launch.pool_estimate(args, "decode", 2), launch.pool_estimate(fp8, "decode", 2)
+            )
+
+    def test_engram_cp2_auto_hicache_does_not_read_the_checkpoint(self):
+        """CP2 tables take no host RAM, so a layout build needs no local --model."""
+        args = self.args(
+            "--engram-cp2", "--ced-split", "--prefill-tp", "1", "--num-prefill", "2",
+            "--prefill-hicache-ratio", "auto", "--host-available-gib", "1000",
+        )
+        launch.validate(args)
+        launch.resolve_hicache_ratio(args)
+        self.assertEqual(args.prefill_hicache_auto["engram_gib"], 0)
+
+    def test_engram_cp2_dir_is_absolute_for_the_workers(self):
+        args = launch.parser().parse_args(["--model", "ckpt", "--engram-cp2-dir", "cp2"])
+        self.assertEqual(
+            launch.cp2_dir_env(args, "prefill", 0)["SGLANG_DSV41_ENGRAM_CP2_DIR"],
+            str(Path.cwd() / "ckpt" / "cp2"),
+        )
+
+    def test_missing_cp2_tables_fail_before_a_worker_starts(self):
+        """The weight index does not list the CP2 files, so nothing else checks them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "config.json").write_text(json.dumps(dict(
+                engram_layer_ids=[1], engram_num_embeddings=[8], engram_head_dim=256)))
+            (model / "cp2_index.json").write_text(json.dumps(dict(
+                format="cp2-hyb-L16-K2-V2-Q9-tailbiting",
+                layers={"1": dict(rows=8, dim=256, shards=[
+                    dict(file="s0.safetensors", row_start=0, row_end=8)])})))
+            args = launch.parser().parse_args(["--model", tmp, "--engram-cp2"])
+            for name in ("cp2_tlut.safetensors", "s0.safetensors"):
+                with self.assertRaisesRegex(ValueError, f"has no {name}"):
+                    launch.check_cp2_tables(args)
+                header = json.dumps({"t": dict(dtype="U8", shape=[4], data_offsets=[0, 4])}).encode()
+                (model / name).write_bytes(len(header).to_bytes(8, "little") + header + b"data")
+            self.assertEqual(launch.check_cp2_tables(args)["files"], 3)
+
+    def test_engram_cp2_dir_keeps_fp8_prefills_and_decode_reads_cp2(self):
+        """With an fp8 checkpoint, prefills keep fp8 lookups and staging and host a
+        CP2 shard each; decode reads only CP2, so its staging must be off."""
+        flags = (
+            "--engram-cp2-dir", "engram-cp2", "--cpu-engram-staging",
+            "--split-cuda-graphs", "--resident-engram-pid", "1", "--num-prefill", "2",
+            "--ced-split", "--prefill-tp", "1", "--decode-tp", "2", "--gpus", "0,1,2,3",
+        )
+        plan = launch.build_plan(self.args(*flags))
+        prefills = [w for w in plan["workers"] if "prefill" in w["name"]]
+        decodes = [w for w in plan["workers"] if "decode" in w["name"]]
+        self.assertEqual(
+            [w["env"]["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] for w in prefills],
+            ["0/2", "1/2"],
+        )
+        for worker in plan["workers"]:
+            self.assertEqual(
+                worker["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"],
+                "/missing/checkpoint/engram-cp2",
+            )
+        for worker in prefills:
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "1")
+            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "1")
+            self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS", worker["env"])
+        (decode,) = decodes
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
+        self.assertEqual(decode["env"]["SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH"], "0")
+        self.assertEqual(decode["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+        self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", decode["env"])
+        absolute = launch.build_plan(self.args(*flags[2:], "--engram-cp2-dir", "/cp2"))
+        self.assertEqual(absolute["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"], "/cp2")
+        prefetch = ("--decode-env", "SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH=1")
+        with self.assertRaisesRegex(ValueError, "drop"):
+            launch.build_plan(self.args(*flags, *prefetch))
+        launch.build_plan(self.args(*flags, "--prefill-env", prefetch[1]))
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            launch.validate(self.args("--engram-cp2", "--engram-cp2-dir", "x"))
+        with self.assertRaisesRegex(ValueError, "TP1 PP1"):
+            launch.validate(self.args("--engram-cp2-dir", "x", "--prefill-tp", "2"))
+
     def test_staging_disables_graphs_in_both_workers(self):
         plan = launch.build_plan(self.args("--cpu-engram-staging"))
         for worker in plan["workers"]:
@@ -303,8 +430,10 @@ class TestLaunch(unittest.TestCase):
                             launch.resident_engram_bytes(model, 123)
 
     def test_parallel_loading_requires_shared_staging(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Parallel loading"):
             launch.validate(self.args("--parallel-load"))
+        with self.assertRaisesRegex(ValueError, "Resident-page credit"):
+            launch.validate(self.args("--resident-engram-pid", "1"))
         launch.validate(self.args("--parallel-load", "--cpu-engram-staging"))
 
     def test_dry_run_needs_no_model_cuda_or_serving_dependencies(self):
@@ -1853,6 +1982,12 @@ class TestLaunch(unittest.TestCase):
             (path / "config.json").write_text(json.dumps(fp4_config))
             result = launch.checkpoint_budget(path)
             self.assertEqual(result["engram_bytes_per_instance"], 300 * (128 + 8))
+            # CP2: 2 bits per value and one bf16 scale per row.
+            cp2_config = dict(config, quantization_config=dict(engram_embed_quant="cp2"))
+            (path / "config.json").write_text(json.dumps(cp2_config))
+            result = launch.checkpoint_budget(path)
+            self.assertEqual(result["engram_quant"], "cp2")
+            self.assertEqual(result["engram_bytes_per_instance"], 300 * (64 + 2))
             (path / "config.json").write_text(json.dumps(config))
             index = dict(
                 metadata={"total_size": 100},

@@ -32,6 +32,7 @@ The revision is `--revision`, else `$SOURCE_REVISION`, else
 | `dsv41-b300-1m-ced` | `dsv41-b300-1m-ced.env` | 8x B300 | 2x PP2xTP1 CED prefill + 2x TP2 decode, 1M context |
 | `dsv41-b300-4x-ced` | `dsv41-b300-4x-ced.env` | 4x B300 | 2x TP1 CED prefill + 1x TP2 decode, 1M context |
 | `dsv41-b300-4x-ced-1214` | `dsv41-b300-4x-ced-1214.env` | 4x B300 | `dsv41-b300-4x-ced` for DeepSeek-V4.1-Flash-1214: plus the non-BOS expert guard and strict tool calls (`SGLANG_TOOL_STRICT_LEVEL=1`: declared tool names, and each tool's schema unless it sets `strict: false`) on every worker |
+| `dsv41-b300-4x-ced-1214-cp2` | `dsv41-b300-4x-ced-1214-cp2.env` | 4x B300 | `dsv41-b300-4x-ced-1214` on the 2-bit CP Engram checkpoint: each prefill hosts half of the CP2 tables on its GPU, reads that half in place and the other over NVLink; decode reads both over NVLink. No fp8 tables or CPU staging. The workers must start together (sglang-pair `parallelStart`) (unqualified) |
 | `dsv41-b300-4x-ced-1214-dfsm` | `dsv41-b300-4x-ced-1214-dfsm.env` | 4x B300 | `dsv41-b300-4x-ced-1214` with `--grammar-backend device_fsm` on every worker |
 
 Every `*.env` in that directory becomes a layout; a new profile needs no change
