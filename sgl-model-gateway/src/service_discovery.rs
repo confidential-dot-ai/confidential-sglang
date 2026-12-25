@@ -651,6 +651,7 @@ async fn add_discovered_worker(
 
             let job = Job::AddWorker {
                 config: Box::new(config.clone()),
+                from_router_config: false,
             };
 
             if let Some(job_queue) = app_context.worker_job_queue.get() {
