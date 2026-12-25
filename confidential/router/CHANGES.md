@@ -65,8 +65,9 @@ A worker named in the router's own configuration (`--prefill`, `--decode`,
 gives up after a number of tries derived from `--worker-startup-timeout-secs`;
 the router then stays not ready while its liveness check passes, so nothing
 restarts it. `job_queue.rs` now starts the registration again until it
-succeeds. Workers added by discovery or by the API keep the limit, because
-they can be gone for good. Test: `tests/routing/late_worker_test.rs`.
+succeeds. A worker added by discovery or by the API keeps the limit, also when
+the configuration names it too, because it can be gone for good.
+Test: `tests/routing/late_worker_test.rs`.
 
 ## Launcher: router memory gauges
 

@@ -10,7 +10,11 @@ mod late_worker_tests {
         http::{header::CONTENT_TYPE, StatusCode},
     };
     use serde_json::json;
-    use smg::{config::RouterConfig, core::Job};
+    use smg::{
+        config::{RouterConfig, RouterConfigBuilder},
+        core::Job,
+        protocols::worker_spec::WorkerConfigRequest,
+    };
     use tower::ServiceExt;
 
     use crate::common::{
@@ -20,6 +24,7 @@ mod late_worker_tests {
 
     const PREFILL: u16 = 19870;
     const DECODE: u16 = 19871;
+    const ADDED: u16 = 19872;
 
     fn worker(port: u16, worker_type: WorkerType) -> MockWorker {
         MockWorker::new(MockWorkerConfig {
@@ -39,19 +44,10 @@ mod late_worker_tests {
         Request::get("/readiness").body(Body::empty()).unwrap()
     }
 
-    #[tokio::test]
-    async fn test_pd_router_takes_workers_that_start_after_the_timeout() {
-        // With 1 s the registration tries three times, about 3 s in all.
-        let config = RouterConfig::builder()
-            .prefill_decode_mode(
-                vec![(format!("http://127.0.0.1:{PREFILL}"), None)],
-                vec![format!("http://127.0.0.1:{DECODE}")],
-            )
+    /// With 1 s the registration tries three times, about 3 s in all.
+    async fn start_router(config: RouterConfigBuilder) -> (AppTestContext, axum::Router) {
+        let config = config
             .round_robin_policy()
-            .host("127.0.0.1")
-            .port(3870)
-            .max_payload_size(1024 * 1024)
-            .request_timeout_secs(60)
             .worker_startup_timeout_secs(1)
             .worker_startup_check_interval_secs(1)
             .max_concurrent_requests(64)
@@ -59,13 +55,39 @@ mod late_worker_tests {
             .build_unchecked();
         let ctx = AppTestContext::new_with_config(config.clone(), vec![]).await;
         let app = ctx.create_app().await;
-        let jobs = ctx.app_context.worker_job_queue.get().unwrap();
-        jobs.submit(Job::InitializeWorkersFromConfig {
-            router_config: Box::new(config),
-        })
-        .await
-        .unwrap();
+        submit(
+            &ctx,
+            Job::InitializeWorkersFromConfig {
+                router_config: Box::new(config),
+            },
+        )
+        .await;
+        (ctx, app)
+    }
 
+    async fn submit(ctx: &AppTestContext, job: Job) {
+        let jobs = ctx.app_context.worker_job_queue.get().unwrap();
+        jobs.submit(job).await.unwrap();
+    }
+
+    async fn wait_until_ready(app: &axum::Router) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while status(app, readiness()).await != StatusCode::OK {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the router never took its workers"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pd_router_takes_workers_that_start_after_the_timeout() {
+        let (ctx, app) = start_router(RouterConfig::builder().prefill_decode_mode(
+            vec![(format!("http://127.0.0.1:{PREFILL}"), None)],
+            vec![format!("http://127.0.0.1:{DECODE}")],
+        ))
+        .await;
         tokio::time::sleep(Duration::from_secs(8)).await;
         assert_eq!(
             status(&app, readiness()).await,
@@ -76,15 +98,7 @@ mod late_worker_tests {
         let mut decode = worker(DECODE, WorkerType::Decode);
         prefill.start().await.unwrap();
         decode.start().await.unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while status(&app, readiness()).await != StatusCode::OK {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the router never took its workers"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        wait_until_ready(&app).await;
         let request = Request::post("/generate")
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -95,6 +109,26 @@ mod late_worker_tests {
 
         prefill.stop().await;
         decode.stop().await;
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_a_worker_that_the_api_adds_keeps_the_timeout() {
+        let url = format!("http://127.0.0.1:{ADDED}");
+        let (ctx, _app) = start_router(RouterConfig::builder().regular_mode(vec![])).await;
+        let config: WorkerConfigRequest = serde_json::from_value(json!({"url": url})).unwrap();
+        submit(
+            &ctx,
+            Job::AddWorker {
+                config: Box::new(config),
+                from_router_config: false,
+            },
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let jobs = ctx.app_context.worker_job_queue.get().unwrap();
+        assert_eq!(jobs.get_status(&url).unwrap().status, "failed");
         ctx.shutdown().await;
     }
 }

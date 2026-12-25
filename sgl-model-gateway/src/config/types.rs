@@ -245,23 +245,6 @@ impl RoutingMode {
         }
     }
 
-    /// Whether the configuration itself names this worker
-    pub fn has_worker(&self, url: &str) -> bool {
-        match self {
-            RoutingMode::Regular { worker_urls } | RoutingMode::OpenAI { worker_urls } => {
-                worker_urls.iter().any(|worker| worker == url)
-            }
-            RoutingMode::PrefillDecode {
-                prefill_urls,
-                decode_urls,
-                ..
-            } => {
-                prefill_urls.iter().any(|(worker, _)| worker == url)
-                    || decode_urls.iter().any(|worker| worker == url)
-            }
-        }
-    }
-
     /// Get the effective prefill policy for PD mode
     /// Falls back to the main policy if no specific prefill policy is set
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
