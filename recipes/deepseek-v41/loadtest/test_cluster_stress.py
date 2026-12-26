@@ -33,6 +33,17 @@ def free_port():
         return s.getsockname()[1]
 
 
+def sample(schema):
+    """A value that follows schema: every required key, the first enum value, short strings, empty arrays."""
+    kind = schema.get("type", "string")
+    if kind == "object":
+        props = schema.get("properties") or {}
+        return {k: sample(props.get(k, {})) for k in schema.get("required") or []}
+    if "enum" in schema:
+        return schema["enum"][0]
+    return {"string": "Oslo", "integer": 1, "number": 1.5, "boolean": True, "array": []}[kind]
+
+
 class FakeGateway:
     def __init__(self):
         self.capacity, self.inflight = 1000, 0
@@ -43,6 +54,8 @@ class FakeGateway:
         self.prom_methods = []
         self.busy_code = "inference_capacity"
         self.unauthorized = 0
+        self.tool_names, self.prompt_heads, self.wrong_tool, self.health_delay = [], [], False, 0.0
+        self.health_auth = []
         self.port = free_port()
         self.counters = {"prompt": 0.0, "cached": 0.0, "generated": 0.0}
         # Served logprobs: "ok", "short" (one fewer than completion_tokens) or
@@ -54,6 +67,7 @@ class FakeGateway:
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_get("/_down", self.down)
+        app.router.add_get("/health", self.health)
         app.router.add_get("/api/v1/query", self.prom_query)
         app.router.add_post("/api/v1/query", self.prom_query)
         return app
@@ -62,6 +76,11 @@ class FakeGateway:
         if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         return web.json_response({"data": [{"id": "fake-model"}]})
+
+    async def health(self, request):
+        self.health_auth.append("authorization" in request.headers)
+        await asyncio.sleep(self.health_delay)
+        return web.json_response({"ok": True})
 
     async def down(self, request):
         self.down_until = time.time() + float(request.query["s"])
@@ -126,8 +145,16 @@ class FakeGateway:
         if body.get("logprobs"):
             choice["logprobs"] = {"content": self._logprobs(body, usage["completion_tokens"])}
         if body.get("tools") and body.get("tool_choice") != "none":
+            self.tool_names += [t["function"]["name"] for t in body["tools"]]
+            self.prompt_heads.append(content[:40])
+            choice_ = body.get("tool_choice")
+            name = choice_["function"]["name"] if isinstance(choice_, dict) else body["tools"][0]["function"]["name"]
+            function = next(t["function"] for t in body["tools"] if t["function"]["name"] == name)
+            arguments = sample({"type": "object", **(function.get("parameters") or {})})
+            if self.wrong_tool:
+                name = "get_wether"
             msg = {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Oslo"}'}}]}
+                {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
         choice["message"] = msg
         return web.json_response({"choices": [choice], "usage": usage})
 
@@ -219,7 +246,7 @@ class ProfileTest(unittest.TestCase):
 
     def test_qwen_short_fits_the_qwen_context_and_is_short(self):
         args = self.cs.parse_args(self.argv("--profile", "qwen-short"))
-        self.assertEqual(args.phases.split(","), ["func", "needles", "overload", "soak"])
+        self.assertEqual(args.phases.split(","), ["func", "needles", "overload", "toolburst", "soak"])
         self.assertEqual(args.context_length, 262144)
         self.assertLessEqual(args.soak_minutes, 10)
         needles = self.cs.phase_argv("needles", args, "/tmp/n.json")
@@ -234,6 +261,15 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(max(int(x) for x in levels.split(",")), 128)
         soak = self.cs.phase_argv("soak", args, "/tmp/s.json")
         self.assertEqual(soak[soak.index("--minutes") + 1], "5")
+        args = self.cs.parse_args(self.argv("--profile", "qwen-short", "--health-url", "http://w/v1/models"))
+        toolburst = self.cs.phase_argv("toolburst", args, "/tmp/t.json")
+        self.assertEqual(toolburst[toolburst.index("--health-url") + 1], "http://w/v1/models")
+        sys.path.insert(0, HERE)
+        import tool_burst
+
+        tb = tool_burst.parser().parse_args(toolburst[1:])
+        self.assertLessEqual(tb.max_prompt_tokens, 48000)   # the soak's prompt cap on one GPU
+        self.assertLessEqual(tb.burst_size, 16)
 
     def test_dsv41_full_is_the_pd_operating_point(self):
         args = self.cs.parse_args(self.argv("--profile", "dsv41-full"))
@@ -293,6 +329,8 @@ class ClusterStressTest(unittest.TestCase):
         self.fake.refused, self.fake.refuse_status, self.fake.query_times = {"min_p"}, 400, []
         self.fake.busy_code = "inference_capacity"
         self.fake.logprobs_mode = "ok"
+        self.fake.tool_names, self.fake.prompt_heads, self.fake.wrong_tool, self.fake.health_delay = [], [], False, 0.0
+        self.fake.health_auth = []
         self.tmp = tempfile.mkdtemp()
 
     def out(self, name):
@@ -383,6 +421,123 @@ class ClusterStressTest(unittest.TestCase):
         r = tool("overload.py", "--url", self.url, "--levels", "16", "--step-s", "2", "--burst", "40",
                  "--recover-s", "10", "--unsupported-params", "min_p", "--out", self.out("o.json"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def toolburst(self, *extra):
+        health = [] if "--health-url" in extra else ["--health-checked-by", "the test"]
+        return tool("tool_burst.py", "--url", self.url, *health, "--bursts", "2", "--burst-size", "12", "--gap-s", "0.2",
+                    "--ramp-s", "0", "--min-prompt-tokens", "200", "--max-prompt-tokens", "800", "--recover-s", "10",
+                    "--out", self.out("t.json"), *extra)
+
+    def test_toolburst_sends_a_new_schema_and_an_uncached_prompt_each_time_and_counts_429(self):
+        self.fake.capacity = 4
+        r = self.toolburst("--health-url", f"{self.url}/health", "--health-every-s", "0.2", "--health-max-s", "0.5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = self.load("t.json")
+        self.assertEqual(res["requests"], 24)
+        self.assertEqual(len(self.fake.tool_names), 40 * len(self.fake.prompt_heads))
+        self.assertGreater(res["refused_429"], 0)
+        self.assertGreater(res["health"]["polls"], 0)
+        self.assertEqual(res["health"]["late_or_failed"], 0)
+        # Every request the fake answered had a function it had not seen, and a prompt start it had not seen.
+        self.assertEqual(len(set(self.fake.tool_names)), len(self.fake.tool_names))
+        self.assertEqual(len(set(self.fake.prompt_heads)), len(self.fake.prompt_heads))
+
+    def test_toolburst_fails_on_5xx(self):
+        self.fake.capacity, self.fake.over_capacity_status = 4, 503
+        r = self.toolburst()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("5xx", " ".join(self.load("t.json")["gate_failures"]))
+
+    def test_toolburst_fails_on_a_call_of_another_function(self):
+        self.fake.wrong_tool = True
+        r = self.toolburst()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("bad", " ".join(self.load("t.json")["gate_failures"]))
+
+    def test_toolburst_reruns_send_new_names_and_record_the_seed(self):
+        r = self.toolburst()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        first, seed = set(self.fake.tool_names), self.load("t.json")["seed"]
+        self.assertIsInstance(seed, int)
+        self.toolburst()
+        self.assertFalse(first & set(self.fake.tool_names[len(first):]))
+
+    def test_toolburst_can_require_completed_requests_and_shed_codes(self):
+        self.fake.capacity = 4
+        r = self.toolburst("--min-ok-per-burst", "6")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("--min-ok-per-burst", " ".join(self.load("t.json")["gate_failures"]))
+        self.fake.busy_code = "address_capacity"
+        r = self.toolburst("--shed-codes", "inference_capacity")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("address_capacity", " ".join(self.load("t.json")["gate_failures"]))
+
+    def test_toolburst_refuses_to_run_without_a_health_check(self):
+        for health in ([], ["--health-url", ""], ["--health-checked-by", " "]):
+            with self.subTest(health=health):
+                r = tool("tool_burst.py", "--url", self.url, *health, "--out", self.out("t.json"))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("--health-url", r.stderr)
+                self.assertFalse(os.path.exists(self.out("t.json")))
+                self.assertFalse(self.fake.tool_names)
+                r = tool("cluster_stress.py", "--url", self.url, "--phases", "toolburst", *health,
+                         "--out-dir", self.out("suite"))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("--health-checked-by", r.stderr)
+                self.assertFalse(os.path.exists(self.out("suite")))
+
+    def test_toolburst_by_default_sheds_only_capacity_codes(self):
+        self.fake.capacity, self.fake.busy_code = 4, "rate_limit_exceeded"
+        r = self.toolburst()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("rate_limit_exceeded", " ".join(self.load("t.json")["gate_failures"]))
+        r = self.toolburst("--shed-codes", "")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.fake.busy_code = "prefill_busy"
+        r = self.toolburst()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater(self.load("t.json")["refused_429"], 0)
+
+    def test_a_late_recovery_fails(self):
+        self.fake.down_until = time.time() + 30   # every request 503 until well after --recover-s
+        r = self.toolburst("--bursts", "1", "--recover-s", "3")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIsNone(self.load("t.json")["recovered_after_s"])
+
+    def test_toolburst_fails_when_the_health_url_answers_late(self):
+        self.fake.health_delay = 0.8
+        r = self.toolburst("--health-url", f"{self.url}/health", "--health-every-s", "0.2", "--health-max-s", "0.5")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        res = self.load("t.json")
+        self.assertGreater(res["health"]["late_or_failed"], 0)
+        self.assertNotIn(KEY, json.dumps(res))
+        self.assertTrue(self.fake.health_auth)
+        self.assertFalse(any(self.fake.health_auth))   # the key never goes to the health URL
+
+    def test_toolburst_fails_when_the_health_url_is_malformed_or_answers_garbage(self):
+        garbage = socket.socket()
+        garbage.bind(("127.0.0.1", 0))
+        garbage.listen()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = garbage.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b"not http\r\n\r\n")
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            for url in ("http://[bad", f"http://127.0.0.1:{garbage.getsockname()[1]}/health"):
+                r = self.toolburst("--bursts", "1", "--health-url", url, "--health-every-s", "0.2")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                res = self.load("t.json")
+                self.assertGreater(res["health"]["polls"], 0)
+                self.assertEqual(res["health"]["late_or_failed"], res["health"]["polls"])
+        finally:
+            garbage.close()
 
     def test_soak_reports_per_minute_and_passes_clean_traffic(self):
         r = tool("soak.py", "--url", self.url, "--minutes", "0.05", "--concurrency", "4",
@@ -611,14 +766,16 @@ class ClusterStressTest(unittest.TestCase):
 
     def test_suite_writes_one_report_and_passes(self):
         out = self.out("suite")
-        r = tool("cluster_stress.py", "--url", self.url, "--phases", "needles,overload,soak,fault",
+        r = tool("cluster_stress.py", "--url", self.url, "--phases", "needles,overload,toolburst,soak,fault",
                  "--out-dir", out, "--soak-minutes", "0.05", "--sessions", "4", "--unsupported-params", "min_p",
                  "--needles-args", "--sizes 2000 --seeds 1", "--overload-args", "--levels 8 --step-s 1 --burst 10",
+                 "--toolburst-args", "--bursts 1 --burst-size 8 --gap-s 0 --min-prompt-tokens 200 --max-prompt-tokens 400",
+                 "--health-url", f"{self.url}/health",
                  timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr)
         with open(os.path.join(out, "report.json")) as f:
             rep = json.load(f)
-        self.assertEqual([x["status"] for x in rep["results"]], ["pass", "pass", "pass", "skipped"])
+        self.assertEqual([x["status"] for x in rep["results"]], ["pass", "pass", "pass", "pass", "skipped"])
         with open(os.path.join(out, "report.md")) as f:
             md = f.read()
         self.assertIn("| needles | PASS |", md)
@@ -629,19 +786,138 @@ class ClusterStressTest(unittest.TestCase):
     def test_qwen_short_profile_runs_against_the_gateway(self):
         out = self.out("qwen")
         r = tool("cluster_stress.py", "--profile", "qwen-short", "--url", self.url, "--out-dir", out,
-                 "--phases", "needles,overload,soak", "--soak-minutes", "0.05", "--sessions", "4",
+                 "--phases", "needles,overload,toolburst,soak", "--soak-minutes", "0.05", "--sessions", "4",
                  "--unsupported-params", "min_p",  # the fake gateway refuses min_p
                  "--needles-args", "--sizes 2000 --seeds 1 --tokens-per-sentence 0",
-                 "--overload-args", "--levels 8 --step-s 1 --burst 10", timeout=300)
+                 "--overload-args", "--levels 8 --step-s 1 --burst 10",
+                 "--toolburst-args", "--bursts 1 --burst-size 8 --gap-s 0 --min-prompt-tokens 200 --max-prompt-tokens 400",
+                 "--health-url", f"{self.url}/health", timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr)
         with open(os.path.join(out, "report.json")) as f:
             rep = json.load(f)
         self.assertEqual(rep["profile"], "qwen-short")
-        self.assertEqual([x["status"] for x in rep["results"]], ["pass", "pass", "pass"])
+        self.assertEqual([x["status"] for x in rep["results"]], ["pass", "pass", "pass", "pass"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class ToolCallCheckTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        import traffic
+
+        self.traffic = traffic
+        tool = {"type": "function", "function": {"name": "fn_a", "parameters": {
+            "type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}}}
+        self.body = {"tools": [tool], "tool_choice": "required"}
+
+    def call(self, name, arguments):
+        return {"function": {"name": name, "arguments": arguments}}
+
+    def test_a_call_of_an_offered_tool_with_its_required_keys_fits(self):
+        self.assertIsNone(self.traffic.wrong_call(self.body, [self.call("fn_a", '{"x": "y"}')]))
+
+    def test_a_call_outside_the_tools_or_without_required_keys_does_not_fit(self):
+        self.assertIn("not one of", self.traffic.wrong_call(self.body, [self.call("get_weather", '{"x": "y"}')]))
+        self.assertIn("required", self.traffic.wrong_call(self.body, [self.call("fn_a", "{}")]))
+
+    def test_every_call_is_checked(self):
+        with self.assertRaises(ValueError):
+            self.traffic.wrong_call(self.body, [self.call("fn_a", '{"x": "y"}'), self.call("fn_a", '{"x": ')])
+
+    def test_arguments_that_are_not_a_json_object_do_not_fit(self):
+        for arguments in ('["x"]', '"x"', "1", "null"):
+            with self.subTest(arguments=arguments):
+                self.assertIn("not a JSON object", self.traffic.wrong_call(self.body, [self.call("fn_a", arguments)]))
+
+    def test_a_strict_tool_checks_types_enums_bounds_and_nested_keys(self):
+        params = {"type": "object", "additionalProperties": False, "required": ["city", "n", "kind", "tags", "loc"],
+                  "properties": {"city": {"type": "string", "maxLength": 5}, "n": {"type": "integer"},
+                                 "kind": {"type": "string", "enum": ["a", "b"]},
+                                 "tags": {"type": "array", "items": {"type": "boolean"}, "maxItems": 2},
+                                 "loc": {"type": "object", "properties": {"lat": {"type": "number"}},
+                                         "required": ["lat"], "additionalProperties": False}}}
+        good = {"city": "Oslo", "n": 3, "kind": "a", "tags": [True], "loc": {"lat": 1}}
+        body = {"tools": [{"type": "function", "function": {"name": "fn_s", "strict": True, "parameters": params}}],
+                "tool_choice": "required"}
+
+        def check(arguments):
+            return self.traffic.wrong_call(body, [self.call("fn_s", json.dumps(arguments))])
+        self.assertIsNone(check(good))
+        for change, why in ((("n", "3"), "not a integer"), (("n", True), "not a integer"), (("city", 4), "not a string"),
+                            (("kind", "c"), "enum"), (("city", "Reykjavik"), "maxLength"),
+                            (("tags", [True, False, True]), "maxItems"), (("tags", [1]), "not a boolean"),
+                            (("loc", {}), "arguments.loc without its required"), (("loc", [1]), "not a JSON object"),
+                            (("extra", 1), "undeclared"), (("loc", {"lat": 1, "lon": 2}), "undeclared")):
+            with self.subTest(change=change):
+                self.assertIn(why, check({**good, change[0]: change[1]}))
+        # Without strict only the object and its required keys are checked.
+        body["tools"][0]["function"]["strict"] = False
+        self.assertIsNone(check({**good, "n": "3", "extra": 1}))
+        self.assertIn("required", check({**good, "loc": {}}))
+
+    def test_a_named_tool_choice_allows_only_that_tool(self):
+        tool_b = {"type": "function", "function": {"name": "fn_b", "parameters": {
+            "type": "object", "properties": {"y": {"type": "integer"}}, "required": ["y"]}}}
+        body = {"tools": [self.body["tools"][0], tool_b], "tool_choice": {"type": "function", "function": {"name": "fn_b"}}}
+        self.assertIn("not one of", self.traffic.wrong_call(body, [self.call("fn_a", '{"x": "y"}')]))
+        self.assertIsNone(self.traffic.wrong_call(body, [self.call("fn_b", '{"y": 1}')]))
+        body["tool_choice"] = "required"
+        self.assertIsNone(self.traffic.wrong_call(body, [self.call("fn_a", '{"x": "y"}')]))
+
+
+class ToolBurstSchemaTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        import tool_burst
+
+        self.tb = tool_burst
+
+    def objects(self, node):
+        if node.get("type") == "object":
+            yield node
+            for p in node["properties"].values():
+                yield from self.objects(p)
+        elif node.get("type") == "array":
+            yield from self.objects(node["items"])
+
+    def leaves(self, node):
+        if node.get("type") == "object":
+            for p in node["properties"].values():
+                yield from self.leaves(p)
+        elif node.get("type") == "array":
+            yield node
+            yield from self.leaves(node["items"])
+        else:
+            yield node
+
+    def test_schemas_are_strict_and_bounded_and_prompts_fit_the_context(self):
+        import random
+        for seed in range(20):
+            body = self.tb.request(random.Random(seed), seed, 1000, 200000, tools=40, context_length=131072)
+            self.assertLessEqual(len(body["messages"][0]["content"].split()),
+                                 131072 - 8192 - len(json.dumps(body["tools"])) // 2 + 10)
+            for tool in body["tools"]:
+                self.assertIs(tool["function"]["strict"], True)
+                for obj in self.objects(tool["function"]["parameters"]):
+                    self.assertEqual(sorted(obj["required"]), sorted(obj["properties"]))
+                    self.assertIs(obj["additionalProperties"], False)
+                for leaf in self.leaves(tool["function"]["parameters"]):
+                    if leaf["type"] == "string" and "enum" not in leaf:
+                        self.assertIn("maxLength", leaf)
+                    if leaf["type"] == "array":
+                        self.assertIn("maxItems", leaf)
+
+    def test_the_default_min_ok_is_a_tenth_of_the_burst_and_at_least_2(self):
+        self.assertEqual([self.tb.default_min_ok(n) for n in (1, 8, 20, 50, 64)], [1, 2, 2, 5, 7])
+
+    def test_a_run_with_neither_polls_nor_a_caller_check_fails(self):
+        args = self.tb.parser().parse_args(["--url", "http://x", "--health-checked-by", "x"])
+        self.assertIn("neither", " ".join(self.tb.gates([], 1.0, {"checked_by": ""}, args)))
+        self.assertEqual(self.tb.gates([], 1.0, {"checked_by": "restart counts"}, args), [])
+
+    def test_a_run_without_a_recorded_poll_fails(self):
+        args = self.tb.parser().parse_args(["--url", "http://x", "--health-url", "http://h"])
+        health = self.tb.health_summary([], args.health_max_s)
+        self.assertIn("no poll", " ".join(self.tb.gates([], 1.0, health, args)))
 
 
 class ThinkingKwargTests(unittest.TestCase):
@@ -693,3 +969,6 @@ class ThinkingKwargTests(unittest.TestCase):
         self.assertEqual((sc.thinking_kwarg, sc.thinking_default), ("enable_thinking", "off"))
         self.assertEqual(oracle_replay.parser().parse_args(["d.jsonl"]).model, "dsv41")
 
+
+if __name__ == "__main__":
+    unittest.main()

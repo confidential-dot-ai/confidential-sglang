@@ -1,11 +1,14 @@
-"""Mixed chat traffic and per-request outcome classes, shared by soak, overload and fault.
+"""Mixed chat traffic and per-request outcome classes, shared by soak, overload, fault and tool_burst.
 
 The mix: short chat, long prompts (6K-80K tokens), tool calls, thinking,
 streams read to the end, and streams the client drops early, with varied
 sampling. Every request ends in exactly one class:
 
   ok        200 and a usable answer
-  bad       200 but the answer is wrong (a tool call request without a tool call)
+  bad       200 but the answer is wrong (a tool call request without a tool call, a
+            call of a function the request did not offer or its named tool_choice
+            did not name, or arguments that are not a JSON object with the function's
+            required keys or, for a strict function, do not follow its schema)
   429       refused for load or a key limit (expected under overload)
   4xx       any other client error
   5xx       server error
@@ -167,7 +170,9 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
                     if not m.get("tool_calls"):
                         row["cls"], row["err"] = "bad", "no tool call: " + (m.get("content") or "")[:100]
                     else:
-                        json.loads(m["tool_calls"][0]["function"]["arguments"])
+                        wrong = wrong_call(body, m["tool_calls"])
+                        if wrong:
+                            row["cls"], row["err"] = "bad", wrong[:200]
     except asyncio.TimeoutError:
         row["cls"], row["err"] = "timeout", f"no answer in {timeout} s"
     except aiohttp.ClientError as e:
@@ -178,6 +183,68 @@ async def send(session, url, model, kind, stream, body, rnd, t0, timeout):
     row["end"] = time.time() - t0
     row["lat"] = round(row["end"] - row["start"], 3)
     return row
+
+
+def wrong_call(body, calls):
+    """Why the tool calls do not fit the request, or None: each must name one of its tools (the one a named
+    tool_choice asks for) with arguments that are a JSON object holding that tool's required keys, and for a
+    strict tool follow its schema."""
+    tools = {t["function"]["name"]: t["function"] for t in body.get("tools") or []}
+    choice = body.get("tool_choice")
+    allowed = {choice["function"]["name"]} if isinstance(choice, dict) else set(tools)
+    for call in calls:
+        name = call["function"]["name"]
+        if name not in allowed:
+            return f"called {name}, not one of {sorted(allowed)[:3]}"
+        params = {"type": "object", **(tools[name].get("parameters") or {})}
+        why = mismatch(params, json.loads(call["function"]["arguments"]), tools[name].get("strict") is True)
+        if why:
+            return f"{name}: {why}"
+    return None
+
+
+SCALARS = {"string": (str,), "integer": (int,), "number": (int, float), "boolean": (bool,)}
+
+
+def mismatch(schema, value, strict, path="arguments"):
+    """Why value does not follow schema, or None. An object must hold its required keys at every level; under a
+    strict schema every value also has its declared type, enum, maxLength and maxItems, and an object with
+    additionalProperties false has no other key."""
+    kind = schema.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return f"{path} is not a JSON object"
+        missing = set(schema.get("required") or []) - set(value)
+        if missing:
+            return f"{path} without its required {sorted(missing)[:5]}"
+        props = schema.get("properties") or {}
+        extra = set(value) - set(props)
+        if strict and schema.get("additionalProperties") is False and extra:
+            return f"{path} has undeclared {sorted(extra)[:5]}"
+        for key in props.keys() & value.keys():
+            why = mismatch(props[key], value[key], strict, f"{path}.{key}")
+            if why:
+                return why
+        return None
+    if not strict:
+        return None
+    if kind == "array":
+        if not isinstance(value, list):
+            return f"{path} is not an array"
+        if len(value) > schema.get("maxItems", len(value)):
+            return f"{path} has {len(value)} items, over maxItems {schema['maxItems']}"
+        for i, item in enumerate(value):
+            why = mismatch(schema.get("items") or {}, item, strict, f"{path}[{i}]")
+            if why:
+                return why
+        return None
+    if kind in SCALARS and (not isinstance(value, SCALARS[kind]) or (kind != "boolean" and isinstance(value, bool))):
+        return f"{path} is not a {kind}: {json.dumps(value)[:40]}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{path} is not one of its enum: {json.dumps(value)[:40]}"
+    if kind == "string" and len(value) > schema.get("maxLength", len(value)):
+        return f"{path} is longer than maxLength {schema['maxLength']}"
+    return None
 
 
 def error_code(text):
