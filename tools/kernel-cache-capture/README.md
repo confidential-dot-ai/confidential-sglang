@@ -164,7 +164,11 @@ captured again.
    top-level `nv/` (the CUDA cache, the only one the NVIDIA driver keys),
    replaces every symbolic link with its target's bytes, and keeps empty files
    (commit markers). Then the framework's `scripts/kernel-cache-manifest.py`
-   writes `manifest.json`, both in the engine image with no network.
+   writes `manifest.json`, both in the engine image with no network. The
+   manifest leaves out run-time state (locks, logs, pid files; a seeded
+   `torch_extensions/<name>/lock` hangs a worker, a read-only
+   `flashinfer_jit.log` fails the FlashInfer import), so use a framework
+   release that has confidential-dot-ai/confidential-inference#532.
    Only regular files inside the seed tree go into `seed.tar`: a manifest path
    that is absolute, has a `.` or `..` part, starts with `-` or goes through a
    link stops the capture.
@@ -226,7 +230,10 @@ driver, phase times, the spec changes) and `logs.tar.gz`.
 - `--manifest-script`: `scripts/kernel-cache-manifest.py` of the
   confidential-inference release that will deploy the seed (the workflow
   takes its commit SHA, `framework_ref`, which must be on
-  confidential-inference's `main`). Before connecting to the builder the tool
+  confidential-inference's `main`). It must include
+  confidential-dot-ai/confidential-inference#532: an older script keeps
+  run-time state (locks, logs, pid files) in the manifest and so in the seed,
+  and the check below does not detect that. Before connecting to the builder the tool
   runs it on a one-file cache and stops unless it writes the expected
   revision and files (`--skip-manifest-check` leaves that to the caller, as
   the workflow's capture job does: its check job ran it without secrets).
