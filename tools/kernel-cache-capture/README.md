@@ -223,7 +223,9 @@ connecting to the builder, with `--key fingerprint` after **fingerprint**.
    64 GiB `/dev/shm`, all GPUs through CDI, its own internal Docker network
    (`kernel-cache-<work id>`: no route out and no published port, so the
    workers, which bind `0.0.0.0` as the chart says, are reachable only from
-   the builder itself), a fresh `/tmp`, the model at the
+   the builder itself; nothing in the pair downloads: the model is the local
+   volume, and `--verify-seed` unpacks the uploaded `seed.tar` before the
+   start), a fresh `/tmp`, the model at the
    gate's path, `/sys/dev/block` and `/sys/devices/virtual/block` read-only so
    the unmodified gate sees the mapping (with `--verify-seed`, the seed is
    unpacked into the kernel cache directory first). `guest/run_pair.py` runs the image's
@@ -359,6 +361,12 @@ pinned manifest) and so trusts the builder (Who is trusted).
   (`/var/lib/kernel-cache-capture/<first 12 hex of the digest>-<plan>-<UTC time>`, or a new
   `--work`).
 - SSH as root, or as a user with passwordless `sudo`.
+- On builders whose Docker bridge MTU (1500, or 1420 on some images) is above
+  the NIC's (1320 on some cloud GPU VMs), large downloads from inside a bridge
+  container stall. The capture downloads nothing inside containers (dockerd
+  pulls the image on the host network), so it is not affected; a change that
+  adds such a download needs host networking or a network created with
+  `com.docker.network.driver.mtu` set to the NIC's MTU.
 
 The builder is a trust boundary for the model and for the seed. Its root
 can read the model weights (the volume is dm-verity, not encrypted) and
