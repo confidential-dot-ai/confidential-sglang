@@ -15,8 +15,8 @@ use crate::{
     app_context::AppContext,
     config::types::RetryConfig,
     core::{
-        is_retryable_status, is_worker_fault, AttachedBody, ConnectionMode, RetryExecutor, Worker, WorkerLoadGuard,
-        WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
+        is_retryable_status, is_worker_fault, AttachedBody, ConnectionMode, RetryExecutor, Worker,
+        WorkerLoadGuard, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::{
         events::{self, Event},
@@ -673,8 +673,11 @@ impl Router {
                     response
                 }
                 Err(e) => {
+                    // A dropped body mid-read is a transport fault: 502 so it
+                    // counts against the worker's breaker and is retried on
+                    // another worker, unlike an answered 500.
                     let error_msg = format!("Failed to get response body: {}", e);
-                    error::internal_error("read_response_body_failed", error_msg)
+                    error::bad_gateway("read_response_body_failed", error_msg)
                 }
             };
 
@@ -751,46 +754,32 @@ fn convert_reqwest_error(e: reqwest::Error) -> Response {
         .unwrap_or_else(|| "unknown".to_string());
     let message = format!("{}. URL: {}", e, url);
 
-    // TODO improve error status code
+    // A reqwest error with an upstream HTTP status is a worker answer; keep
+    // it. Every other reqwest error is the router failing to get a clean
+    // answer from the worker (connect refused/reset, a dropped or
+    // undecodable body, a bad request build): that is a transport fault, so
+    // it is reported as 502 (not 500) — a 502 counts against the worker's
+    // breaker and `is_retryable_status` retries it on another worker, while an
+    // answered 500 (the worker's own per-request error) is not retried. A
+    // timeout stays 504.
     let (status, code) = if let Some(upstream_status) = e.status() {
         (upstream_status, "call_upstream_status_error")
     } else if e.is_builder() {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_builder_error",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_builder_error")
     } else if e.is_request() {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_request_error",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_request_error")
     } else if e.is_redirect() {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_redirect_error",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_redirect_error")
     } else if e.is_body() {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_body_error",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_body_error")
     } else if e.is_decode() {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_decode_error",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_decode_error")
     } else if e.is_timeout() {
         (StatusCode::GATEWAY_TIMEOUT, "call_upstream_timeout")
     } else if e.is_connect() {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_connection_failed",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_connection_failed")
     } else {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "call_upstream_request_failed",
-        )
+        (StatusCode::BAD_GATEWAY, "call_upstream_request_failed")
     };
 
     error::create_error(status, code, message)

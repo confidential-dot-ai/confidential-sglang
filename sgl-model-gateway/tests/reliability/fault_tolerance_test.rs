@@ -16,7 +16,9 @@ use serde_json::json;
 use smg::config::{CircuitBreakerConfig, RetryConfig};
 use tower::ServiceExt;
 
-use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
+use crate::common::{
+    mock_worker::set_fail_status_code, AppTestContext, TestRouterConfig, TestWorkerConfig,
+};
 
 #[cfg(test)]
 mod fault_tolerance_tests {
@@ -41,10 +43,14 @@ mod fault_tolerance_tests {
             },
         );
 
+        // A down worker answers 502 (an unreachable upstream, a transport
+        // fault the router retries onto a healthy worker). An answered 500 is
+        // the worker's own per-request error and is not retried across workers.
+        set_fail_status_code(20100, 502);
         let ctx = AppTestContext::new_with_config(
             config,
             vec![
-                TestWorkerConfig::flaky(20100, 1.0), // Always fails
+                TestWorkerConfig::flaky(20100, 1.0), // Down (502)
                 TestWorkerConfig::healthy(20101),    // Always succeeds
             ],
         )
@@ -265,10 +271,15 @@ mod fault_tolerance_tests {
             },
         );
 
+        // Partial failure: a worker that intermittently drops the upstream
+        // (502, a transport fault the router retries onto the healthy worker,
+        // and whose consecutive failures open its breaker). An answered 500 is
+        // a per-request error and is not retried across workers.
+        set_fail_status_code(20108, 502);
         let ctx = AppTestContext::new_with_config(
             config,
             vec![
-                TestWorkerConfig::flaky(20108, 0.5), // 50% failure rate
+                TestWorkerConfig::flaky(20108, 0.5), // 50% transient 502
                 TestWorkerConfig::healthy(20109),    // Always succeeds
             ],
         )
