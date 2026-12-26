@@ -179,6 +179,24 @@ class FetchModelTests(unittest.TestCase):
         self.assertFalse((self.cache / "planted.py").exists())
         self.assertFalse((self.cache / "junk").exists())
 
+    def test_fetch_of_more_files_than_the_open_file_limit(self) -> None:
+        # A kernel cache seed has thousands of files. fetch-model opened every one
+        # before downloading any and failed with "Too many open files" at 1024.
+        FakeHub.files = {f"cache/{index:04d}.bin": b"%d\n" % index for index in range(1100)}
+        result = self.fetch_model("manifest", "--repository", REPOSITORY, "--revision", REVISION)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.manifest.write_bytes(result.stdout)
+        # The limit is set in the child before exec: preexec_fn is unsafe with FakeHub's threads.
+        limited = ["python3", "-c", "import os, resource, sys; resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256)); "
+                   "os.execvp(sys.argv[1], sys.argv[1:])"]
+        command = [*limited, "python3", str(FETCH), "--endpoint", self.endpoint, "fetch", "--path", str(self.cache),
+                   "--manifest", str(self.manifest), "--manifest-sha256", hashlib.sha256(result.stdout).hexdigest(),
+                   "--revision-metadata", METADATA]
+        result = subprocess.run(command, capture_output=True, timeout=60)
+        self.assertEqual(0, result.returncode, result.stderr)
+        for name, body in FakeHub.files.items():
+            self.assertEqual(body, (self.cache / name).read_bytes())
+
     def test_unpinned_manifest_is_refused(self) -> None:
         result = self.fetch("0" * 64)
         self.assertNotEqual(0, result.returncode)

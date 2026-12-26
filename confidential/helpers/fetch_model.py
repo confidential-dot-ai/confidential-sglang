@@ -241,6 +241,11 @@ def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int
     Each file is written to <target>.partial, checked against its SHA-256 once
     all its ranges are written, and only then renamed into place. The first
     failure (by file name) is raised with its details.
+
+    A file is opened when its first range starts and closed when its last range
+    ends. Ranges start in file order, so at most CONNECTIONS + 1 files are open
+    at once, whatever the number of files (a kernel cache has thousands, more
+    than the usual limit of 1024 open files).
     """
     lock = threading.Lock()
     left: dict[str, int] = {}
@@ -248,9 +253,6 @@ def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int
     failed: dict[str, FetchError] = {}
     chunks = []
     for name, path, target, digest, size in jobs:
-        partial = target.with_name(target.name + ".partial")
-        fds[name] = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-        os.ftruncate(fds[name], size)
         starts = list(range(0, size, CHUNK)) or [0]
         left[name] = len(starts)
         chunks += [(name, path, start, min(size, start + CHUNK) - 1, len(starts) == 1) for start in starts]
@@ -276,11 +278,22 @@ def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int
     with concurrent.futures.ThreadPoolExecutor(max_workers=HASHERS) as hashers:
         checks = []
 
+        def open_partial(name: str) -> int:
+            with lock:
+                if name not in fds:
+                    target, _digest, size = info[name]
+                    fds[name] = os.open(target.with_name(target.name + ".partial"),
+                                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                    os.ftruncate(fds[name], size)
+                return fds[name]
+
         def run(chunk: tuple[str, str, int, int, bool]) -> None:
             name, path, start, end, whole = chunk
             try:
-                if name not in failed and end >= start:
-                    fetch_range(endpoints, name, path, fds[name], start, end, whole)
+                if name not in failed:
+                    fd = open_partial(name)
+                    if end >= start:
+                        fetch_range(endpoints, name, path, fd, start, end, whole)
             except FetchError as error:
                 failed.setdefault(name, error)
             except OSError as error:
@@ -289,7 +302,10 @@ def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int
                 left[name] -= 1
                 finished = left[name] == 0
             if finished:
-                os.close(fds[name])
+                with lock:
+                    fd = fds.pop(name, None)
+                if fd is not None:
+                    os.close(fd)
                 checks.append(hashers.submit(verify, name))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=CONNECTIONS) as pool:
