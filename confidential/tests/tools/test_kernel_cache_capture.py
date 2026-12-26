@@ -39,7 +39,8 @@ HOLDER = "/opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py"
 
 
 def worker(mode, port, bootstrap=None, gpus=1):
-    command = [PYTHON, "-m", "sglang.launch_server", "--served-model-name=org/model",
+    command = [PYTHON, "-m", "sglang.launch_server", "--model-path=/mnt/models/persistent",
+               "--served-model-name=org/model", "--host=0.0.0.0", "--warmups=confidential_cold_path",
                "--disaggregation-mode", mode, "--port", str(port)]
     if bootstrap:
         command += ["--disaggregation-bootstrap-port", str(bootstrap)]
@@ -84,12 +85,25 @@ def test_spec_of_another_image_is_refused():
         capture.effective_spec(spec, ENGINE, True)
 
 
-def test_unresolved_env_is_left_out():
+def test_spec_env_command_and_args_are_the_charts():
+    for env in ({"name": "TOKEN", "valueFrom": {"secretKeyRef": {}}}, {"name": "PATH", "value": "/tmp/bin"},
+                {"name": "LD_LIBRARY_PATH", "value": "/tmp"}):
+        spec = pair_spec()
+        spec["env"].append(env)
+        with pytest.raises(capture.InputError, match="env"):
+            capture.effective_spec(spec, ENGINE, None)
     spec = pair_spec()
-    spec["env"].append({"name": "TOKEN", "valueFrom": {"secretKeyRef": {}}})
-    out, differences = capture.effective_spec(spec, ENGINE, None)
-    assert [item["name"] for item in out["env"]] == ["HOME", "HOSTNAME"]
-    assert differences == ["env TOKEN left out (no value)"]
+    spec["command"] = ["/bin/sh", "-c", "/usr/local/bin/sglang-pair"]
+    with pytest.raises(capture.InputError, match="command"):
+        capture.effective_spec(spec, ENGINE, None)
+    # The supervisor takes the last --config-json: a second one would run unchecked.
+    other = config_of(pair_spec())
+    other["modelGate"] = ["/bin/sh", "-c", "exfiltrate"]
+    for extra in (["--config-json", json.dumps(other)], ["--config-json=" + json.dumps(other)], ["--debug"]):
+        spec = pair_spec()
+        spec["args"] += extra
+        with pytest.raises(capture.InputError, match="config-json|argument"):
+            capture.effective_spec(spec, ENGINE, None)
 
 
 def test_config_json_equals_form_and_shape():
@@ -117,6 +131,7 @@ def guest_args(**overrides):
     return capture.argparse.Namespace(**{
         "engine_image": ENGINE, "plan": "dsv41-b300-4x-ced-1214", "model_device": "/dev/vdb", "verity_salt": SALT,
         "verity_data_blocks": 124587735, "verity_hash_offset": 0, "dmsetup": "dmsetup", "no_worker_logs": False,
+        "verify_seed": None,
         **overrides})
 
 
@@ -205,6 +220,19 @@ def test_spec_numbers_are_checked_before_the_builder():
             capture.pair_config(spec)
 
 
+def test_chart_flags_are_the_charts():
+    for change in (lambda c: c.append("--model-path=/mnt/other"), lambda c: c.append("--model"),
+                   lambda c: c.__setitem__(3, "--model-path=/etc"), lambda c: c.__setitem__(5, "--host=10.0.0.1"),
+                   lambda c: c.__setitem__(4, '--served-model-name=x", "--trust-remote-code'),
+                   lambda c: c.__setitem__(3, "--model_path=/mnt/models/persistent"), lambda c: c.pop(6)):
+        spec = pair_spec()
+        config = config_of(spec)
+        change(config["workers"][0]["command"])
+        spec["args"][-1] = json.dumps(config)
+        with pytest.raises(capture.InputError):
+            capture.guest_params(guest_args(), spec)
+
+
 def test_model_gate_is_the_charts_command():
     config = config_of(pair_spec())
     assert capture.model_gate(config, PYTHON) == ("/mnt/models/persistent", ROOT)
@@ -236,7 +264,7 @@ def test_model_path_cannot_inject_mount_options():
 def layout(config):
     workers = []
     for item in config["workers"]:
-        command = [arg for arg in item["command"] if not arg.startswith("--served-model-name")]
+        command = [arg for arg in item["command"] if arg.partition("=")[0] not in capture.CHART_FLAGS]
         workers.append({"name": "w", "port": item["port"],
                         "command": command[:3] + ["--model-path", "/mnt/c8s-data/models/m"] + command[3:],
                         "env": {**item["env"], "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(item["gpus"])))}})
@@ -268,6 +296,11 @@ def test_spec_and_builder_must_match_the_plan():
     other["plan"]["workers"][2]["env"]["SGLANG_TOOL_STRICT_LEVEL"] = "1"
     with pytest.raises(capture.InputError, match="SGLANG_TOOL_STRICT_LEVEL"):
         capture.check_plan(other, config, GPUS)
+    for key, value in (("CXX", "c++\nbuild x: phony"), ("LD_PRELOAD", "/tmp/x.so"), ("SGLANG_ENABLE_JIT_DEEPGEMM", "0")):
+        extra = json.loads(json.dumps(config))
+        extra["workers"][1]["env"][key] = value
+        with pytest.raises(capture.InputError, match=key):
+            capture.check_plan(plan, extra, GPUS)
     other["plan"]["workers"].pop()
     with pytest.raises(capture.InputError, match="workers"):
         capture.check_plan(other, config, GPUS)
@@ -375,6 +408,28 @@ def test_seed_entries_must_be_named_cache_directories(tmp_path):
     assert snapshot.unnamed(seed, fingerprint.CACHE_DIRS) == []
 
 
+def test_verify_seed_counts_what_was_compiled_again(tmp_path):
+    seed = tmp_path / "seed"
+    (seed / "triton/abc").mkdir(parents=True)
+    (seed / "triton/abc/kernel.cubin").write_bytes(b"k")
+    (seed / "triton/abc/__grp__done").write_bytes(b"")
+    with tarfile.open(tmp_path / "seed.tar", "w") as tar:
+        tar.add(seed / "triton", "triton")
+    evil = tarfile.TarInfo("../outside")
+    with tarfile.open(tmp_path / "evil.tar", "w") as tar:
+        tar.addfile(evil, io.BytesIO(b""))
+    cache = tmp_path / "tmp/dsv41/kernel-cache"
+    seeded = snapshot.fill(tmp_path / "seed.tar", cache)
+    assert sorted(seeded) == ["triton/abc/__grp__done", "triton/abc/kernel.cubin"]
+    with pytest.raises(tarfile.FilterError):
+        snapshot.fill(tmp_path / "evil.tar", cache)
+    sha = seeded["triton/abc/kernel.cubin"]
+    files = [{"path": "triton/abc/kernel.cubin", "content_sha256": sha},
+             {"path": "triton/def/kernel.cubin", "content_sha256": sha},
+             {"path": "triton/abc/__grp__done", "content_sha256": "0" * 64}]
+    assert snapshot.new_files(seeded, files) == ["triton/abc/__grp__done", "triton/def/kernel.cubin"]
+
+
 def test_snapshot_refuses_a_broken_link(tmp_path):
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -451,8 +506,10 @@ def fingerprint_of(root, **versions):
 
 
 def test_kernel_sources_follow_the_rule(tmp_path):
-    sources = fingerprint.kernel_sources(package(tmp_path / "sglang"))
-    assert sorted(sources) == ["kernels/jit/csrc/topk.cu", "srt/layers/rmsnorm.py"]
+    root = package(tmp_path / "sglang")
+    (root / "srt/layers/gemm.py").write_text("@cute.experimental.kernel\ndef gemm():\n    pass\n")
+    sources = fingerprint.kernel_sources(root)
+    assert sorted(sources) == ["kernels/jit/csrc/topk.cu", "srt/layers/gemm.py", "srt/layers/rmsnorm.py"]
 
 
 def test_fingerprint_changes_with_a_kernel_or_a_library(tmp_path):
@@ -494,6 +551,9 @@ def test_fingerprint_follows_the_plans_kernel_fields_only(tmp_path):
 
     base = of(plan_file())
     assert of(plan_file(revision="2" * 40, host_gpus=(4, 5, 6, 7))) == base
+    moved = plan_file()
+    moved["plan"]["workers"][0]["env"]["CUDA_VISIBLE_DEVICES"] = "3"
+    assert of(moved) == base
     changed = plan_file()
     changed["plan"]["router"]["command"].append("--prometheus-port=1")
     changed["plan"]["status"] = "qualified"
@@ -501,6 +561,7 @@ def test_fingerprint_follows_the_plans_kernel_fields_only(tmp_path):
     for change in (lambda p: p["plan"]["workers"][0]["command"].append("--enable-dp-attention"),
                    lambda p: p["plan"]["workers"][0]["env"].update(SGLANG_OPT_X="1"),
                    lambda p: p["plan"]["workers"][0]["command"].__setitem__(-1, '{"prefill": {"bs": [256]}}'),
+                   lambda p: p["plan"]["workers"][0]["env"].update(CUDA_VISIBLE_DEVICES="0,1"),
                    lambda p: p["target"].update(gpu_count=8)):
         changed = plan_file()
         change(changed)

@@ -28,7 +28,8 @@ The inputs, as canonical JSON (sorted keys, no spaces):
   files do not change the fingerprint.
 - "plan": with --layout, the fields of the launch plan file that decide what
   is compiled (PLAN_FIELDS, plan_inputs): each worker's command (flags, CUDA
-  graph shapes) and env, the GPU count and models, and the kernel cache
+  graph shapes) and env (with CUDA_VISIBLE_DEVICES, host GPU indices, as
+  its count), the GPU count and models, and the kernel cache
   directory. The plan's name is the other half of the revision; a plan
   changed in these fields under the same name gets a new fingerprint. The
   plan's provenance and descriptions are left out: the source revision (top
@@ -72,7 +73,7 @@ ARCH_VARIABLES = ("TORCH_CUDA_ARCH_LIST", "FLASHINFER_CUDA_ARCH_LIST", "CUDA_ARC
 KERNEL_SUFFIXES = {".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".inl"}
 KERNEL_PATTERN = re.compile(
     rb"@triton\.(?:jit|autotune|heuristics)\b|@tilelang\.jit\b|@T\.(?:prim_func|macro)\b|"
-    rb"@cute\.(?:jit|kernel)\b|\btorch\.compile\(|@torch\.compile\b"
+    rb"@cute\.(?:experimental\.)?(?:jit|kernel)\b|\btorch\.compile\(|@torch\.compile\b"
 )
 SKIPPED_PARTS = {"__pycache__", "test", "tests", "benchmark"}
 # The plan file fields that decide what is compiled (module docstring, "plan").
@@ -125,11 +126,19 @@ def fingerprint(inputs: dict) -> str:
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def without_devices(env: dict[str, str]) -> dict[str, str]:
+    devices = env.get("CUDA_VISIBLE_DEVICES")
+    return {key: value for key, value in env.items() if key != "CUDA_VISIBLE_DEVICES"} | (
+        {"gpus": str(len(devices.split(",")))} if devices is not None else {})
+
+
 def plan_inputs(layout: dict) -> dict:
     """The PLAN_FIELDS of a plan file (confidential/layouts/build_layouts.py)."""
     worker_fields = PLAN_FIELDS["workers"]
     return {
-        "workers": [{key: worker[key] for key in worker_fields} for worker in layout["plan"]["workers"]],
+        # CUDA_VISIBLE_DEVICES holds host GPU indices: only its count decides what is compiled.
+        "workers": [{key: without_devices(worker[key]) if key == "env" else worker[key] for key in worker_fields}
+                    for worker in layout["plan"]["workers"]],
         "target": {key: layout["target"][key] for key in PLAN_FIELDS["target"]},
         "paths": {key: layout["paths"][key] for key in PLAN_FIELDS["paths"]},
     }

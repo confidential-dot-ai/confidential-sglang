@@ -2,6 +2,7 @@
 """Copy a warm kernel cache into a seed tree that fetch-model can serve.
 
     snapshot.py --cache /tmp/dsv41/kernel-cache --out /seed > materialized.json
+    snapshot.py --cache /tmp/dsv41/kernel-cache --fill seed.tar > seeded.json
 
 Runs in the engine image (capture.sh snapshot), with the capture's /tmp mounted
 read-only, so a link into the image (FlashInfer's generated sources point into
@@ -24,11 +25,13 @@ It prints the links it replaced as JSON.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import stat
 import sys
+import tarfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -77,6 +80,22 @@ def unnamed(seed: Path, names: Iterable[str]) -> list[str]:
     return sorted(path.name for path in seed.iterdir() if path.name not in names or path.is_symlink() or not path.is_dir())
 
 
+def fill(seed_tar: Path, cache: Path) -> dict[str, str]:
+    """Unpack a seed.tar of an earlier capture into `cache` (regular files and directories only)
+    and return the SHA-256 of each file by path: the seed a --verify-seed capture starts from."""
+    cache.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(seed_tar) as tar:
+        tar.extractall(cache, filter="data")
+    return {path.relative_to(cache).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(cache.rglob("*")) if path.is_file()}
+
+
+def new_files(seeded: dict[str, str], files: list[dict]) -> list[str]:
+    """The manifest files that the seed did not hold with the same content: what the start and
+    the smoke chat compiled although the seed was in place."""
+    return sorted(f["path"] for f in files if seeded.get(f["path"]) != f["content_sha256"])
+
+
 def snapshot(cache: Path, out: Path) -> list[dict]:
     if not cache.is_dir():
         raise SnapshotError(f"{cache} is not a directory")
@@ -113,8 +132,12 @@ def snapshot(cache: Path, out: Path) -> list[dict]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--fill", type=Path, help="unpack this seed.tar into --cache and print its files' SHA-256")
     args = parser.parse_args()
+    if args.fill:
+        json.dump(fill(args.fill, args.cache), sys.stdout, indent=1)
+        return 0
     try:
         replaced = snapshot(args.cache, args.out)
     except (SnapshotError, OSError) as error:

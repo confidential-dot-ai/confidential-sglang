@@ -24,15 +24,19 @@ not part of the image release; whoever rolls out a release that enables
 
 1. Capture the seed of each image and plan the release deploys (this tool).
 2. Publish it (below) and pin its `manifest.json` in the release's values.
-3. Accept it with one seeded start of the pair on the plan's GPUs before the
-   deployment rolls out: the seed is accepted when the workers log no
-   `jit_compile` event after `worker_ready` and no autotuner line (a validated
-   seeded 4x B300 start logged 0 autotuner lines, against 154 cold).
+3. Accept it before the deployment rolls out: run the capture again for the
+   same image and plan with `--verify-seed <seed.tar>`. The pair then starts
+   with the seed unpacked in its kernel cache directory, as a seeded
+   deployment does, and runs the same smoke chat; `summary.json` `verify`
+   counts the cache files (those the manifest keeps) that the start and the
+   chat wrote anew or changed. The seed is accepted when `verify.new_files`
+   is 0; record the revision, `manifest_sha256` and the verify run's
+   `summary.json` with the release. The output of a verify run is not
+   published.
 
 The capture itself checks a cold pair, not the seed: its smoke chat shows the
 pair served, and a seed holds what the pair compiled during its start and that
-chat. Kernels that only other request shapes compile are not in it; step 3
-shows how much is left.
+chat. Kernels that only other request shapes compile are not in it.
 
 A seed is captured on one GPU model of the plan's `target.gpu_models` (the
 builder's, recorded in `summary.json` `gpus`). The compiler caches key their
@@ -100,8 +104,9 @@ files are served.
 
 ### Is a seed stale?
 
-A seeded start that fails the acceptance check above (a `jit_compile` event
-after `worker_ready`, or an autotuner line) means the seed does not cover
+A verify run (above) with new files, or a seeded deployment whose pair
+emits `jit_compile` events (the supervisor's events, after `worker_ready`)
+or whose worker logs have autotuner lines, means the seed does not cover
 this image: capture a new one, and add the input that changed to the
 fingerprint.
 
@@ -129,7 +134,8 @@ captured again.
    spec exists, the model device exists. A driver that hangs at boot fails
    here; restart the builder and run again.
 2. **fingerprint**: pull the engine image by digest, compute its kernel
-   fingerprint, which names the seed, and read the plan from the image. The
+   fingerprint (the seed's name with `--key fingerprint`), and read the plan
+   from the image. The
    capture stops unless the plan exists, each worker of the spec runs its plan
    worker's flags (except those the chart sets: model path and name, host,
    warmups) and env (except `CUDA_VISIBLE_DEVICES` and `SGLANG_HOST_IP`, set by
@@ -143,7 +149,8 @@ captured again.
    uid 1001, all capabilities dropped, no new privileges, private IPC and PID,
    64 GiB `/dev/shm`, all GPUs through CDI, a fresh `/tmp`, the model at the
    gate's path, `/sys/dev/block` and `/sys/devices/virtual/block` read-only so
-   the unmodified gate sees the mapping. `guest/run_pair.py` runs the image's
+   the unmodified gate sees the mapping (with `--verify-seed`, the seed is
+   unpacked into the kernel cache directory first). `guest/run_pair.py` runs the image's
    own `sglang-pair` and only sends worker and gate output to log files
    (`--no-worker-logs` runs the supervisor unpatched, for an image whose
    supervisor the patch no longer fits).
@@ -190,8 +197,15 @@ driver, phase times, the spec changes) and `logs.tar.gz`.
   (`image`, `command`, `args`, `env`), for example from `helm template` of the
   confidential-inference chart with the release's values. The tool refuses a
   spec of another image digest or plan. It must hold no secret values: the
-  spec is copied to the builder and, in the workflow, is a public input. An
-  env entry without a value (a `valueFrom`) is left out. With
+  spec is copied to the builder and, in the workflow, is a public input. Its
+  command, args and env must be the chart's: `<python>
+  /usr/local/bin/sglang-pair`, one `--config-json` and a `--run-dir` below
+  `/tmp`, and only `HOME` and `HOSTNAME` as plain values. Each worker's env
+  must be exactly its plan worker's (without `CUDA_VISIBLE_DEVICES` and
+  `SGLANG_HOST_IP`), and the flags the chart sets must appear once each as
+  the chart writes them (`--model-path=<the gate's --path>`,
+  `--served-model-name=<name>`, `--host=0.0.0.0`,
+  `--warmups=confidential_cold_path`). With
   `--parallel-start true|false` it sets `parallelStart`; the default `spec`
   keeps the spec's, the deployment's start mode. The changes are recorded in
   `summary.json`. Each worker must set `SGLANG_CACHE_DIR` below `/tmp` and
@@ -224,6 +238,8 @@ driver, phase times, the spec changes) and `logs.tar.gz`.
 - `--key engine|fingerprint` (default `engine`) and
   `--seed-url-template`, for example
   `https://<model server>/<repository>/resolve/{revision}/<a file every seed has>`.
+- `--verify-seed <seed.tar>`: start from that seed and record what was still
+  compiled (Goals and acceptance); it takes no `--seed-url-template`.
 
 `--dry-run` checks the inputs (and the manifest script when given) and
 prints the guest parameters and the spec it would run, without a builder.
@@ -240,7 +256,7 @@ pins, not through where they were built.
   (`--dmsetup` for another path), `curl`, `python3`, `tar`.
 - The model volume attached as a block device, and about 50 GiB free for the
   engine image and the work directory
-  (`/var/lib/kernel-cache-capture/<digest>-<plan>-<UTC time>`, or a new
+  (`/var/lib/kernel-cache-capture/<first 12 hex of the digest>-<plan>-<UTC time>`, or a new
   `--work`).
 - SSH as root, or as a user with passwordless `sudo`.
 
@@ -262,8 +278,9 @@ inputs (it takes only engine images of this repository); the pair spec goes in a
 The workflow runs only from `main`, one capture at a time. Its first job has
 no secrets: `framework-script.sh` checks that `framework_ref` is a commit on
 confidential-inference's `main` and takes the manifest script from it with
-git, then `capture.py --dry-run` checks every input and runs the script's
-check. The capture job, with the builder's secrets, takes the script again
+git, then `capture.py --dry-run` checks the inputs it can check without the
+builder and the image (the plan and GPU checks run on the builder) and runs
+the script's check. The capture job, with the builder's secrets, takes the script again
 the same way and runs no framework code on the runner. It has a 3-hour ready
 timeout within the 6-hour job limit and uploads the output directory
 (`manifest.json`, `seed.tar`, `summary.json`, `fingerprint.json`,

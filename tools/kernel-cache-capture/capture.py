@@ -54,8 +54,13 @@ MOUNT_PATH = re.compile(r"^(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$")
 SUPERVISOR = "/usr/local/bin/sglang-pair"
 # The worker flags the chart sets itself (confidential-inference scripts/recipe-values.py PAIR_CHART_FLAGS).
 CHART_FLAGS = ("--model-path", "--served-model-name", "--host", "--warmups")
+# Their values: --model-path is the model gate's --path, --served-model-name a plain name.
+CHART_HOST, CHART_WARMUP = "0.0.0.0", "confidential_cold_path"
+SERVED_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 # The worker env that sglang-pair sets itself (recipe-values.py PAIR_ENV).
 PAIR_ENV = ("CUDA_VISIBLE_DEVICES", "SGLANG_HOST_IP")
+# The pair container's own env as the chart renders it, the only names the capture runs.
+SPEC_ENV = ("HOME", "HOSTNAME")
 # Compiler caches whose default is outside SGLANG_CACHE_DIR: each worker sets them inside it, as the
 # plans do (confidential/layouts), so the seed holds them.
 CACHE_ENV = ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "FLASHINFER_WORKSPACE_BASE", "CUDA_CACHE_PATH",
@@ -124,17 +129,31 @@ def flag(argv: list[str], name: str) -> str | None:
 
 
 def pair_config(spec: dict) -> tuple[dict, int]:
-    """The supervisor config of the spec and the index of its --config-json argument."""
-    args = spec.get("args") or []
+    """The supervisor config of the spec and the index of its --config-json argument.
+
+    The args must be the chart's: one --config-json (the supervisor takes the last one, so a
+    second could run a config this check never saw) and at most a --run-dir below /tmp."""
+    args = spec.get("args")
+    if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
+        raise InputError("the pair spec's args are not a list of strings")
+    found, skip = [], False
     for index, item in enumerate(args):
-        if item.startswith("--config-json="):
-            config = json.loads(item[len("--config-json="):])
-            break
-        if item == "--config-json" and index + 1 < len(args):
-            config = json.loads(args[index + 1])
-            break
-    else:
-        raise InputError("the pair spec has no --config-json argument")
+        if skip:
+            skip = False
+        elif item.startswith("--config-json="):
+            found.append((index, item[len("--config-json="):]))
+        elif item == "--config-json" and index + 1 < len(args):
+            found.append((index, args[index + 1]))
+            skip = True
+        elif not (item.startswith("--run-dir=/tmp/") and MOUNT_PATH.fullmatch(item[len("--run-dir="):])):
+            raise InputError(f"the pair spec has an argument the capture does not take: {item!r}")
+    if len(found) != 1:
+        raise InputError(f"the pair spec has {len(found)} --config-json arguments, not one")
+    index, text = found[0]
+    try:
+        config = json.loads(text)
+    except ValueError as error:
+        raise InputError(f"the pair spec's --config-json is not JSON: {error}") from None
     if not isinstance(config, dict) or not isinstance(config.get("workers"), list) or not all(
             isinstance(worker, dict) for worker in config["workers"]):
         raise InputError("the pair spec's --config-json is not an object with a workers list")
@@ -179,18 +198,17 @@ def effective_spec(spec: dict, engine_image: str, parallel_start: bool | None) -
     digest = engine_image.split("@", 1)[1]
     if spec.get("image", "").split("@")[-1] != digest:
         raise InputError(f"the pair spec runs {spec.get('image')!r}, not {engine_image}")
-    if SUPERVISOR not in (spec.get("command") or []):
-        raise InputError(f"the pair spec does not run {SUPERVISOR}")
+    command = spec.get("command")
+    if not isinstance(command, list) or len(command) != 2 or command[1] != SUPERVISOR or not isinstance(
+            command[0], str) or MOUNT_PATH.fullmatch(command[0]) is None:
+        raise InputError(f"the pair spec's command is not <python> {SUPERVISOR}: {command!r}")
     env = spec.get("env") or []
-    if not all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in env):
-        raise InputError("the pair spec's env is not a list of objects with a name")
+    if not all(isinstance(item, dict) and set(item) == {"name", "value"} and item["name"] in SPEC_ENV
+               and isinstance(item["value"], str) for item in env):
+        raise InputError(f"the pair spec's env is not plain values of {SPEC_ENV}: {env!r}")
     config, index = pair_config(spec)
     differences = []
     out = json.loads(json.dumps(spec))
-    # An env entry without a value (a secretKeyRef, for example) is left out rather than
-    # materialized: the spec is copied to the builder and is a workflow input.
-    out["env"] = [item for item in env if isinstance(item.get("value"), str)]
-    differences += [f"env {item['name']} left out (no value)" for item in env if not isinstance(item.get("value"), str)]
     if parallel_start is not None and config.get("parallelStart", False) != parallel_start:
         config["parallelStart"] = parallel_start
         differences.append(f"parallelStart set to {str(parallel_start).lower()}")
@@ -298,6 +316,30 @@ def flag_items(command: list[str]) -> list[tuple[str, tuple[str, ...]]]:
     return [(name, tuple(values)) for name, values in items if name not in CHART_FLAGS]
 
 
+def chart_flags(command: list[str], model_path: str) -> None:
+    """The CHART_FLAGS of a worker command: each once, as the chart writes them (--flag=value)."""
+    values = {}
+    for item in command:
+        raw = item.partition("=")[0]
+        name = raw.replace("_", "-")
+        if any(name == chart or chart.startswith(name) and name.startswith("--") and len(name) > 2
+               for chart in CHART_FLAGS):
+            if raw not in CHART_FLAGS or "=" not in item or name in values:
+                raise InputError(f"a worker sets {name} other than once as {name}=<value>")
+            values[name] = item.partition("=")[2]
+    if values.keys() != set(CHART_FLAGS):
+        raise InputError(f"a worker does not set {sorted(set(CHART_FLAGS) - values.keys())}")
+    if (values["--model-path"] != model_path or values["--host"] != CHART_HOST
+            or values["--warmups"] != CHART_WARMUP or SERVED_NAME.fullmatch(values["--served-model-name"]) is None):
+        raise InputError(f"a worker's {values} are not the chart's (--model-path {model_path})")
+
+
+def plan_for(planned: dict, plan_model: str, model: str) -> dict:
+    """The plan worker with each command item and env value that is the plan's model path replaced."""
+    return {**planned, "command": [model if item == plan_model else item for item in planned["command"]],
+            "env": {key: model if value == plan_model else value for key, value in planned["env"].items()}}
+
+
 def check_plan(layout: dict, config: dict, gpus: list[str]) -> None:
     """Refuse a spec that does not run the plan, or a builder without the plan's GPUs.
 
@@ -319,16 +361,14 @@ def check_plan(layout: dict, config: dict, gpus: list[str]) -> None:
         if shape != planned_shape:
             raise InputError(f"worker {index} of the pair spec has role, gpus and port {shape}, "
                              f"plan {name} {planned['name']} {planned_shape}")
-        command = worker.get("command") or []
-        model = flag(command, "--model-path") or layout["paths"]["model"]
-        expected = json.loads(json.dumps(planned).replace(layout["paths"]["model"], model))
+        command = worker["command"]
+        expected = plan_for(planned, layout["paths"]["model"], flag(command, "--model-path"))
         if command[:3] != expected["command"][:3] or flag_items(command[3:]) != flag_items(expected["command"][3:]):
             raise InputError(f"worker {index} of the pair spec does not run the flags of plan {name} {planned['name']}")
-        env = worker.get("env") or {}
-        planned_env = expected.get("env", {})
-        differ = sorted(key for key, value in planned_env.items() if key not in PAIR_ENV and env.get(key) != value)
-        # The fingerprint reads the arch lists from the image and the plan: the spec cannot add its own.
-        differ += sorted(key for key in ARCH_VARIABLES if key in env and env[key] != planned_env.get(key))
+        # Exactly the plan's env: an added compiler, loader or kernel switch would build another seed.
+        env = worker["env"]
+        planned_env = {key: value for key, value in expected["env"].items() if key not in PAIR_ENV}
+        differ = sorted(key for key in env.keys() | planned_env.keys() if env.get(key) != planned_env.get(key))
         if differ:
             raise InputError(f"worker {index} of the pair spec does not set the env of plan {name} {planned['name']}: {differ}")
     target = layout["target"]
@@ -345,6 +385,12 @@ def guest_params(args: argparse.Namespace, spec: dict) -> dict[str, str]:
         raise InputError("missing: --model-device")
     config, _ = pair_config(spec)
     model_path, root = model_gate(config, spec["command"][0])
+    for worker in config["workers"]:
+        if not isinstance(worker.get("command"), list) or not all(isinstance(item, str) for item in worker["command"]):
+            raise InputError("a worker command is not a list of strings")
+        if not isinstance(worker.get("env"), dict) or not all(isinstance(value, str) for value in worker["env"].values()):
+            raise InputError("a worker env is not an object of strings")
+        chart_flags(worker["command"], model_path)
     router, model = smoke_router(config)
     if HEX64.fullmatch(args.verity_salt) is None:
         raise InputError("--verity-salt is not 64 hex")
@@ -364,6 +410,7 @@ def guest_params(args: argparse.Namespace, spec: dict) -> dict[str, str]:
         "STATUS_PORT": str(config.get("statusPort", 8050)),
         "STOP_SECONDS": str(STOP_SECONDS),
         "WORKER_LOGS": "0" if args.no_worker_logs else "1",
+        "VERIFY_SEED": "1" if args.verify_seed else "0",
         "SMOKE_ROUTER_ARGS": shlex.join(router),
         "SMOKE_MODEL": model,
         "PAIR_UID": str(UID),
@@ -410,6 +457,12 @@ class Builder:
         self.run("mkdir", "-p", "-m", "0755", self.work)
         subprocess.run([*self.ssh, shlex.join([*self.sudo, "tar", "-C", self.work, "--numeric-owner", "-xf", "-"])],
                        input=stream.getvalue(), check=True)
+
+    def upload(self, source: Path, name: str) -> None:
+        """Stream a large file to <work>/<name> (root-owned)."""
+        with source.open("rb") as stream:
+            subprocess.run([*self.ssh, shlex.join([*self.sudo, "sh", "-c", 'cat > "$1"', "sh", f"{self.work}/{name}"])],
+                           stdin=stream, check=True)
 
     def get(self, name: str, out: Path) -> None:
         with out.open("wb") as stream:
@@ -474,6 +527,9 @@ def main() -> int:
     parser.add_argument("--skip-manifest-check", action="store_true",
                         help="do not run --manifest-script here: the caller checked it (the workflow does, "
                         "in a job without the builder's secrets)")
+    parser.add_argument("--verify-seed", type=Path,
+                        help="seed.tar of an earlier capture of this revision: start the pair from it and record "
+                        "in summary.json verify what the start and the smoke chat still compiled")
     parser.add_argument("--no-worker-logs", action="store_true",
                         help="run the image's supervisor unpatched (no worker or gate log files)")
     parser.add_argument("--builder", help="user@host of the builder")
@@ -499,6 +555,8 @@ def main() -> int:
         params = guest_params(args, spec)
         if args.seed_url_template:
             seed_url_template(args.seed_url_template)
+            if args.verify_seed:
+                raise InputError("--verify-seed captures again: it takes no --seed-url-template")
     except (InputError, OSError, ValueError) as error:
         print(f"capture: {error}", file=sys.stderr)
         return 2
@@ -513,6 +571,8 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     builder = Builder(args.builder, args.ssh_key, args.known_hosts, work)
     builder.put(kit_files(params, spec, differences, args.manifest_script.read_bytes()))
+    if args.verify_seed:
+        builder.upload(args.verify_seed, "kit/verify-seed.tar")
     print(f"capture: work directory {work}", flush=True)
     try:
         builder.phase("health")

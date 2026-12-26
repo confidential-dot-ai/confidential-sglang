@@ -9,7 +9,7 @@ K=$W/kit
 # shellcheck source=/dev/null
 . "$K/params.env"
 # capture.py checks these; numbers only, because bash arithmetic and URLs below take them as root.
-for name in STATUS_PORT STOP_SECONDS VERITY_DATA_BLOCKS VERITY_HASH_OFFSET PAIR_UID WORKER_LOGS; do
+for name in STATUS_PORT STOP_SECONDS VERITY_DATA_BLOCKS VERITY_HASH_OFFSET PAIR_UID WORKER_LOGS VERIFY_SEED; do
   [[ ${!name} =~ ^[0-9]+$ ]] || { echo "capture: $name is not a number" >&2; exit 1; }
 done
 PAIR=kernel-cache-pair
@@ -52,9 +52,10 @@ prepare)
   ! "$DMSETUP" info "$MAPPER" >/dev/null 2>&1 ||
     die "$MAPPER exists: another capture runs, or one was not cleaned up (capture.sh <its work directory> cleanup)"
   mm=$(lsblk -dno MAJ:MIN "$MODEL_DEVICE" | tr -d ' ')
+  # Marked before it exists, so cleanup removes a mapping a cancelled prepare left.
+  touch "$W/mapped"
   "$DMSETUP" --noudevsync create "$MAPPER" --readonly --uuid "C8S-VERITY-$VERITY_ROOT-capture-model" --table \
     "0 $((VERITY_DATA_BLOCKS * 8)) verity 1 $mm $mm 4096 4096 $VERITY_DATA_BLOCKS $((VERITY_HASH_OFFSET / 4096)) sha256 $VERITY_ROOT $VERITY_SALT"
-  touch "$W/mapped"
   "$DMSETUP" --noudevsync mknodes
   "$DMSETUP" table "$MAPPER" | grep -q " $VERITY_ROOT $VERITY_SALT\$" || die "$MAPPER is not a mapping of the pinned root"
   mkdir -p "$W/model"
@@ -68,6 +69,13 @@ start)
   ! exists "$PAIR" || die "container $PAIR exists: another capture runs, or one was not cleaned up"
   logs=()
   [ "$WORKER_LOGS" = 1 ] || logs=(--no-worker-logs)
+  if [ "$VERIFY_SEED" = 1 ]; then
+    # Start from the seed of an earlier capture, as a seeded deployment does (as the pair's uid).
+    in_engine --mount "type=bind,src=$W/runtime-tmp,dst=/tmp" --mount "type=bind,src=$K,dst=/kit,readonly" \
+      "$ENGINE" /kit/snapshot.py --cache "$CACHE_DIR" --fill /kit/verify-seed.tar > "$W/seeded.json"
+    chown -R "$PAIR_UID:$PAIR_UID" "$W/runtime-tmp"
+    log "seeded $(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$W/seeded.json") files"
+  fi
   docker run -d --name "$PAIR" --label "$LABEL=$W" --user "$PAIR_UID:$PAIR_UID" --hostname "$PAIR_HOSTNAME" \
     --cap-drop ALL --security-opt no-new-privileges --ipc private --shm-size 64g \
     --device nvidia.com/gpu=all --network host --stop-timeout "$STOP_SECONDS" \
@@ -154,6 +162,11 @@ unmapped = snapshot.unnamed(work / "seed", fingerprint.CACHE_DIRS)
 if unmapped:
     sys.exit(f"the seed has top-level entries that are not cache directories fingerprint.py CACHE_DIRS names: {unmapped}")
 (work / "seed-files.txt").write_bytes(seed_files)
+verify = None
+if (work / "seeded.json").exists():
+    new = snapshot.new_files(json.loads((work / "seeded.json").read_text()), files)
+    verify = {"seeded_files": len(json.loads((work / "seeded.json").read_text())), "new_files": len(new),
+              "new_paths": new[:200]}
 summary = {
     "revision": revision,
     "fingerprint": json.loads((work / "fingerprint.json").read_text())["fingerprint"],
@@ -168,6 +181,7 @@ summary = {
     "differences": json.loads((work / "kit/differences.json").read_text()),
     "gpus": (work / "logs/gpus.csv").read_text().splitlines(),
     "phases": (work / "logs/phases.log").read_text().splitlines(),
+    **({"verify": verify} if verify else {}),
 }
 (work / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
 print(revision, summary["files"], summary["bytes"], file=sys.stderr)
