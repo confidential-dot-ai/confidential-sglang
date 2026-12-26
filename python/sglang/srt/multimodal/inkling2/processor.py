@@ -9,7 +9,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcesso
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
-from sglang.srt.multimodal.media_io import ImageData, download_remote_media
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
@@ -35,8 +35,7 @@ def _resolve_image(image):
         image = image["url"]
     elif isinstance(image, ImageData):
         image = image.url
-    if isinstance(image, str) and image.startswith(("http://", "https://")):
-        return download_remote_media(image, timeout=30)
+    # URLs and paths are fetched by _load_image_bytes under the media policy.
     return image
 
 
@@ -47,7 +46,7 @@ def build_encoder_inputs(images, modality: Modality) -> EncoderPreprocessOutput:
     image_processor = Inkling2ImageProcessor()
     items, grids, features = [], [], []
     for image in images:
-        encoded = image_processor.preprocess([image])
+        encoded = image_processor.preprocess([_resolve_image(image)])
         patches = encoded["vision_patches_bthwc"]
         grid = encoded["vision_grid_thw"]
         items.append(

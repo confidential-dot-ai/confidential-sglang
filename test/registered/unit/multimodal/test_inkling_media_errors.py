@@ -4,13 +4,18 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import base64
 import errno
+import io
+import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import requests
 import soundfile as sf
+from PIL import Image
 
 from sglang.srt.multimodal.inkling.feature_extraction import (
     _decode_audio,
@@ -21,7 +26,12 @@ from sglang.srt.multimodal.inkling.image_processing import (
     _load_image_bytes,
 )
 from sglang.srt.multimodal.inkling.image_processing_rust import _pil_decode
+from sglang.srt.multimodal.inkling2.image_processing import (
+    _load_image_bytes as _load_inkling2_image_bytes,
+)
+from sglang.srt.multimodal.inkling2.processor import build_encoder_inputs
 from sglang.srt.multimodal.media_io import configure_media_url_security
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.inkling import _resolve_media_item
 from sglang.test.test_utils import CustomTestCase
 
@@ -172,6 +182,94 @@ class TestDecodeAudioIsClientError(CustomTestCase):
             _decode_audio(b"definitely not audio", sample_rate=16000)
         self.assertIn("Could not decode audio", str(ctx.exception))
         self.assertIsInstance(ctx.exception.__cause__, sf.LibsndfileError)
+
+
+def _png() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (41, 39), "red").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _data_uri() -> str:
+    return "data:image/png;base64," + base64.b64encode(_png()).decode()
+
+
+class TestInkling2MediaPolicy(CustomTestCase):
+    """Inkling2 request images obey the server media URL and local-file policy."""
+
+    def setUp(self):
+        self.addCleanup(configure_media_url_security, [], max_file_size_mb=64)
+        self.image = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        self.image.write(_png())
+        self.image.close()
+        self.addCleanup(os.unlink, self.image.name)
+
+    def _local_forms(self):
+        path = self.image.name
+        return {"path": path, "file URI": "file://" + path, "PathLike": Path(path)}
+
+    def test_local_files_are_refused_when_the_server_disallows_them(self):
+        configure_media_url_security([], allow_local_files=False)
+        for name, image in self._local_forms().items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "not allowed"):
+                _load_inkling2_image_bytes(image)
+
+    def test_local_files_outside_the_allowlist_are_refused(self):
+        with tempfile.TemporaryDirectory() as allowed:
+            configure_media_url_security([], allowed_local_media_paths=[allowed])
+            for name, image in self._local_forms().items():
+                with (
+                    self.subTest(name),
+                    self.assertRaisesRegex(ValueError, "not within allowed paths"),
+                ):
+                    _load_inkling2_image_bytes(image)
+
+    def test_allowlisted_local_files_still_load(self):
+        configure_media_url_security(
+            [], allowed_local_media_paths=[os.path.dirname(self.image.name)]
+        )
+        for name, image in self._local_forms().items():
+            with self.subTest(name):
+                self.assertEqual(_load_inkling2_image_bytes(image), _png())
+
+    def test_private_and_loopback_urls_are_refused_before_any_fetch(self):
+        configure_media_url_security([])
+        # Every remote media fetch goes through this session's get().
+        session = MagicMock()
+        with patch(
+            "sglang.srt.multimodal.media_io.get_mm_http_session",
+            return_value=session,
+        ):
+            for url in (
+                "http://127.0.0.1/a.png",
+                "http://169.254.169.254/latest/meta-data/",
+                "https://[::1]/a.png",
+                "http://10.0.0.1/a.png",
+            ):
+                with (
+                    self.subTest(url),
+                    self.assertRaisesRegex(ValueError, "non-public"),
+                ):
+                    _load_inkling2_image_bytes(url)
+        session.get.assert_not_called()
+
+    def test_inline_images_are_unchanged(self):
+        configure_media_url_security([], allow_local_files=False)
+        self.assertEqual(_load_inkling2_image_bytes(_data_uri()), _png())
+        self.assertEqual(_load_inkling2_image_bytes(_png()), _png())
+        with self.assertRaisesRegex(ValueError, "base64 data URI"):
+            _load_inkling2_image_bytes("data:image/png,abc")
+        with self.assertRaisesRegex(ValueError, "Unsupported image URL scheme"):
+            _load_inkling2_image_bytes("ftp://example.com/a.png")
+
+    def test_encoder_inputs_follow_the_same_policy(self):
+        configure_media_url_security([], allow_local_files=False)
+        with self.assertRaisesRegex(ValueError, "non-public"):
+            build_encoder_inputs(["http://127.0.0.1/a.png"], Modality.IMAGE)
+        with self.assertRaisesRegex(ValueError, "not allowed"):
+            build_encoder_inputs([{"url": self.image.name}], Modality.IMAGE)
+        encoded = build_encoder_inputs([{"url": _data_uri()}], Modality.IMAGE)
+        self.assertEqual(len(encoded.mm_items), 1)
 
 
 if __name__ == "__main__":
