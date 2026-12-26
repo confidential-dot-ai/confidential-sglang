@@ -13,7 +13,8 @@ its include tree) resolves as it did for the workers. The rules:
 - every symbolic link is replaced by the bytes of its target (a directory by a
   copy of its tree), because fetch-model writes only regular files;
 - every regular file is copied, empty ones too (DeepGEMM's .committed markers).
-  The framework's kernel-cache-manifest.py then leaves the run-time state out
+  The framework's kernel-cache-manifest.py (with confidential-inference#532;
+  an older one keeps it) then leaves the run-time state out
   of the manifest (locks such as torch_extensions/<name>/lock, logs such as
   flashinfer_jit.log, pid files), and seed.tar holds only the files the
   manifest lists, so one rule decides what is seeded;

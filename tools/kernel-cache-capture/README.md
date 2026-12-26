@@ -230,7 +230,10 @@ driver, phase times, the spec changes) and `logs.tar.gz`.
 - `--manifest-script`: `scripts/kernel-cache-manifest.py` of the
   confidential-inference release that will deploy the seed (the workflow
   takes its commit SHA, `framework_ref`, which must be on
-  confidential-inference's `main`). Before connecting to the builder the tool
+  confidential-inference's `main`). It must include
+  confidential-dot-ai/confidential-inference#532: an older script keeps
+  run-time state (locks, logs, pid files) in the manifest and so in the seed,
+  and the check below does not detect that. Before connecting to the builder the tool
   runs it on a one-file cache and stops unless it writes the expected
   revision and files (`--skip-manifest-check` leaves that to the caller, as
   the workflow's capture job does: its check job ran it without secrets).
