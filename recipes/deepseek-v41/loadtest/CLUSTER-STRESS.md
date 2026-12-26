@@ -18,6 +18,10 @@ and faults go through the control plane.
   matchers that select the workers (and the router) of this deployment.
 - For the fault phase, a command that injects the fault through the control
   plane (a kubeconfig minted with the operator key).
+- For the toolburst phase, `--health-url` (a worker URL the pair supervisor
+  probes, for example `/v1/models` through a port-forward) or
+  `--health-checked-by` (how you check the worker restarts yourself, for
+  example the cluster's restart counts): without one it refuses to start.
 - Python 3.10+ with `aiohttp`; the load phase also needs `tokenizers` with
   `--oracle`. Any machine with network access to the gateway works.
 
@@ -80,9 +84,9 @@ command line still wins over the profile.
 
 | Profile | For | Phases | Settings | Run time |
 |---|---|---|---|---|
-| (none) | the tools' own defaults | all | 131072 context, 32 sessions, 60-minute soak | hours |
+| (none) | the tools' own defaults | all (toolburst needs `--health-url` or `--health-checked-by`) | 131072 context, 32 sessions, 60-minute soak | hours |
 | `qwen-short` | a 1-GPU Qwen3.5-0.8B staging deployment (`recipes/qwen35-0.8b`) | func, needles, overload, toolburst, soak | 262144 context; func with 4 trials, needles up to 253952 tokens (context - 8192); needles phase at 16K-240K tokens, calibrated on the served tokenizer; overload at 16-128 clients (30 s steps), burst 500; toolburst: 2 bursts of 16, 8K-48K prompts (needs `--health-url` or `--health-checked-by`); 8 sessions, 5-minute soak, prompts up to 48K | about 15-20 minutes (estimate; not yet run on staging) |
-| `dsv41-full` | DeepSeek-V4.1 PD with DSpark | all (load needs `--dataset`, fault needs `--fault-cmd`) | 131072 context, 32 sessions, 240-minute soak | about 5 hours |
+| `dsv41-full` | DeepSeek-V4.1 PD with DSpark | all (load needs `--dataset`, fault needs `--fault-cmd`, toolburst needs `--health-url` or `--health-checked-by`) | 131072 context, 32 sessions, 240-minute soak | about 5 hours |
 
 `qwen-short` leaves out the load phase: its realmix dataset and bands are
 DeepSeek-V4.1 traces. Qwen3.5-0.8B has no speculative decoding, so it serves
@@ -107,7 +111,8 @@ IMAGE=ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:...
 # Qwen3.5-0.8B staging, ~15-20 minutes
 docker run --rm -e STRESS_API_KEY -v "$PWD/out:/out" --entrypoint python3 "$IMAGE" \
     /opt/sglang/recipes/deepseek-v41/loadtest/cluster_stress.py --profile qwen-short \
-    --url https://GATEWAY --api-key-env STRESS_API_KEY --out-dir /out/qwen-short
+    --url https://GATEWAY --api-key-env STRESS_API_KEY --health-url http://WORKER:PORT/v1/models \
+    --out-dir /out/qwen-short
 
 # DeepSeek-V4.1, full profile (load phase with a mounted dataset)
 docker run --rm -e STRESS_API_KEY -e PROM_TOKEN -v "$PWD/out:/out" -v "$PWD/data:/data-in:ro" \
@@ -117,6 +122,7 @@ docker run --rm -e STRESS_API_KEY -e PROM_TOKEN -v "$PWD/out:/out" -v "$PWD/data
     --gpus 8 --gpu-model B200 --topology "2 pairs, 1P TP2 + 1D TP2 each" --image "$IMAGE" \
     --prom-url https://PROMETHEUS --prom-token-env PROM_TOKEN \
     --prom-prefill 'environment="candidate",role="prefill"' --prom-decode 'environment="candidate",role="decode"' \
+    --health-checked-by 'worker restart counts before and after the run' \
     --out-dir /out/dsv41-full
 ```
 
@@ -144,7 +150,8 @@ spec:
           image: ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:...
           command: ["python3", "/opt/sglang/recipes/deepseek-v41/loadtest/cluster_stress.py"]
           args: ["--profile", "qwen-short", "--url", "https://GATEWAY",
-                 "--api-key-env", "STRESS_API_KEY", "--out-dir", "/out/qwen-short"]
+                 "--api-key-env", "STRESS_API_KEY", "--health-url", "http://WORKER:PORT/v1/models",
+                 "--out-dir", "/out/qwen-short"]
           env:
             - name: STRESS_API_KEY
               valueFrom: {secretKeyRef: {name: stress-api-key, key: key}}

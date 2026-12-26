@@ -382,6 +382,7 @@ def main(argv=None):
     if "load" in phases and args.dataset and not (args.prom_url or direct_metrics_argv(args)):
         raise SystemExit("the load phase needs server counters: --prom-url on a cluster, "
                          "or --metrics-worker / --metrics-prefill + --metrics-decode URLs")
+    args.health_url, args.health_checked_by = args.health_url.strip(), args.health_checked_by.strip()
     if "toolburst" in phases and not (args.health_url or args.health_checked_by):
         raise SystemExit("the toolburst phase needs --health-url (a worker URL the pair supervisor probes) or "
                          "--health-checked-by (how the caller checks worker restarts): a clean run through the "

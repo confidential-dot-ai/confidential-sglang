@@ -241,6 +241,8 @@ def gates(bursts, recovered, health, args):
             out.append(f"burst {b['burst']}: 429 with codes {other}, not a shed of --shed-codes {args.shed_codes}")
     if recovered is None:
         out.append(f"no tool-call request succeeded within {args.recover_s} s after the last burst")
+    if "polls" not in health and not health.get("checked_by"):
+        out.append("health: neither polled nor checked by the caller")
     if health.get("polls") == 0:
         out.append(f"health: no poll of {args.health_url} was recorded")
     if health.get("late_or_failed"):
@@ -288,6 +290,9 @@ def parser():
 def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
+    args.health_url, args.health_checked_by = args.health_url.strip(), args.health_checked_by.strip()
+    if not (args.health_url or args.health_checked_by):
+        p.error("--health-url or --health-checked-by must not be empty")
     if args.seed is None:
         args.seed = random.SystemRandom().getrandbits(32)
     args.max_prompt_tokens = min(args.max_prompt_tokens, args.context_length - 8192)

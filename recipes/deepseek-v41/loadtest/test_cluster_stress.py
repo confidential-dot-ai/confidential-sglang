@@ -451,13 +451,18 @@ class ClusterStressTest(unittest.TestCase):
         self.assertIn("address_capacity", " ".join(self.load("t.json")["gate_failures"]))
 
     def test_toolburst_refuses_to_run_without_a_health_check(self):
-        r = tool("tool_burst.py", "--url", self.url, "--out", self.out("t.json"))
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("--health-url", r.stderr)
-        r = tool("cluster_stress.py", "--url", self.url, "--phases", "toolburst", "--out-dir", self.out("suite"))
-        self.assertNotEqual(r.returncode, 0, r.stdout)
-        self.assertIn("--health-checked-by", r.stderr)
-        self.assertFalse(os.path.exists(self.out("suite")))
+        for health in ([], ["--health-url", ""], ["--health-checked-by", " "]):
+            with self.subTest(health=health):
+                r = tool("tool_burst.py", "--url", self.url, *health, "--out", self.out("t.json"))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("--health-url", r.stderr)
+                self.assertFalse(os.path.exists(self.out("t.json")))
+                self.assertFalse(self.fake.tool_names)
+                r = tool("cluster_stress.py", "--url", self.url, "--phases", "toolburst", *health,
+                         "--out-dir", self.out("suite"))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("--health-checked-by", r.stderr)
+                self.assertFalse(os.path.exists(self.out("suite")))
 
     def test_toolburst_by_default_sheds_only_capacity_codes(self):
         self.fake.capacity, self.fake.busy_code = 4, "rate_limit_exceeded"
@@ -881,6 +886,11 @@ class ToolBurstSchemaTests(unittest.TestCase):
 
     def test_the_default_min_ok_is_a_tenth_of_the_burst_and_at_least_2(self):
         self.assertEqual([self.tb.default_min_ok(n) for n in (1, 8, 20, 50, 64)], [1, 2, 2, 5, 7])
+
+    def test_a_run_with_neither_polls_nor_a_caller_check_fails(self):
+        args = self.tb.parser().parse_args(["--url", "http://x", "--health-checked-by", "x"])
+        self.assertIn("neither", " ".join(self.tb.gates([], 1.0, {"checked_by": ""}, args)))
+        self.assertEqual(self.tb.gates([], 1.0, {"checked_by": "restart counts"}, args), [])
 
     def test_a_run_without_a_recorded_poll_fails(self):
         args = self.tb.parser().parse_args(["--url", "http://x", "--health-url", "http://h"])
