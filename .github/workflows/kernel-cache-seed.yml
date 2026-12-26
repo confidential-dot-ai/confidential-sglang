@@ -46,7 +46,10 @@ on:
         type: boolean
         default: false
       verify_run_id:
-        description: Optional id of an earlier run of this workflow; verify its seed (seed.tar and manifest.json) instead of capturing anew
+        description: Optional id of an earlier successful run of this workflow on main; verify its seed (seed.tar and manifest.json) instead of capturing anew
+        default: ""
+      verify_manifest_sha256:
+        description: With verify_run_id, the SHA-256 of that run's manifest.json (the manifest to pin)
         default: ""
       framework_ref:
         description: confidential-inference commit (40 hex) of scripts/kernel-cache-manifest.py, from the release that deploys the seed
@@ -108,6 +111,14 @@ jobs:
             --manifest-script "$RUNNER_TEMP/kcc/kernel-cache-manifest.py" \
             ${SEED_URL_TEMPLATE:+--seed-url-template "$SEED_URL_TEMPLATE"} > /dev/null
 
+      - name: run to verify
+        if: inputs.verify_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_RUN_ID: ${{ inputs.verify_run_id }}
+          VERIFY_MANIFEST_SHA256: ${{ inputs.verify_manifest_sha256 }}
+        run: tools/kernel-cache-capture/verify-run.sh run
+
   capture:
     name: capture
     needs: check
@@ -147,6 +158,14 @@ jobs:
           printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/kcc/id"
           printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/kcc/known_hosts"
 
+      - name: run to verify
+        if: inputs.verify_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_RUN_ID: ${{ inputs.verify_run_id }}
+          VERIFY_MANIFEST_SHA256: ${{ inputs.verify_manifest_sha256 }}
+        run: tools/kernel-cache-capture/verify-run.sh run
+
       - name: seed to verify
         if: inputs.verify_run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -155,6 +174,13 @@ jobs:
           run-id: ${{ inputs.verify_run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/kcc/verify
+
+      - name: manifest to verify
+        if: inputs.verify_run_id != ''
+        env:
+          VERIFY_RUN_ID: ${{ inputs.verify_run_id }}
+          VERIFY_MANIFEST_SHA256: ${{ inputs.verify_manifest_sha256 }}
+        run: tools/kernel-cache-capture/verify-run.sh manifest "$RUNNER_TEMP/kcc/verify"
 
       - name: capture
         env:

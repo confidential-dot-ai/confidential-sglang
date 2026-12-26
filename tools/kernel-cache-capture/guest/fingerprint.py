@@ -20,6 +20,9 @@ The inputs, as canonical JSON (sorted keys, no spaces):
   arch-list variables of the environment that the compilers read.
 - "python": the interpreter's major.minor (inductor and Triton caches are per
   interpreter).
+- "toolchain": the version line of the system c++ and of the image's CUDA
+  toolkit nvcc (TOOLCHAIN), or null when missing; the CUDA wheels (nvcc,
+  runtime, NVRTC, nvJitLink) are in "distributions".
 - "kernel_sources": the SHA-256 of every kernel source file in the sglang
   package, by path. A kernel source file is (1) a C, C++ or CUDA file
   (KERNEL_SUFFIXES), anywhere in the package, compiled ahead of time or at run
@@ -48,6 +51,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -72,9 +76,11 @@ CACHE_DIRS = {
     # HUMMING_CACHE_DIR and HUMMING_TMP_DIR's defaults, <SGLANG_CACHE_DIR>/humming/{cache,tmp}.
     "humming": ["humming-kernels"],
     # SGLANG_JIT_CACHE_DIR: the in-tree C++/CUDA kernels (kernel_sources), built by nvcc.
-    "jit": ["nvidia-cuda-nvcc", "cuda-python"],
+    "jit": ["nvidia-cuda-nvcc", "cuda-python", "nvidia-cuda-runtime", "nvidia-cuda-nvrtc", "nvidia-nvjitlink"],
 }
 ARCH_VARIABLES = ("TORCH_CUDA_ARCH_LIST", "FLASHINFER_CUDA_ARCH_LIST", "CUDA_ARCH_LIST")
+# The system compilers (torch extensions use c++, the image's CUDA toolkit nvcc where no wheel's is used).
+TOOLCHAIN = {"c++": ["c++", "--version"], "nvcc": ["/usr/local/cuda/bin/nvcc", "--version"]}
 KERNEL_SUFFIXES = {".cu", ".cuh", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".inl"}
 KERNEL_PATTERN = re.compile(
     rb"@triton\.(?:jit|autotune|heuristics)\b|@tilelang\.jit\b|@T\.(?:prim_func|macro)\b|"
@@ -106,6 +112,19 @@ def arch_list(environ: dict[str, str]) -> dict[str, object]:
     except ImportError:
         torch_arches = None
     return {"torch": torch_arches, **{name: environ.get(name) for name in ARCH_VARIABLES}}
+
+
+def toolchain() -> dict[str, str | None]:
+    """The first version line of each system compiler that builds JIT kernels and extensions."""
+    found = {}
+    for name, command in TOOLCHAIN.items():
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            found[name] = lines[0 if name == "c++" else -1] if result.returncode == 0 and lines else None
+        except OSError:
+            found[name] = None
+    return found
 
 
 def is_kernel_source(path: Path) -> bool:
@@ -154,6 +173,7 @@ def collect(root: Path, environ: dict[str, str], layout: Path | None = None) -> 
         "distributions": versions(distributions()),
         "cuda_arch_list": arch_list(environ),
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "toolchain": toolchain(),
         "kernel_sources": kernel_sources(root),
     }
     if layout is not None:

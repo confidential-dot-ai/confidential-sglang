@@ -72,6 +72,8 @@ CACHE_ENV = ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "FLASHINFER_WORKSPAC
 # Other compiler caches: inside SGLANG_CACHE_DIR when set (DG_JIT_CACHE_DIR is a PATH-style list).
 OPTIONAL_CACHE_ENV = ("TILELANG_CACHE_DIR", "TVM_FFI_CACHE_DIR", "DG_JIT_CACHE_DIR", "SGLANG_DG_CACHE_DIR",
                       "SGLANG_CUTE_AOT_CACHE_DIR", "TRITON_HOME", "HUMMING_CACHE_DIR", "HUMMING_TMP_DIR")
+# A variable with one of these in its name and a path value is a cache: it must be inside SGLANG_CACHE_DIR.
+CACHE_NAME = re.compile(r"CACHE|WORKSPACE|EXTENSIONS|_HOME$|_TMP")
 # The arch-list variables that guest/fingerprint.py reads from the image's environment.
 ARCH_VARIABLES = ("TORCH_CUDA_ARCH_LIST", "FLASHINFER_CUDA_ARCH_LIST", "CUDA_ARCH_LIST")
 # The chart runs the pair as this user (the engine image's uid).
@@ -90,6 +92,8 @@ READY_FILE = "/run/dsv41/engram.ready"
 # for the pair to stop. A capture pair serves nothing, so it needs much less than the chart's
 # shutdown grace; a slower stop fails the capture instead of running past the workflow's job limit.
 SMOKE_SECONDS = 12 * 130
+# Run-time state of a warm cache that check_manifest_script expects the manifest to leave out.
+RUNTIME_STATE = (("torch_extensions/x/lock", b""), ("flashinfer/flashinfer_jit.log", b"l"), ("triton/w.pid", b"1"))
 STOP_SECONDS = 600
 
 
@@ -107,9 +111,8 @@ def revision(engine_image: str, plan: str) -> str:
 
 
 def seed_url_template(template: str) -> str:
-    if (not template.startswith(("https://", "http://")) or "{revision}" not in template
-            or not template.endswith("/manifest.json")):
-        raise InputError("--seed-url-template is not an http(s) URL of a manifest.json with {revision}")
+    if not template.startswith("https://") or "{revision}" not in template or not template.endswith("/manifest.json"):
+        raise InputError("--seed-url-template is not an https URL of a manifest.json with {revision}")
     return template
 
 
@@ -241,8 +244,16 @@ def cache_dir(config: dict) -> str:
         missing = [name for name in CACHE_ENV if name not in env]
         if missing:
             raise InputError(f"worker {index} does not set {missing} inside SGLANG_CACHE_DIR")
-        for name in (*CACHE_ENV, *OPTIONAL_CACHE_ENV):
-            for path in (env.get(name) or "").split(":") if name in env else []:
+        for name, value in env.items():
+            if name == "SGLANG_CACHE_DIR":
+                continue
+            named = name in (*CACHE_ENV, *OPTIONAL_CACHE_ENV)
+            # The named caches, any other path in a variable that looks like a cache, and any path
+            # below /tmp: outside the cache directory it would be left out of the seed.
+            for path in value.split(":"):
+                if not (named or path.startswith("/") and CACHE_NAME.search(name) or path == "/tmp"
+                        or path.startswith("/tmp/")):
+                    continue
                 if not path.startswith(directory + "/") or ".." in path.split("/"):
                     raise InputError(f"worker {index} {name} is not inside SGLANG_CACHE_DIR {directory}: {path}")
     return directory
@@ -297,12 +308,15 @@ def smoke_router(config: dict) -> tuple[list[str], str]:
 
 
 def check_manifest_script(script: Path, plan: str) -> None:
-    """Run the manifest script on a one-file cache before the long capture: it must take the
-    stand-in image reference that the fingerprint key passes and write the revision and files."""
+    """Run the manifest script on a small cache before the long capture: it must take the stand-in
+    image reference that the fingerprint key passes and write the revision and the one cache file,
+    leaving out the run-time state a seed must not hold (confidential-inference#532: a seeded lock
+    hangs a worker, a read-only log breaks the FlashInfer import)."""
     stand_in = "0" * 64
     with tempfile.TemporaryDirectory() as directory:
-        (Path(directory) / "triton").mkdir()
-        (Path(directory) / "triton/k").write_bytes(b"k")
+        for path, data in RUNTIME_STATE + (("triton/k", b"k"),):
+            (Path(directory) / path).parent.mkdir(parents=True, exist_ok=True)
+            (Path(directory) / path).write_bytes(data)
         result = subprocess.run([sys.executable, str(script), directory, "--repository", "confidential-ai/kernel-cache",
                                  "--engine-image", f"kernel-cache@sha256:{stand_in}", "--plan", plan],
                                 capture_output=True, text=True)
@@ -551,7 +565,8 @@ def skip_published(args: argparse.Namespace, seed: str) -> bool:
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "manifest.json").write_bytes(raw)
     (args.out / "summary.json").write_text(json.dumps({
-        "revision": seed, "skipped": "published", "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
+        "revision": seed, "skipped": "published", "url": args.seed_url_template.replace("{revision}", seed),
+        "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
     print(f"capture: {seed} is already published; nothing to capture", file=sys.stderr)
     return True
 

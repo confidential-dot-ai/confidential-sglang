@@ -17,6 +17,9 @@ ROUTER=kernel-cache-router
 # The model mapping of this work directory only (the model gate needs the c8s-verity- prefix).
 WORK_ID=$(printf '%s' "$W" | sha256sum | cut -c1-12)
 MAPPER=c8s-verity-capture-$WORK_ID
+# The pair's network: internal (no route out, nothing published), like a pod's own network namespace.
+# Its workers bind 0.0.0.0 as the chart says, reachable only from this host.
+NET=kernel-cache-$WORK_ID
 mkdir -p "$W/logs"
 log() { printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$phase" "$*" | tee -a "$W/logs/phases.log" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -27,16 +30,17 @@ in_engine() { # run a command in the engine image without network or GPU
 LABEL=kernel-cache-capture.work
 ours() { [ "$(docker inspect -f "{{index .Config.Labels \"$LABEL\"}}" "$1" 2>/dev/null)" = "$W" ]; }
 exists() { docker inspect "$1" >/dev/null 2>&1; }
+pair_ip() { docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$PAIR"; }
 
 case $phase in
 health)
   # A wedged driver hangs nvidia-smi and keeps docker from starting: restart the builder then.
-  gpus=$(timeout 60 nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)
+  gpus=$(timeout -k 5 60 nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)
   [ "${gpus:-0}" -gt 0 ] || die "nvidia-smi lists no GPU within 60 s (driver not ready; restart the builder)"
-  timeout 60 docker info >/dev/null 2>&1 || die "docker does not answer within 60 s"
+  timeout -k 5 60 docker info >/dev/null 2>&1 || die "docker does not answer within 60 s"
   [ -e /var/run/cdi/nvidia.yaml ] || [ -e /etc/cdi/nvidia.yaml ] || die "no NVIDIA CDI spec"
   [ -b "$MODEL_DEVICE" ] || die "$MODEL_DEVICE is not a block device"
-  timeout 60 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader > "$W/logs/gpus.csv"
+  timeout -k 5 60 nvidia-smi --query-gpu=name,driver_version --format=csv,noheader > "$W/logs/gpus.csv"
   log "ok: $gpus GPUs, $(head -1 "$W/logs/gpus.csv")"
   ;;
 fingerprint)
@@ -79,9 +83,10 @@ start)
     chown -R "$PAIR_UID:$PAIR_UID" "$W/runtime-tmp"
     log "seeded $(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$W/seeded.json") files"
   fi
+  docker network inspect "$NET" >/dev/null 2>&1 || docker network create --internal --label "$LABEL=$W" "$NET" >/dev/null
   docker run -d --name "$PAIR" --label "$LABEL=$W" --user "$PAIR_UID:$PAIR_UID" --hostname "$PAIR_HOSTNAME" \
     --cap-drop ALL --security-opt no-new-privileges --ipc private --shm-size 64g \
-    --device nvidia.com/gpu=all --network host --stop-timeout "$STOP_SECONDS" \
+    --device nvidia.com/gpu=all --network "$NET" --stop-timeout "$STOP_SECONDS" \
     --mount "type=bind,src=$W/model,dst=$MODEL_PATH,readonly" \
     --mount type=bind,src=/sys/dev/block,dst=/sys/dev/block,readonly \
     --mount type=bind,src=/sys/devices/virtual/block,dst=/sys/devices/virtual/block,readonly \
@@ -95,7 +100,7 @@ status)
   state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$PAIR" 2>/dev/null || echo missing)
   case $state in
   running*)
-    code=$(curl -s -m 15 --connect-timeout 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$STATUS_PORT/readyz" || true)
+    code=$(curl -s -m 15 --connect-timeout 5 -o /dev/null -w '%{http_code}' "http://$(pair_ip):$STATUS_PORT/readyz" || true)
     if [ "$code" = 200 ]; then echo ready; else echo "starting (readyz $code)"; fi
     ;;
   *) echo "pair $state" ;;
@@ -105,9 +110,10 @@ smoke)
   ! exists "$ROUTER" || die "container $ROUTER exists: another capture runs, or one was not cleaned up"
   # URLs and ports only (capture.py smoke_router), so words split on spaces.
   read -r -a router_args <<< "$SMOKE_ROUTER_ARGS"
-  docker run -d --name "$ROUTER" --label "$LABEL=$W" --network host --user "$PAIR_UID:$PAIR_UID" --cap-drop ALL \
+  # In the pair's network namespace: the workers on 127.0.0.1, the router on the pair's address.
+  docker run -d --name "$ROUTER" --label "$LABEL=$W" --network "container:$PAIR" --user "$PAIR_UID:$PAIR_UID" --cap-drop ALL \
     --security-opt no-new-privileges --entrypoint "$PAIR_PYTHON" "$ENGINE" -m sglang_router.launch_router \
-    --pd-disaggregation "${router_args[@]}" --host 127.0.0.1 --port 18000 \
+    --pd-disaggregation "${router_args[@]}" --host 0.0.0.0 --port 18000 \
     --prometheus-host 127.0.0.1 --prometheus-port 19100 >/dev/null
   body=$(python3 -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "temperature": 0, "max_tokens": 32,
     "messages": [{"role": "user", "content": "Reply with exactly: kernel cache capture"}],
@@ -115,7 +121,7 @@ smoke)
   # At most 26 minutes (capture.py SMOKE_SECONDS), part of the workflow's time budget.
   for _ in $(seq 12); do
     if curl -sf -m 120 -H 'Content-Type: application/json' -d "$body" \
-      http://127.0.0.1:18000/v1/chat/completions > "$W/logs/smoke.json"; then
+      "http://$(pair_ip):18000/v1/chat/completions" > "$W/logs/smoke.json"; then
       break
     fi
     sleep 10
@@ -201,10 +207,12 @@ cleanup)
   # Every step runs; the phase fails at the end if one did.
   failed=0
   for c in "$ROUTER" "$PAIR"; do ! ours "$c" || docker rm -f "$c" >/dev/null || failed=1; done
+  ! docker network inspect "$NET" >/dev/null 2>&1 || docker network rm "$NET" >/dev/null || failed=1
   ! mountpoint -q "$W/model" || umount "$W/model" || failed=1
   if "$DMSETUP" info "$MAPPER" >/dev/null 2>&1; then "$DMSETUP" --noudevsync remove "$MAPPER" || failed=1; fi
-  rm -f "$K/pair-container.json" "$K/params.env" || failed=1
-  [ "$failed" = 0 ] || die "cleanup left something behind (above)"
+  # Kept until the rest is gone: running cleanup again needs params.env.
+  [ "$failed" = 0 ] || die "cleanup left something behind (above); run it again"
+  rm -f "$K/pair-container.json" "$K/params.env"
   log "done; the work directory stays"
   ;;
 *)

@@ -181,31 +181,47 @@ def test_compiler_caches_must_be_inside_the_cache_dir():
     config["workers"][0]["env"]["DG_JIT_CACHE_DIR"] = "/tmp/dsv41/kernel-cache/deep_gemm:/tmp/.dj"
     with pytest.raises(capture.InputError, match="DG_JIT_CACHE_DIR"):
         capture.cache_dir(config)
+    # A cache the lists do not name: by its variable's name, or by a path below /tmp.
+    for name, value in (("NEWLIB_CACHE_DIR", "/var/cache/newlib"), ("NEWLIB_HOME", "/opt/newlib"),
+                        ("NEWLIB_STATE", "/tmp/newlib")):
+        config = config_of(pair_spec())
+        config["workers"][2]["env"][name] = value
+        with pytest.raises(capture.InputError, match=name):
+            capture.cache_dir(config)
+    config = config_of(pair_spec())
+    config["workers"][0]["env"] |= {"PYTHONPATH": "/opt/sglang/python", "SGLANG_ENABLE_X_PAGE_CACHE": "0",
+                                    "NEWLIB_CACHE_DIR": "/tmp/dsv41/kernel-cache/newlib"}
+    capture.cache_dir(config)
 
 
 def test_seed_url_template_needs_http_and_revision():
     assert capture.seed_url_template("https://m/kc/resolve/{revision}/manifest.json")
     for template in ("https://m/kc/resolve/manifest.json", "file:///etc/{revision}/manifest.json",
+                     "http://m/kc/resolve/{revision}/manifest.json",
                      "https://m/kc/resolve/{revision}/triton/x"):
         with pytest.raises(capture.InputError):
             capture.seed_url_template(template)
 
 
 def test_manifest_script_contract(tmp_path):
-    good = tmp_path / "good.py"
-    good.write_text("""import hashlib, json, re, sys
+    script = """import hashlib, json, re, sys
 from pathlib import Path
 directory, image, plan = Path(sys.argv[1]), sys.argv[sys.argv.index("--engine-image") + 1], sys.argv[-1]
 files = [{"content_sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "path": p.relative_to(directory).as_posix(),
-          "size": p.stat().st_size} for p in sorted(directory.rglob("*")) if p.is_file()]
+          "size": p.stat().st_size} for p in sorted(directory.rglob("*")) if p.is_file() and KEEP]
 print(json.dumps({"files": files, "immutable_revision": "sha256-" + image.split("@sha256:")[1] + "-" + plan}))
-""")
+"""
+    good = tmp_path / "good.py"
+    good.write_text(script.replace("KEEP", "not (p.name == 'lock' or p.suffix in ('.log', '.pid'))"))
     capture.check_manifest_script(good, "dsv41")
+    # A script before confidential-inference#532 keeps locks, logs and pid files.
+    old = tmp_path / "old.py"
+    old.write_text(script.replace("KEEP", "True"))
     bad = tmp_path / "bad.py"
     bad.write_text("import sys\nsys.exit('not an image')\n")
-    with pytest.raises(capture.InputError, match="expected manifest"):
-        capture.check_manifest_script(bad, "dsv41")
-
+    for script_ in (old, bad):
+        with pytest.raises(capture.InputError, match="expected manifest"):
+            capture.check_manifest_script(script_, "dsv41")
 
 def test_spec_numbers_are_checked_before_the_builder():
     # capture.sh uses statusPort as root in a URL; shell arithmetic would run a string as a command.

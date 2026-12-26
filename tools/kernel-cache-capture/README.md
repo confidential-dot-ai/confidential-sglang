@@ -34,9 +34,17 @@ not part of the image release; whoever rolls out a release that enables
    deployment does, and runs the same smoke chat; `summary.json` `verify`
    records the pinned manifest's SHA-256 and counts the cache files (those
    the manifest script keeps) that the start and the chat wrote anew or
-   changed. The seed is accepted when `verify.new_files` is 0; record the
-   revision, `manifest_sha256` and the verify run's `summary.json` with the
-   release. The output of a verify run is not published.
+   changed. This is the cache completeness check: it passes when
+   `verify.new_files` is 0. Record the revision, `manifest_sha256` and the
+   verify run's `summary.json` with the release. The output of a verify run
+   is not published.
+4. Accept the deployment path: render the release's values with the seed and
+   its pinned manifest and start one pair of it (a staging or canary pool)
+   before the rollout. It must log `kernel cache seed` fetched (no
+   `failed` or `no source gave it` line), reach ready in about the seeded
+   time (minutes, not the cold 1.5 hours) and serve. This checks what the
+   completeness check does not run: the chart's fetch, the pinned manifest,
+   permissions and file limits.
 
 ### Order and ownership
 
@@ -51,10 +59,11 @@ The steps, in order, and who owns each:
 3. Publish, pin and accept (above), before the rollout.
 4. Fingerprint-keyed seeds only after the chart takes a fingerprint revision
    (Migration); until then `--key fingerprint` only compares images.
-5. Upkeep of `CACHE_DIRS` and `KERNEL_PATTERN` (`guest/fingerprint.py`) and
-   `CHART_ENV` (`capture.py`): a pull request that adds a kernel package or
-   cache directory to the engine, or changes the chart's pair env, updates
-   them, and its reviewer checks that. A capture fails on an unknown
+5. Upkeep of `CACHE_DIRS`, `KERNEL_PATTERN` and `TOOLCHAIN`
+   (`guest/fingerprint.py`) and `CHART_ENV`, `CACHE_ENV` and
+   `OPTIONAL_CACHE_ENV` (`capture.py`): a pull request that adds a kernel
+   package, a compiler or a cache directory to the engine, or changes the
+   chart's pair env, updates them, and its reviewer checks that. A capture fails on an unknown
    top-level cache directory, and a verify run with new files means an input
    is missing.
 
@@ -66,7 +75,18 @@ A seed is captured on one GPU model of the plan's `target.gpu_models` (the
 builder's, recorded in `summary.json` `gpus`). The compiler caches key their
 entries by GPU architecture, so a seed used on another model of the plan
 (B300 and GB300) is correct, but whatever that model compiles differently is
-compiled again at start; accept a seed on the model it is deployed to.
+compiled again at start, as expected: one revision serves every GPU model of
+the plan. Run the completeness check on the model the seed is deployed to.
+
+### Who is trusted
+
+The builder makes both the seed and its manifest, so it is part of the
+seed's supply chain: a deployment runs the compiled files of the seed as
+they are, and pinning the manifest only guarantees that the deployment gets
+the bytes the builder wrote, not that the builder was honest. Treat the
+builder and the `kernel-cache-builder` environment like the image build: an
+operator-owned host, root access only for the operators who deploy the
+model, and the reviewer of each run checks its inputs (The builder).
 
 ## The kernel fingerprint
 
@@ -110,10 +130,12 @@ the only form the chart accepts today (below).
 
 ### Migration
 
-The seed's trust does not change: a deployment trusts the seed through the
-SHA-256 of its manifest, pinned in the pair's arguments and so in its
-allowlist entry, not through its revision. A revision only names where the
-files are served.
+A deployment gets the seed's bytes through the SHA-256 of its manifest,
+pinned in the pair's arguments and so in its allowlist entry, not through its
+revision (and trusts the builder that made them, Who is trusted). A revision
+only names where the files are served. A revision is published once: its
+files never change, and a second capture of a published revision is skipped
+(`--seed-url-template`) or is a completeness check, not a new publication.
 
 - Seeds keyed by an engine digest keep working; nothing re-keys them.
 - The revision has the same form, `sha256-<64 hex>-<plan>`, so a server that
@@ -125,14 +147,20 @@ files are served.
 - `scripts/kernel-cache-manifest.py` derives the revision from the digest of
   `--engine-image`; the capture passes `kernel-cache@sha256:<fingerprint>` so
   that it writes the fingerprint revision unchanged.
+- No fingerprint-keyed seed is published yet (the chart cannot deploy one).
+  A change to the fingerprint's inputs or rules (`CACHE_DIRS`,
+  `KERNEL_PATTERN`, `TOOLCHAIN`, `PLAN_FIELDS`) changes every image's
+  fingerprint; once such seeds exist, it needs a new capture of each
+  deployed image and plan, like a new image.
 
 ### Is a seed stale?
 
-A verify run (above) with new files, or a seeded deployment whose pair
-emits `jit_compile` events (the supervisor's events, after `worker_ready`)
-or whose worker logs have autotuner lines, means the seed does not cover
-this image: capture a new one, and add the input that changed to the
-fingerprint.
+The completeness check (a verify run, above) is the measure: new files mean
+the seed does not cover this image; capture a new one, and add the input that
+changed to the fingerprint. A seeded deployment shows less: the chart's
+supervisor drops worker output, and its `jit_compile` events start only after
+`worker_ready`, so startup compiles are not visible there; only a ready time
+far above the seeded one hints at it.
 
 ### Risks
 
@@ -144,8 +172,8 @@ fingerprint.
   versions and the kernel sources are inputs.
 - A kernel source outside the sglang package and outside the listed packages
   is not an input. The staleness check above catches it.
-- The model is not in the revision (below): a model changed under an existing
-  plan name reuses a seed that does not cover it.
+- The model is not in the revision (below): a plan name is one checkpoint's,
+  and nothing but review enforces that.
 
 ### The model
 
@@ -155,9 +183,9 @@ revision names no model. The capture checks the model the spec's gate pins
 (repository, revision, verity root) and records it in `summary.json`
 `model`. Another checkpoint needs another plan name and so another seed. The
 same checkpoint in a new volume (another verity root) keeps the seed: the
-kernels depend on the model's shapes, not on its volume. A deployment that
-changes the model under an existing plan name must capture again and run a
-verify.
+kernels depend on the model's shapes, not on its volume. A new checkpoint
+never reuses a plan name: under the same name it would get the same revision
+as the published seed of the old one.
 
 ## What it does
 
@@ -192,7 +220,10 @@ connecting to the builder, with `--key fingerprint` after **fingerprint**.
    exactly the plan's GPU count and model.
 4. **start**: run the pair of the spec in the engine image, as the chart does:
    uid 1001, all capabilities dropped, no new privileges, private IPC and PID,
-   64 GiB `/dev/shm`, all GPUs through CDI, a fresh `/tmp`, the model at the
+   64 GiB `/dev/shm`, all GPUs through CDI, its own internal Docker network
+   (`kernel-cache-<work id>`: no route out and no published port, so the
+   workers, which bind `0.0.0.0` as the chart says, are reachable only from
+   the builder itself), a fresh `/tmp`, the model at the
    gate's path, `/sys/dev/block` and `/sys/devices/virtual/block` read-only so
    the unmodified gate sees the mapping (with `--verify-seed`, the seed is
    unpacked into the kernel cache directory first). `guest/run_pair.py` runs the image's
@@ -200,8 +231,8 @@ connecting to the builder, with `--key fingerprint` after **fingerprint**.
    (`--no-worker-logs` runs the supervisor unpatched, for an image whose
    supervisor the patch no longer fits).
 5. **status** (polled): ready when the supervisor's `/readyz` answers 200.
-6. **smoke**: one chat through the image's PD router on 127.0.0.1 (at most 12
-   tries of 2 minutes).
+6. **smoke**: one chat through the image's PD router, run in the pair's
+   network namespace (at most 12 tries of 2 minutes).
 7. **stop**: stop the pair; it must exit 0 within 10 minutes
    (`STOP_SECONDS`). An idle pair stops in far less; the chart's longer
    shutdown grace is for draining requests, which a capture pair has none of.
@@ -236,7 +267,10 @@ The output directory gets `manifest.json`, `seed.tar` (the files the manifest
 lists), `fingerprint.json`, `layout.json` (the plan), `gpus.csv`,
 `summary.json` (revision, fingerprint, manifest SHA-256, file count and bytes,
 SHA-256 of the plan, of the pair spec run and of the manifest script, GPUs and
-driver, phase times, the model the gate pins) and `logs.tar.gz`.
+driver, phase times, the model the gate pins) and `logs.tar.gz`. A run
+skipped because the seed is published writes only `manifest.json` (the
+published one) and `summary.json` (`skipped`, the URL and the manifest's
+SHA-256); its artifact holds no `seed.tar`, so a verify of that run stops.
 
 ## Inputs
 
@@ -260,8 +294,13 @@ driver, phase times, the model the gate pins) and `logs.tar.gz`.
   `parallelStart` included: the seed is what the deployment's own start
   compiles. Each worker must set `SGLANG_CACHE_DIR` below `/tmp` and
   the compiler caches whose default is elsewhere (`CACHE_ENV` in
-  `capture.py`) inside it, as the plans do; any other compiler cache it sets
-  must be inside it too, so the seed holds every cache.
+  `capture.py`) inside it, as the plans do. Inside it too must be the other
+  known caches (`OPTIONAL_CACHE_ENV`), any path in a variable whose name looks
+  like a cache (`CACHE_NAME`: `CACHE`, `WORKSPACE`, `EXTENSIONS`, `_HOME`,
+  `_TMP`) and any path below `/tmp`. A library that writes a cache to a
+  default path the env does not name (under `HOME=/tmp`) is caught only by
+  the top-level directory check and a completeness check: those lists are
+  the policy, kept current as Order and ownership says.
 
   The spec's numbers must be integers within the supervisor's bounds
   (`statusPort` and worker ports 1024 to 65534, timeouts 1 to 86400 s, worker
@@ -289,14 +328,14 @@ driver, phase times, the model the gate pins) and `logs.tar.gz`.
   takes its commit SHA, `framework_ref`, which must be on
   confidential-inference's `main`). It must include
   confidential-dot-ai/confidential-inference#532: an older script keeps
-  run-time state (locks, logs, pid files) in the manifest and so in the seed,
-  and the check below does not detect that. Before connecting to the builder the tool
-  runs it on a one-file cache and stops unless it writes the expected
-  revision and files (`--skip-manifest-check` leaves that to the caller, as
+  run-time state (locks, logs, pid files) in the manifest and so in the seed.
+  Before connecting to the builder the tool runs it on a small cache (one
+  kernel file, a lock, a log and a pid file) and stops unless it writes the
+  expected revision and only the kernel file, so an older script fails here (`--skip-manifest-check` leaves that to the caller, as
   the workflow's capture job does: its check job ran it without secrets).
 - `--builder`, `--ssh-key`, `--known-hosts`: the builder.
 - `--key engine|fingerprint` (default `engine`) and
-  `--seed-url-template`, for example
+  `--seed-url-template` (https only), for example
   `https://<model server>/confidential-ai/kernel-cache/resolve/{revision}/manifest.json`.
 - `--verify-seed <seed.tar> --verify-manifest <manifest.json>`: start from
   that seed and record what was still compiled (Goals and acceptance); it
@@ -309,8 +348,8 @@ prints the guest parameters and the spec it would run, without a builder.
 
 A plain VM, not a Kubernetes or C8s node: the cache of a pair in a
 confidential pod cannot be read from outside, so a seed is always captured
-outside it. Its bytes are trusted through the manifest that the deployment
-pins, not through where they were built.
+outside it. The deployment gets exactly the bytes the builder wrote (the
+pinned manifest) and so trusts the builder (Who is trusted).
 
 - The GPUs and GPU model of the plan (4x B300 for the `dsv41-b300-4x-*` plans).
 - Docker with the NVIDIA CDI spec (`nvidia.com/gpu=all`), `dmsetup`
@@ -321,9 +360,11 @@ pins, not through where they were built.
   `--work`).
 - SSH as root, or as a user with passwordless `sudo`.
 
-The builder is a trust boundary for the model, not for the seed. Its root
+The builder is a trust boundary for the model and for the seed. Its root
 can read the model weights (the volume is dm-verity, not encrypted) and
-everything the pair does, and the pair runs with host networking. Use a
+everything the pair does, and writes the seed. The pair's network is internal
+(no route out, no published port), so no other host reaches its workers;
+the builder itself should still accept nothing but SSH from outside. Use a
 builder owned by the operators who deploy the model, with root SSH only for
 them and the `kernel-cache-builder` environment, and only for models whose
 weights may be on such a host outside a confidential VM. If a model's weights
@@ -357,9 +398,11 @@ timeout within the 6-hour job limit and uploads the output directory
 (`manifest.json`, `seed.tar`, `summary.json`, `fingerprint.json`,
 `layout.json`, `gpus.csv`, `logs.tar.gz`) as the artifact
 `kernel-cache-seed`. Its inputs, summary and artifact are public with this
-repository. `verify_run_id` (an earlier run's id) verifies that run's
-artifact, the seed and manifest to publish, instead of capturing anew, and
-`no_worker_logs` is `--no-worker-logs`.
+repository. `verify_run_id` (an earlier run's id) with `verify_manifest_sha256` (the
+SHA-256 of that run's `manifest.json`, the one to pin) verifies that run's
+artifact instead of capturing anew; the run must be a successful run of this
+workflow on `main`, and its manifest must have that SHA-256, both checked
+before the builder is used. `no_worker_logs` is `--no-worker-logs`.
 
 The workflow needs the protected environment `kernel-cache-builder`, limited
 to the `main` branch with a required reviewer (its secrets reach the builder
