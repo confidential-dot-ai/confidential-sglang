@@ -26,7 +26,7 @@ from .topk import (
     sort_selection_,
     topk_transform_kpool_ragged_v2,
     topk_transform_kpool_v2,
-    topk_transform_paged,
+    topk_transform_paged_aot,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
 )
@@ -47,7 +47,7 @@ __all__ = [
     "fused_k_norm_rope_flashmla",
     "make_name",
     "get_paged_mqa_logits_metadata",
-    "topk_transform_paged",
+    "topk_transform_paged_aot",
     "topk_transform_kpool_v2",
     "topk_transform_kpool_ragged_v2",
     "topk_transform_paged_v2",

@@ -27,7 +27,6 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
-    get_resources,
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
@@ -62,6 +61,11 @@ class BaseGrammarObject:
         self.grammar_stats = None
         self.current_token = None
 
+    def __repr__(self):
+        # Req.__repr__ prints the grammar, and rank consensus checks compare
+        # those reprs across ranks; the default repr carries a per-process address.
+        return f"{type(self).__name__}()"
+
     def maybe_init_reasoning(self, reasoning: bool):
         pass
 
@@ -73,6 +77,11 @@ class BaseGrammarObject:
 
     def rollback(self, k: int):
         raise NotImplementedError()
+
+    def try_accept_tokens(self, tokens: List[int]) -> bool:
+        """Accept all of ``tokens`` if the grammar allows them; otherwise leave the
+        state untouched and return False. Backends that cannot probe return False."""
+        return False
 
     def is_terminated(self):
         return False
@@ -109,6 +118,17 @@ class BaseGrammarObject:
     def copy(self) -> "BaseGrammarObject":
         return self
 
+    # A custom copy() may wrap the same mutable matcher. Retry must then roll back.
+    copy_is_independent = False
+
+    def restore_after_rollback(
+        self, snapshot: "BaseGrammarObject"
+    ) -> "BaseGrammarObject":
+        # Rollback can replace matcher state that a shallow snapshot still references.
+        self.current_token = None
+        self.finished = False
+        return self
+
     def memory_size_bytes(self) -> Optional[int]:
         """Approximate host memory held by the compiled artifact behind this
         grammar, or None when the backend cannot report it (the cache then
@@ -122,34 +142,6 @@ class BaseGrammarObject:
     @finished.setter
     def finished(self, finished):
         self._finished = finished
-
-    def try_jump_forward(self, tokenizer) -> Optional[Tuple[List[int], str]]:
-        """
-        Try to jump forward in the grammar.
-
-        Returns:
-            A jump forward helper which may be used in `jump_forward_str_state`.
-            None if the jump forward is not possible.
-        """
-        raise NotImplementedError()
-
-    def jump_forward_str_state(self, helper: Tuple[List[int], str]) -> Tuple[str, int]:
-        """
-        Jump forward for the grammar.
-
-        Returns:
-            A tuple of the jump forward string and the next state of the grammar
-            (which can be used in `jump_and_retokenize` if needed).
-        """
-        raise NotImplementedError()
-
-    def jump_and_retokenize(
-        self, old_output_ids: List[int], new_output_ids: List[int], next_state: int
-    ) -> None:
-        """
-        Jump forward occurs, and update the grammar state if needed.
-        """
-        raise NotImplementedError()
 
 
 class GrammarMask(NamedTuple):
@@ -242,16 +234,6 @@ class BaseGrammarBackend:
         self._cache_entry_bytes: Dict[Tuple[str, str], int] = {}
         self.cache_size_bytes = 0
 
-    def initialize_vocab_mask_buffer(
-        self,
-        name: str,
-        vocab_size: int,
-        max_rows: int,
-        device,
-    ) -> Optional[torch.Tensor]:
-        """Initialize a reusable mask buffer when supported by the backend."""
-        return None
-
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
         logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
         return InvalidGrammarObject()
@@ -266,9 +248,10 @@ class BaseGrammarBackend:
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        answer_frame: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """Cache key for this request's grammar; may depend on how the prompt ends
-        and on the request's thinking budget."""
+        """Cache key for this request's grammar; may depend on how the prompt ends,
+        on the request's thinking budget, and on its answer frame mode."""
         return key
 
     def reserve_framing_tokens(self, token_ids: Sequence[int]) -> None:
@@ -310,6 +293,11 @@ class BaseGrammarBackend:
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("ebnf", key_string)
 
+    def wrap_full_assistant_grammar(
+        self, grammar: BaseGrammarObject, key_string: str
+    ) -> BaseGrammarObject:
+        return grammar
+
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("structural_tag", key_string)
 
@@ -329,6 +317,12 @@ class BaseGrammarBackend:
             grammar = self.dispatch_regex(key_string)
         elif key_type in ("ebnf", "full_assistant_ebnf"):
             grammar = self.dispatch_ebnf(key_string)
+            if (
+                key_type == "full_assistant_ebnf"
+                and grammar is not None
+                and not isinstance(grammar, InvalidGrammarObject)
+            ):
+                grammar = self.wrap_full_assistant_grammar(grammar, key_string)
         elif key_type == "structural_tag":
             grammar = self.dispatch_structural_tag(key_string)
         else:
@@ -394,51 +388,6 @@ class BaseGrammarBackend:
         self.cache.clear()
         self._cache_entry_bytes.clear()
         self.cache_size_bytes = 0
-
-
-def register_vocab_mask_buffer(
-    name: str, vocab_mask: torch.Tensor, max_rows: int
-) -> torch.Tensor:
-    """Register a fixed-capacity mask buffer, preserving an equivalent one."""
-    if max_rows <= 0:
-        raise ValueError(f"Grammar mask max_rows must be positive, got {max_rows}")
-    if vocab_mask.ndim == 0 or vocab_mask.shape[0] != max_rows:
-        raise ValueError(
-            f"Grammar mask buffer {name!r} must have {max_rows} rows, "
-            f"got shape {tuple(vocab_mask.shape)}"
-        )
-
-    buffers = get_resources().buffers
-    existing = buffers.get(name)
-    if existing is not None:
-        if (
-            existing.shape != vocab_mask.shape
-            or existing.dtype != vocab_mask.dtype
-            or existing.device != vocab_mask.device
-        ):
-            raise RuntimeError(
-                f"Grammar mask buffer {name!r} was already initialized as "
-                f"{tuple(existing.shape)}, {existing.dtype}, {existing.device}; "
-                f"new buffer is {tuple(vocab_mask.shape)}, {vocab_mask.dtype}, "
-                f"{vocab_mask.device}"
-            )
-        return existing
-
-    buffers[name] = vocab_mask
-    return vocab_mask
-
-
-def get_vocab_mask_buffer(name: str, rows: int) -> Optional[torch.Tensor]:
-    """Return the active rows of a registered mask buffer, if available."""
-    vocab_mask = get_resources().buffers.get(name)
-    if vocab_mask is None:
-        return None
-    if rows > vocab_mask.shape[0]:
-        raise ValueError(
-            f"Grammar batch needs {rows} mask rows, exceeding initialized "
-            f"capacity {vocab_mask.shape[0]} for {name!r}"
-        )
-    return vocab_mask[:rows]
 
 
 def register_grammar_backend(name, init_func):

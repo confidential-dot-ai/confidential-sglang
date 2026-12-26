@@ -513,5 +513,57 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
         self.assertLess(y_guard[1].norm().item(), 5.0)
 
 
+class TestGuardRefusesDualStreamGraph(CustomTestCase):
+    """trtllm in-kernel routing has no per-token bias, so a guarded layer must never
+    take the dual-stream graph path."""
+
+    def test_guarded_layer_refuses_dual_stream_graph(self):
+        from sglang.srt.layers.moe.topk import TopKOutputFormat
+        from sglang.srt.models import deepseek_v2
+
+        moe = SimpleNamespace(
+            moe_runner_backend=SimpleNamespace(is_flashinfer_trtllm=lambda: True),
+            alt_stream=object(),
+            num_fused_shared_experts=0,
+            shared_experts=object(),
+            experts=SimpleNamespace(use_flashinfer_trtllm_moe=True),
+            _enable_a2a_moe=False,
+            _fuse_shared_experts_inside_sbo=False,
+            is_hash=False,
+            topk=SimpleNamespace(
+                topk_config=SimpleNamespace(output_format=TopKOutputFormat.BYPASSED)
+            ),
+        )
+        hidden = torch.zeros(4, 8)
+        with (
+            mock.patch.object(deepseek_v2, "_enable_pcg_dsv2_dual_stream", True),
+            mock.patch.object(
+                deepseek_v2, "is_in_tc_piecewise_cuda_graph", return_value=True
+            ),
+            mock.patch.object(
+                deepseek_v2, "is_expert_remapping_enabled", return_value=False
+            ),
+            mock.patch.object(
+                deepseek_v2,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(ep_dispatch_algorithm=None)
+                ),
+            ),
+        ):
+            with mock.patch.object(
+                deepseek_v2, "non_bos_expert_guard_active", return_value=False
+            ):
+                self.assertTrue(
+                    deepseek_v2.DeepseekV2MoE._can_dual_stream_graph(moe, hidden)
+                )
+            with mock.patch.object(
+                deepseek_v2, "non_bos_expert_guard_active", return_value=True
+            ):
+                self.assertFalse(
+                    deepseek_v2.DeepseekV2MoE._can_dual_stream_graph(moe, hidden)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

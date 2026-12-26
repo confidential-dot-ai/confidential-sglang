@@ -9,9 +9,9 @@ import ast
 import hashlib
 from pathlib import Path
 
-# The reviewed confidential-sglang files (upstream 314bce7 plus this fork's
-# stack): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
-SOURCE_HASHES = {'pd': {'http': '13f3915b7b962254cfffc2cff95835a950a130eb557ed11f4e4c46c24c797b84', 'launch': '0d47833b2c2e6ad043dcee71280e3d2a06a938eaaa6e6e84be4cf1fb37514e01'}}
+# The reviewed confidential-sglang files (fork main merged with upstream
+# fceeea9e1d): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
+SOURCE_HASHES = {'pd': {'http': 'fab6e78d0407b6fd5fb17c6064146d6932323a0a78bd1887632e24e612b49c5a', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
 
 SERVING_HANDLERS = frozenset(['health_generate', 'ready', 'get_model_info', 'model_info', 'get_server_info', 'server_info', 'get_load', 'generate_request', 'encode_request', 'classify_request', 'parse_function_call_request', 'separate_reasoning_request', 'openai_v1_completions', 'openai_v1_chat_completions', 'openai_v1_embeddings', 'openai_v1_classify', 'openai_v1_tokenize', 'openai_v1_detokenize', 'openai_v1_audio_transcriptions', 'openai_v1_realtime_transcription', 'available_models', 'retrieve_model', 'v1_score_request', 'v1_responses_request', 'v1_retrieve_responses', 'v1_cancel_responses', 'v1_rerank_request', 'ollama_chat', 'ollama_generate', 'ollama_tags', 'ollama_show', 'anthropic_v1_messages', 'anthropic_v1_count_tokens', 'sagemaker_health', 'sagemaker_chat_completions', 'vertex_generate', 'sglang_root', 'ollama_root'])
 
@@ -24,7 +24,12 @@ REFUSED_SERVER_ARGS = (
     "export_metrics_to_file", "export_metrics_to_file_dir",
     "debug_tensor_dump_output_folder", "debug_tensor_dump_input_file",
     "msprobe_dump_config", "forward_hooks", "spec_trace_dir",
+    "speculative_token_map_record",
 )
+
+# Routers the app includes: /v1/loads (serving load report) and the elastic EP
+# router, which is removed below.
+INCLUDED_ROUTERS = ("v1_loads_router", "elastic_ep_router")
 
 SERVER_INFO_FIELDS = (
     "model_id", "model_path", "served_model_name", "tp_size", "dp_size",
@@ -84,6 +89,19 @@ def harden_http(source, variant):
                     f"    return {{key: info[key] for key in {SERVER_INFO_FIELDS!r} if key in info}}\n"
                 )
                 edits.append((node.body[0].lineno, node.end_lineno, body))
+    # Routes registered without a decorator. The reviewed source has one, the
+    # Cohere /v2/embed route (upstream, after 314bce7), which is not served
+    # here; any other call needs another review.
+    for node in ast.parse(source).body:
+        call = node.value if isinstance(node, ast.Expr) else None
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+            continue
+        if call.func.attr == "add_api_route":
+            if ast.unparse(call.func.value) != "app.router" or ast.unparse(call.args[0]) != "'/v2/embed'":
+                raise ValueError("unsupported route registration")
+            edits.append((node.lineno, node.end_lineno, "# The Cohere /v2/embed route is not exposed.\n"))
+        elif call.func.attr == "include_router" and ast.unparse(call.args[0]) not in INCLUDED_ROUTERS:
+            raise ValueError("unsupported router registration")
     if guarded != 1:
         raise ValueError("unsupported launch_server definition")
     marker = "app.include_router(elastic_ep_router)"
@@ -104,13 +122,15 @@ def harden_launcher(source):
     run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_server")
     # These images deploy only the Python HTTP frontend. Alternate listeners
     # have separate route tables and must not bypass this policy.
-    # DUMPER_SERVER_PORT starts the debug dumper's own HTTP listener.
+    # DUMPER_SERVER_PORT starts the debug dumper's own HTTP listener;
+    # --metrics-server-port starts a separate metrics-only uvicorn listener.
     guard = (
         "    import os\n"
         "    from sglang.srt.environ import envs\n"
         "    if (envs.SGLANG_RUST_SERVER.get() or server_args.encoder_only\n"
-        "            or server_args.smg_grpc_mode or server_args.grpc_mode\n"
+        "            or server_args.grpc_mode\n"
         "            or server_args.grpc_port or envs.SGLANG_GRPC_PORT.get() or server_args.use_ray\n"
+        "            or server_args.metrics_server_port is not None\n"
         "            or 'DUMPER_SERVER_PORT' in os.environ):\n"
         "        raise RuntimeError('This image supports only the hardened Python HTTP frontend')\n"
     )

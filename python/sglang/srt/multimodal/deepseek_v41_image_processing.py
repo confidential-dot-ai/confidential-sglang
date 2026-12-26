@@ -20,6 +20,30 @@ IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
 GPU_PLAN_KEY = "dsv41_gpu_plan"
+PACKED_PATCHES_KEY = "dsv41_packed_patches"
+
+# exact 256-entry bf16 table matching patchify_image and the Rust LUT so GPU
+# unpacking stays bit-identical across CUDA and CPU
+_PACKED_PATCH_LUT_CPU = (
+    torch.arange(256, dtype=torch.float32)
+    .div_(255)
+    .sub_(0.5)
+    .div_(0.5)
+    .to(torch.bfloat16)
+)
+_PACKED_PATCH_LUT_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def unpack_patches(
+    packed: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """restore uint8-packed patches to normalized values using the exact 256-entry table"""
+    key = (packed.device, dtype)
+    lut = _PACKED_PATCH_LUT_CACHE.get(key)
+    if lut is None:
+        lut = _PACKED_PATCH_LUT_CPU.to(device=packed.device, dtype=dtype)
+        _PACKED_PATCH_LUT_CACHE[key] = lut
+    return lut[packed.int()]
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
@@ -139,17 +163,21 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
 
 def resize_plan(image: Image.Image, args):
     """The resize and centered pad that ImageOps.pad would apply, and the token grid."""
-    lh, lw, height, width = plan_image_grid(image.width, image.height, args)
+    return _plan_image_resize(image.width, image.height, args)
+
+
+def _plan_image_resize(image_width, image_height, args):
+    lh, lw, height, width = plan_image_grid(image_width, image_height, args)
     stretch = (
         args.vision_max_wh_ratio is not None
-        and image.width >= args.vision_max_wh_ratio * image.height
+        and image_width >= args.vision_max_wh_ratio * image_height
     )
     resize_h, resize_w = height, width
     if not stretch:
-        if image.width / image.height > width / height:
-            resize_h = round(image.height / image.width * width)
-        elif image.width / image.height < width / height:
-            resize_w = round(image.width / image.height * height)
+        if image_width / image_height > width / height:
+            resize_h = max(1, round(image_height / image_width * width))
+        elif image_width / image_height < width / height:
+            resize_w = max(1, round(image_width / image_height * height))
     plan = {
         "height": height,
         "width": width,
@@ -196,6 +224,10 @@ def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
     # fusing the two passes into one float resize diverges on high-contrast images.
     for size in ((x.shape[-2], target[1]), target):
         if x.shape[-2:] != size:
+            # The contiguous antialiased resize can read incorrect values
+            # when resizing a single column. Use the channels-last path there.
+            if x.shape[-1] == 1:
+                x = x.to(memory_format=torch.channels_last)
             x = (
                 F.interpolate(
                     x, size=size, mode="bicubic", align_corners=False, antialias=True

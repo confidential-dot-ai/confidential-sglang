@@ -267,6 +267,10 @@ class TestLaunch(unittest.TestCase):
     def args(self, *extra):
         return launch.parser().parse_args(["--model", "/missing/checkpoint", *extra])
 
+    def engram_config(self, worker):
+        command = worker["command"]
+        return json.loads(command[command.index("--engram-config") + 1])
+
     def test_engram_cp2_hosts_one_shard_per_prefill_and_decode_reads_all(self):
         """A CP2 checkpoint has no fp8 tables: the layout build's staging and holder
         flags must not reach the workers, and the shards must tile the prefills."""
@@ -285,7 +289,8 @@ class TestLaunch(unittest.TestCase):
         )
         for worker in plan["workers"]:
             self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
-            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+            self.assertEqual(self.engram_config(worker), {"placement": "gpu"})
+            self.assertNotIn("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", worker["env"])
         for worker in decodes:
             self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
             self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", worker["env"])
@@ -375,13 +380,16 @@ class TestLaunch(unittest.TestCase):
             )
         for worker in prefills:
             self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "1")
-            self.assertEqual(worker["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "1")
+            self.assertEqual(self.engram_config(worker)["placement"], "cpu")
             self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS", worker["env"])
         (decode,) = decodes
         self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"], "2")
         self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
         self.assertEqual(decode["env"]["SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH"], "0")
-        self.assertEqual(decode["env"]["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "0")
+        self.assertEqual(self.engram_config(decode), {"placement": "gpu"})
+        for worker in plan["workers"]:
+            # The server stops on this removed variable, whatever its value.
+            self.assertNotIn("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", worker["env"])
         self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD", decode["env"])
         absolute = launch.build_plan(self.args(*flags[2:], "--engram-cp2-dir", "/cp2"))
         self.assertEqual(absolute["workers"][0]["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"], "/cp2")
@@ -1006,15 +1014,24 @@ class TestLaunch(unittest.TestCase):
     def test_silent_nccl_fallback_in_a_worker_log_fails_the_launch(self):
         # The launcher reads server log lines, so a reworded line must fail here.
         distributed = launch.ROOT / "python/sglang/srt/distributed"
+        communicators = distributed / "device_communicators"
         self.assertIn(
-            launch.CUSTOM_AR_READY_LINE,
-            (distributed / "device_communicators/custom_all_reduce_v2.py").read_text(),
+            f'owner="{launch.CUSTOM_AR_OWNER}"',
+            (communicators / "custom_all_reduce_v2.py").read_text(),
+        )
+        self.assertIn(
+            'f"\\n  {r.owner}: slot = ',
+            (communicators / "symm_workspace.py").read_text(),
         )
         self.assertIn(
             launch.CUSTOM_AR_FAILED_LINE,
             (distributed / "parallel_state.py").read_text(),
         )
-        ready = "INFO All Reduce config: symmetric_memory = 80.02 MB\n"
+        ready = (
+            "INFO Symmetric workspace #0 (tp, world_size=2): 80.02 MB, slot = 8 B, "
+            "pull = 0 B, semaphores = 0, multicast = True, requests:\n"
+            "  custom_all_reduce_v2: slot = 8388608 B, pull = 0 B, semaphores = 0\n"
+        )
         failed = "WARNING Setup Custom allreduce failed with boom\n"
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "decode.log"
@@ -1048,6 +1065,30 @@ class TestLaunch(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 launch.validate(self.args(*args))
 
+    def test_engram_tables_are_placed_by_engram_config(self):
+        # The server stops on the removed SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.
+        for layout, replication in (
+            ("auto", "none"),
+            ("private", "none"),
+            ("shared", "per_node"),
+        ):
+            with self.subTest(layout=layout):
+                plan = launch.build_plan(self.args("--host-layout", layout))
+                for worker in plan["workers"]:
+                    command = worker["command"]
+                    self.assertEqual(
+                        json.loads(command[command.index("--engram-config") + 1]),
+                        {"placement": "cpu", "replication": replication},
+                    )
+                    self.assertFalse(
+                        [k for k in worker["env"] if "ENGRAM_HOST_TABLE_LAYOUT" in k]
+                        + [
+                            k
+                            for k in worker["env"]
+                            if k == "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"
+                        ]
+                    )
+
     def test_transports_do_not_inherit_previous_experiment(self):
         with patch.dict(
             os.environ,
@@ -1065,7 +1106,7 @@ class TestLaunch(unittest.TestCase):
                 self.assertNotIn("MC_FORCE_MNNVL", env)
                 self.assertNotIn("NCCL_ALGO", env)
                 self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
-                self.assertEqual(env["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"], "1")
+                self.assertNotIn("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", env)
                 self.assertEqual(
                     env.get("MC_FORCE_TCP"), "1" if transport == "tcp" else None
                 )
