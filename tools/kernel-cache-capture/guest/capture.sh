@@ -14,7 +14,9 @@ for name in STATUS_PORT STOP_SECONDS VERITY_DATA_BLOCKS VERITY_HASH_OFFSET PAIR_
 done
 PAIR=kernel-cache-pair
 ROUTER=kernel-cache-router
-MAPPER=c8s-verity-capture-model
+# The model mapping of this work directory only (the model gate needs the c8s-verity- prefix).
+WORK_ID=$(printf '%s' "$W" | sha256sum | cut -c1-12)
+MAPPER=c8s-verity-capture-$WORK_ID
 mkdir -p "$W/logs"
 log() { printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$phase" "$*" | tee -a "$W/logs/phases.log" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -49,17 +51,18 @@ fingerprint)
 prepare)
   # The model gate accepts only a c8s dm-verity mapping of the pinned root. Every read through the
   # mapping is checked against that root, so no full-disk scan is needed.
-  ! "$DMSETUP" info "$MAPPER" >/dev/null 2>&1 ||
-    die "$MAPPER exists: another capture runs, or one was not cleaned up (capture.sh <its work directory> cleanup)"
+  ! "$DMSETUP" info "$MAPPER" >/dev/null 2>&1 || die "$MAPPER exists: this work directory was prepared before"
   mm=$(lsblk -dno MAJ:MIN "$MODEL_DEVICE" | tr -d ' ')
-  # Marked before it exists, so cleanup removes a mapping a cancelled prepare left.
-  touch "$W/mapped"
-  "$DMSETUP" --noudevsync create "$MAPPER" --readonly --uuid "C8S-VERITY-$VERITY_ROOT-capture-model" --table \
+  "$DMSETUP" --noudevsync create "$MAPPER" --readonly --uuid "C8S-VERITY-$VERITY_ROOT-capture-$WORK_ID" --table \
     "0 $((VERITY_DATA_BLOCKS * 8)) verity 1 $mm $mm 4096 4096 $VERITY_DATA_BLOCKS $((VERITY_HASH_OFFSET / 4096)) sha256 $VERITY_ROOT $VERITY_SALT"
   "$DMSETUP" --noudevsync mknodes
   "$DMSETUP" table "$MAPPER" | grep -q " $VERITY_ROOT $VERITY_SALT\$" || die "$MAPPER is not a mapping of the pinned root"
   mkdir -p "$W/model"
-  mountpoint -q "$W/model" || mount -t erofs -o ro "/dev/mapper/$MAPPER" "$W/model"
+  # Wrong verity parameters (device, salt, data blocks, hash offset) fail the mount's first reads.
+  mountpoint -q "$W/model" || mount -t erofs -o ro "/dev/mapper/$MAPPER" "$W/model" ||
+    die "the model volume does not mount through the mapping: check --model-device and the verity parameters"
+  ls -R "$W/model" >/dev/null
+  "$DMSETUP" status "$MAPPER" | grep -q ' V$' || die "$MAPPER reports corrupted blocks: wrong verity parameters"
   log "model mounted at $W/model"
   ;;
 start)
@@ -178,7 +181,6 @@ summary = {
     "pair_spec_sha256": hashlib.sha256((work / "kit/pair-container.json").read_bytes()).hexdigest(),
     "manifest_script_sha256": hashlib.sha256((work / "kit/kernel-cache-manifest.py").read_bytes()).hexdigest(),
     "materialized_symlinks": json.loads((work / "logs/snapshot.json").read_text()),
-    "differences": json.loads((work / "kit/differences.json").read_text()),
     "gpus": (work / "logs/gpus.csv").read_text().splitlines(),
     "phases": (work / "logs/phases.log").read_text().splitlines(),
     **({"verify": verify} if verify else {}),
@@ -196,12 +198,13 @@ logs)
   tar -C "$W" -czf "$W/logs.tar.gz" logs
   ;;
 cleanup)
-  for c in "$ROUTER" "$PAIR"; do ! ours "$c" || docker rm -f "$c" >/dev/null; done
-  ! mountpoint -q "$W/model" || umount "$W/model"
-  if [ -e "$W/mapped" ] && "$DMSETUP" info "$MAPPER" >/dev/null 2>&1; then
-    "$DMSETUP" --noudevsync remove "$MAPPER"
-  fi
-  rm -f "$W/mapped" "$K/pair-container.json" "$K/params.env"
+  # Every step runs; the phase fails at the end if one did.
+  failed=0
+  for c in "$ROUTER" "$PAIR"; do ! ours "$c" || docker rm -f "$c" >/dev/null || failed=1; done
+  ! mountpoint -q "$W/model" || umount "$W/model" || failed=1
+  if "$DMSETUP" info "$MAPPER" >/dev/null 2>&1; then "$DMSETUP" --noudevsync remove "$MAPPER" || failed=1; fi
+  rm -f "$K/pair-container.json" "$K/params.env" || failed=1
+  [ "$failed" = 0 ] || die "cleanup left something behind (above)"
   log "done; the work directory stays"
   ;;
 *)

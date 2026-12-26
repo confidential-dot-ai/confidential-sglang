@@ -1,0 +1,117 @@
+{
+ "args": [
+  "--run-dir=/tmp/dsv41/pair",
+  "--config-json",
+  "{\"modelGate\": [\"/usr/local/bin/wait-for-model\", \"--path=/mnt/c8s-data/models/persistent\", \"--timeout-seconds=3600\", \"--poll-seconds=1\", \"--expected-repository=deepseek-ai/DeepSeek-V4.1-Flash-1214\", \"--expected-revision=2222222222222222222222222222222222222222\", \"--revision-metadata=.model-lock-local-manifest.json\", \"--expected-file=.model-lock-local-manifest.json=1111111111111111111111111111111111111111111111111111111111111111\", \"--expected-file=config.json=1111111111111111111111111111111111111111111111111111111111111111\", \"--expected-file=model.safetensors.index.json=1111111111111111111111111111111111111111111111111111111111111111\", \"--expected-file=tokenizer_config.json=1111111111111111111111111111111111111111111111111111111111111111\", \"--expected-verity-root=3333333333333333333333333333333333333333333333333333333333333333\", \"--gpu-metrics-port=29000\", \"--\", \"/opt/dsv41/bin/python\", \"/opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py\", \"--model\", \"/mnt/c8s-data/models/persistent\", \"--ready-file\", \"/run/dsv41/engram.ready\"], \"parallelStart\": true, \"progressTimeoutSeconds\": 600, \"shutdownTimeoutSeconds\": 3600, \"startupTimeoutSeconds\": 21600, \"statusPort\": 8050, \"workers\": [{\"command\": [\"/opt/dsv41/bin/python\", \"-m\", \"sglang.launch_server\", \"--model-path=/mnt/c8s-data/models/persistent\", \"--served-model-name=deepseek-ai/DeepSeek-V4.1-Flash-1214\", \"--host=0.0.0.0\", \"--warmups=confidential_cold_path\", \"--trust-remote-code\", \"--tool-call-parser\", \"deepseekv41\", \"--reasoning-parser\", \"deepseek-v41\", \"--enable-cache-report\", \"--tp-size\", \"1\", \"--ep-size\", \"1\", \"--dp-size\", \"1\", \"--attention-backend\", \"dsv4\", \"--moe-a2a-backend\", \"none\", \"--moe-runner-backend\", \"auto\", \"--disaggregation-transfer-backend\", \"mooncake\", \"--disaggregation-bootstrap-port\", \"8999\", \"--context-length\", \"1048576\", \"--chunked-prefill-size\", \"12288\", \"--mem-fraction-static\", \"0.92\", \"--page-size\", \"256\", \"--kv-cache-dtype\", \"fp8_e4m3\", \"--enforce-disable-flashinfer-allreduce-fusion\", \"--random-seed\", \"0\", \"--disaggregation-mode\", \"prefill\", \"--port\", \"8041\", \"--nccl-port\", \"29600\", \"--max-running-requests\", \"32\", \"--max-total-tokens\", \"43450368\", \"--tokenizer-worker-num\", \"4\", \"--model-loader-extra-config\", \"{\\\"num_threads\\\": 2}\", \"--schedule-policy\", \"hrrn\", \"--enable-metrics\", \"--swa-prefix-tails\", \"1024\", \"--cuda-graph-config\", \"{\\\"prefill\\\": {\\\"backend\\\": \\\"breakable\\\", \\\"bs\\\": [256, 512, 1024, 2048, 4096, 8192, 12288], \\\"max_seq_len\\\": 65536}, \\\"decode\\\": {\\\"backend\\\": \\\"disabled\\\"}}\", \"--no-enable-decoder-swa-bounded-replay\"], \"env\": {\"CUDA_CACHE_PATH\": \"/tmp/dsv41/kernel-cache/nv\", \"CUTE_DSL_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/cute_dsl\", \"FLASHINFER_WORKSPACE_BASE\": \"/tmp/dsv41/kernel-cache/flashinfer\", \"HF_HUB_OFFLINE\": \"1\", \"MC_INTRANODE_NVLINK\": \"true\", \"MOONCAKE_PROTOCOL\": \"rdma\", \"PYTHONPATH\": \"/opt/sglang/python\", \"SGLANG_CACHE_DIR\": \"/tmp/dsv41/kernel-cache\", \"SGLANG_DISAGGREGATION_WAITING_TIMEOUT\": \"180\", \"SGLANG_DSV41_CED_DECODE_DRAFT_TOKENS\": \"6\", \"SGLANG_DSV41_DEEP_GEMM_CANDIDATE_INDEXER\": \"0\", \"SGLANG_DSV41_ENGRAM_CPU_STAGING\": \"1\", \"SGLANG_DSV41_ENGRAM_GATHER_THREADS\": \"8\", \"SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT\": \"auto\", \"SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN\": \"1\", \"SGLANG_DSV41_NON_BOS_EXPERT_GUARD\": \"1\", \"SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE\": \"0\", \"SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE\": \"1\", \"SGLANG_ENABLE_DSV41_ENGRAM_KV_PREFETCH\": \"0\", \"SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION\": \"false\", \"SGLANG_HRRN_SIZE_EXPONENT\": \"1.5\", \"SGLANG_JIT_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/jit\", \"SGLANG_MOONCAKE_CUSTOM_MEM_POOL\": \"INTRA_NODE_NVLINK\", \"SGLANG_OPT_DSV41_CED_BOUNDARY_HANDOFF\": \"1\", \"SGLANG_OPT_DSV41_CED_SPLIT\": \"1\", \"SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH\": \"1\", \"SGLANG_OPT_DSV41_PREFILL_GRAPH_EAGER_INDEXER\": \"1\", \"SGLANG_OPT_PREFIX_PROMPT_ENCODE\": \"1\", \"SGLANG_PREFILL_ADMIT_COST_CURVE\": \"1000:0.20,10000:0.34,30000:0.71,50000:1.06,100000:2.26,200000:4.30,300000:6.05,500000:11.4,750000:21.5,1000000:27.8\", \"SGLANG_PREFILL_ADMIT_CURVE_SLACK\": \"2\", \"SGLANG_PREFILL_ADMIT_DEADLINE_S\": \"30\", \"SGLANG_PREFILL_ADMIT_TTFT_CURVE\": \"1000:0.51,10000:0.62,30000:0.78,50000:1.30,100000:1.82,200000:3.74,300000:6.41,500000:10.16,750000:13.83,1000000:30.38\", \"SGLANG_RAGGED_VERIFY_MODE\": \"static\", \"SGLANG_REQ_WAITING_TIMEOUT\": \"60\", \"SGLANG_RUST_SERVER\": \"0\", \"SGLANG_TIMEOUT_KEEP_ALIVE\": \"300\", \"SGLANG_TOOL_STRICT_LEVEL\": \"1\", \"TORCHINDUCTOR_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/inductor\", \"TORCH_EXTENSIONS_DIR\": \"/tmp/dsv41/kernel-cache/torch_extensions\", \"TRITON_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/triton\"}, \"gpus\": 1, \"port\": 8041, \"ranks\": 1, \"role\": \"prefill\"}, {\"command\": [\"/opt/dsv41/bin/python\", \"-m\", \"sglang.launch_server\", \"--model-path=/mnt/c8s-data/models/persistent\", \"--served-model-name=deepseek-ai/DeepSeek-V4.1-Flash-1214\", \"--host=0.0.0.0\", \"--warmups=confidential_cold_path\", \"--trust-remote-code\", \"--tool-call-parser\", \"deepseekv41\", \"--reasoning-parser\", \"deepseek-v41\", \"--enable-cache-report\", \"--tp-size\", \"1\", \"--ep-size\", \"1\", \"--dp-size\", \"1\", \"--attention-backend\", \"dsv4\", \"--moe-a2a-backend\", \"none\", \"--moe-runner-backend\", \"auto\", \"--disaggregation-transfer-backend\", \"mooncake\", \"--disaggregation-bootstrap-port\", \"9000\", \"--context-length\", \"1048576\", \"--chunked-prefill-size\", \"12288\", \"--mem-fraction-static\", \"0.92\", \"--page-size\", \"256\", \"--kv-cache-dtype\", \"fp8_e4m3\", \"--enforce-disable-flashinfer-allreduce-fusion\", \"--random-seed\", \"0\", \"--disaggregation-mode\", \"prefill\", \"--port\", \"8042\", \"--nccl-port\", \"29601\", \"--max-running-requests\", \"32\", \"--max-total-tokens\", \"43450368\", \"--tokenizer-worker-num\", \"4\", \"--model-loader-extra-config\", \"{\\\"num_threads\\\": 2}\", \"--schedule-policy\", \"hrrn\", \"--enable-metrics\", \"--swa-prefix-tails\", \"1024\", \"--cuda-graph-config\", \"{\\\"prefill\\\": {\\\"backend\\\": \\\"breakable\\\", \\\"bs\\\": [256, 512, 1024, 2048, 4096, 8192, 12288], \\\"max_seq_len\\\": 65536}, \\\"decode\\\": {\\\"backend\\\": \\\"disabled\\\"}}\", \"--no-enable-decoder-swa-bounded-replay\"], \"env\": {\"CUDA_CACHE_PATH\": \"/tmp/dsv41/kernel-cache/nv\", \"CUTE_DSL_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/cute_dsl\", \"FLASHINFER_WORKSPACE_BASE\": \"/tmp/dsv41/kernel-cache/flashinfer\", \"HF_HUB_OFFLINE\": \"1\", \"MC_INTRANODE_NVLINK\": \"true\", \"MOONCAKE_PROTOCOL\": \"rdma\", \"PYTHONPATH\": \"/opt/sglang/python\", \"SGLANG_CACHE_DIR\": \"/tmp/dsv41/kernel-cache\", \"SGLANG_DISAGGREGATION_WAITING_TIMEOUT\": \"180\", \"SGLANG_DSV41_CED_DECODE_DRAFT_TOKENS\": \"6\", \"SGLANG_DSV41_DEEP_GEMM_CANDIDATE_INDEXER\": \"0\", \"SGLANG_DSV41_ENGRAM_CPU_STAGING\": \"1\", \"SGLANG_DSV41_ENGRAM_GATHER_THREADS\": \"8\", \"SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT\": \"auto\", \"SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN\": \"1\", \"SGLANG_DSV41_NON_BOS_EXPERT_GUARD\": \"1\", \"SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE\": \"0\", \"SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE\": \"1\", \"SGLANG_ENABLE_DSV41_ENGRAM_KV_PREFETCH\": \"0\", \"SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION\": \"false\", \"SGLANG_HRRN_SIZE_EXPONENT\": \"1.5\", \"SGLANG_JIT_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/jit\", \"SGLANG_MOONCAKE_CUSTOM_MEM_POOL\": \"INTRA_NODE_NVLINK\", \"SGLANG_OPT_DSV41_CED_BOUNDARY_HANDOFF\": \"1\", \"SGLANG_OPT_DSV41_CED_SPLIT\": \"1\", \"SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH\": \"1\", \"SGLANG_OPT_DSV41_PREFILL_GRAPH_EAGER_INDEXER\": \"1\", \"SGLANG_OPT_PREFIX_PROMPT_ENCODE\": \"1\", \"SGLANG_PREFILL_ADMIT_COST_CURVE\": \"1000:0.20,10000:0.34,30000:0.71,50000:1.06,100000:2.26,200000:4.30,300000:6.05,500000:11.4,750000:21.5,1000000:27.8\", \"SGLANG_PREFILL_ADMIT_CURVE_SLACK\": \"2\", \"SGLANG_PREFILL_ADMIT_DEADLINE_S\": \"30\", \"SGLANG_PREFILL_ADMIT_TTFT_CURVE\": \"1000:0.51,10000:0.62,30000:0.78,50000:1.30,100000:1.82,200000:3.74,300000:6.41,500000:10.16,750000:13.83,1000000:30.38\", \"SGLANG_RAGGED_VERIFY_MODE\": \"static\", \"SGLANG_REQ_WAITING_TIMEOUT\": \"60\", \"SGLANG_RUST_SERVER\": \"0\", \"SGLANG_TIMEOUT_KEEP_ALIVE\": \"300\", \"SGLANG_TOOL_STRICT_LEVEL\": \"1\", \"TORCHINDUCTOR_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/inductor\", \"TORCH_EXTENSIONS_DIR\": \"/tmp/dsv41/kernel-cache/torch_extensions\", \"TRITON_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/triton\"}, \"gpus\": 1, \"port\": 8042, \"ranks\": 1, \"role\": \"prefill\"}, {\"command\": [\"/opt/dsv41/bin/python\", \"-m\", \"sglang.launch_server\", \"--model-path=/mnt/c8s-data/models/persistent\", \"--served-model-name=deepseek-ai/DeepSeek-V4.1-Flash-1214\", \"--host=0.0.0.0\", \"--warmups=confidential_cold_path\", \"--trust-remote-code\", \"--tool-call-parser\", \"deepseekv41\", \"--reasoning-parser\", \"deepseek-v41\", \"--enable-cache-report\", \"--tp-size\", \"2\", \"--ep-size\", \"2\", \"--dp-size\", \"1\", \"--attention-backend\", \"dsv4\", \"--moe-a2a-backend\", \"none\", \"--moe-runner-backend\", \"auto\", \"--disaggregation-transfer-backend\", \"mooncake\", \"--disaggregation-bootstrap-port\", \"8999\", \"--context-length\", \"1048576\", \"--chunked-prefill-size\", \"12288\", \"--mem-fraction-static\", \"0.92\", \"--page-size\", \"256\", \"--kv-cache-dtype\", \"fp8_e4m3\", \"--enforce-disable-flashinfer-allreduce-fusion\", \"--random-seed\", \"0\", \"--speculative-algorithm\", \"DSPARK\", \"--speculative-dspark-block-size\", \"5\", \"--disaggregation-mode\", \"decode\", \"--port\", \"8043\", \"--nccl-port\", \"29602\", \"--max-running-requests\", \"256\", \"--max-total-tokens\", \"33554432\", \"--tokenizer-worker-num\", \"4\", \"--model-loader-extra-config\", \"{\\\"num_threads\\\": 2}\", \"--enable-metrics\", \"--disaggregation-decode-polling-interval\", \"2\", \"--disaggregation-decode-enable-radix-cache\", \"--swa-prefix-tails\", \"512\", \"--cuda-graph-config\", \"{\\\"prefill\\\": {\\\"backend\\\": \\\"disabled\\\"}, \\\"decode\\\": {\\\"backend\\\": \\\"breakable\\\", \\\"bs\\\": [1, 2, 4, 8, 10, 12, 14, 16, 32, 64, 128, 160, 192, 224, 256]}}\", \"--enable-decoder-swa-bounded-replay\"], \"env\": {\"CUDA_CACHE_PATH\": \"/tmp/dsv41/kernel-cache/nv\", \"CUTE_DSL_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/cute_dsl\", \"FLASHINFER_WORKSPACE_BASE\": \"/tmp/dsv41/kernel-cache/flashinfer\", \"HF_HUB_OFFLINE\": \"1\", \"MC_INTRANODE_NVLINK\": \"true\", \"MOONCAKE_PROTOCOL\": \"rdma\", \"PYTHONPATH\": \"/opt/sglang/python\", \"SGLANG_CACHE_DIR\": \"/tmp/dsv41/kernel-cache\", \"SGLANG_DISAGGREGATION_WAITING_TIMEOUT\": \"180\", \"SGLANG_DSV41_CED_GRAPH_MIN_FREE_GB\": \"8\", \"SGLANG_DSV41_CED_TAIL_BATCH_SIZE\": \"4\", \"SGLANG_DSV41_CED_TAIL_ENCODER_GRAPH\": \"1\", \"SGLANG_DSV41_CED_TAIL_GRAPH_PRECAPTURE_REQS\": \"1,2,3,4\", \"SGLANG_DSV41_CED_TAIL_LATE_GRAPH\": \"1\", \"SGLANG_DSV41_CED_TAIL_MAX_WAIT_MS\": \"5\", \"SGLANG_DSV41_DEEP_GEMM_CANDIDATE_INDEXER\": \"0\", \"SGLANG_DSV41_ENGRAM_CPU_STAGING\": \"1\", \"SGLANG_DSV41_ENGRAM_GATHER_THREADS\": \"8\", \"SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT\": \"auto\", \"SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN\": \"1\", \"SGLANG_DSV41_NON_BOS_EXPERT_GUARD\": \"1\", \"SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE\": \"0\", \"SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE\": \"1\", \"SGLANG_ENABLE_DSV41_ENGRAM_KV_PREFETCH\": \"0\", \"SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION\": \"false\", \"SGLANG_JIT_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/jit\", \"SGLANG_MOONCAKE_CUSTOM_MEM_POOL\": \"INTRA_NODE_NVLINK\", \"SGLANG_OPT_DSV41_CED_BOUNDARY_HANDOFF\": \"1\", \"SGLANG_OPT_DSV41_CED_SPLIT\": \"1\", \"SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH\": \"1\", \"SGLANG_OPT_PREFIX_PROMPT_ENCODE\": \"1\", \"SGLANG_OPT_SCHEDULER_SHM_SYNC\": \"1\", \"SGLANG_RAGGED_VERIFY_MODE\": \"static\", \"SGLANG_RUST_SERVER\": \"0\", \"SGLANG_TIMEOUT_KEEP_ALIVE\": \"300\", \"SGLANG_TOOL_STRICT_LEVEL\": \"1\", \"TORCHINDUCTOR_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/inductor\", \"TORCH_EXTENSIONS_DIR\": \"/tmp/dsv41/kernel-cache/torch_extensions\", \"TRITON_CACHE_DIR\": \"/tmp/dsv41/kernel-cache/triton\"}, \"gpus\": 2, \"port\": 8043, \"ranks\": 2, \"role\": \"decode\"}]}"
+ ],
+ "command": [
+  "/opt/dsv41/bin/python",
+  "/usr/local/bin/sglang-pair"
+ ],
+ "env": [
+  {
+   "name": "HOME",
+   "value": "/tmp"
+  },
+  {
+   "name": "HOSTNAME",
+   "value": "inference-pair"
+  }
+ ],
+ "image": "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:ca52eea0417eb5c0f16cea67e1cb87dc80272dd5097f55021391a05b51855eb0",
+ "imagePullPolicy": "IfNotPresent",
+ "livenessProbe": {
+  "failureThreshold": 3,
+  "httpGet": {
+   "path": "/livez",
+   "port": "pair-status",
+   "scheme": "HTTP"
+  },
+  "periodSeconds": 10,
+  "successThreshold": 1,
+  "timeoutSeconds": 5
+ },
+ "name": "sglang-pair",
+ "ports": [
+  {
+   "containerPort": 8041,
+   "name": "prefill0",
+   "protocol": "TCP"
+  },
+  {
+   "containerPort": 8042,
+   "name": "prefill1",
+   "protocol": "TCP"
+  },
+  {
+   "containerPort": 8043,
+   "name": "decode",
+   "protocol": "TCP"
+  },
+  {
+   "containerPort": 8050,
+   "name": "pair-status",
+   "protocol": "TCP"
+  },
+  {
+   "containerPort": 29000,
+   "name": "gpu-metrics",
+   "protocol": "TCP"
+  }
+ ],
+ "readinessProbe": {
+  "failureThreshold": 1,
+  "httpGet": {
+   "path": "/readyz",
+   "port": "pair-status",
+   "scheme": "HTTP"
+  },
+  "periodSeconds": 5,
+  "successThreshold": 1,
+  "timeoutSeconds": 5
+ },
+ "resources": {
+  "limits": {
+   "nvidia.com/gpu": "4"
+  },
+  "requests": {
+   "cpu": "26",
+   "memory": "384Gi",
+   "nvidia.com/gpu": "4"
+  }
+ },
+ "securityContext": {
+  "allowPrivilegeEscalation": false,
+  "capabilities": {
+   "drop": [
+    "ALL"
+   ]
+  },
+  "runAsGroup": 1001,
+  "runAsNonRoot": true,
+  "runAsUser": 1001
+ },
+ "startupProbe": {
+  "failureThreshold": 1440,
+  "httpGet": {
+   "path": "/startupz",
+   "port": "pair-status",
+   "scheme": "HTTP"
+  },
+  "periodSeconds": 15,
+  "successThreshold": 1,
+  "timeoutSeconds": 5
+ },
+ "terminationMessagePath": "/dev/termination-log",
+ "terminationMessagePolicy": "File",
+ "volumeMounts": [
+  {
+   "mountPath": "/dev/shm",
+   "name": "shm"
+  },
+  {
+   "mountPath": "/tmp",
+   "name": "scratch"
+  }
+ ]
+}

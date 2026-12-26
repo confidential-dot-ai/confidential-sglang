@@ -51,6 +51,8 @@ import re
 import sys
 from pathlib import Path
 
+CUTLASS_DSL = ["nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-core",
+               "nvidia-cutlass-dsl-libs-cu12", "nvidia-cutlass-dsl-libs-cu13"]
 # Top-level directories of a seed (the plan's kernel cache directory) and the
 # packages that write them. A capture fails on a directory missing here
 # (capture.sh snapshot), so a new cache is added before it is trusted.
@@ -58,12 +60,15 @@ CACHE_DIRS = {
     "triton": ["triton"],
     "inductor": ["torch"],
     "torch_extensions": ["torch"],
-    "flashinfer": ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache"],
+    # The jit-cache index package and its per-architecture providers, which hold the prebuilt kernels.
+    "flashinfer": ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache", "flashinfer-jit-cache-sm100a",
+                   "flashinfer-jit-cache-sm103a"],
     "deep_gemm": ["sgl-deep-gemm"],
     "tilelang": ["tilelang", "apache-tvm-ffi"],
-    "cute_dsl": ["nvidia-cutlass-dsl", "quack-kernels"],
+    # nvidia-cutlass-dsl is a shim; its libs-* providers hold the compiler.
+    "cute_dsl": [*CUTLASS_DSL, "quack-kernels"],
     # SGLANG_CUTE_AOT_CACHE_DIR's default, <SGLANG_CACHE_DIR>/cute_aot.
-    "cute_aot": ["nvidia-cutlass-dsl", "quack-kernels"],
+    "cute_aot": [*CUTLASS_DSL, "quack-kernels"],
     # HUMMING_CACHE_DIR and HUMMING_TMP_DIR's defaults, <SGLANG_CACHE_DIR>/humming/{cache,tmp}.
     "humming": ["humming-kernels"],
     # SGLANG_JIT_CACHE_DIR: the in-tree C++/CUDA kernels (kernel_sources), built by nvcc.

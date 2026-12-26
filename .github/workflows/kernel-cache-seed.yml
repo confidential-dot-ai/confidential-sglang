@@ -41,11 +41,13 @@ on:
       verity_data_blocks:
         description: The model volume's verity data blocks (4096-byte)
         required: true
-      parallel_start:
-        description: Start the workers together (true), one at a time (false), or as the spec says (spec)
-        type: choice
-        options: ["spec", "true", "false"]
-        default: "spec"
+      no_worker_logs:
+        description: Run the image's supervisor unpatched, for an image whose supervisor the log patch no longer fits
+        type: boolean
+        default: false
+      verify_run_id:
+        description: Optional id of an earlier run of this workflow; verify its seed (seed.tar and manifest.json) instead of capturing anew
+        default: ""
       framework_ref:
         description: confidential-inference commit (40 hex) of scripts/kernel-cache-manifest.py, from the release that deploys the seed
         required: true
@@ -55,11 +57,13 @@ on:
         options: ["engine", "fingerprint"]
         default: engine
       seed_url_template:
-        description: Optional URL of a published seed with {revision}; a 200 skips the capture
+        description: Optional URL of a published seed's manifest.json with {revision}; that revision's manifest there skips the capture
         default: ""
 
 permissions:
   contents: read
+  # Only to download the artifact of verify_run_id.
+  actions: read
 
 concurrency:
   # One capture at a time on the one builder.
@@ -93,14 +97,13 @@ jobs:
           MODEL_DEVICE: ${{ inputs.model_device }}
           VERITY_SALT: ${{ inputs.verity_salt }}
           VERITY_DATA_BLOCKS: ${{ inputs.verity_data_blocks }}
-          PARALLEL_START: ${{ inputs.parallel_start }}
           SEED_URL_TEMPLATE: ${{ inputs.seed_url_template }}
         run: |
           set -euo pipefail
           printf '%s' "$PAIR_SPEC" | base64 -d | gunzip > "$RUNNER_TEMP/kcc/pair-container.json"
           python3 -I tools/kernel-cache-capture/capture.py --dry-run \
             --engine-image "$ENGINE_IMAGE" --plan "$PLAN" \
-            --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" --parallel-start "$PARALLEL_START" \
+            --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" \
             --model-device "$MODEL_DEVICE" --verity-salt "$VERITY_SALT" --verity-data-blocks "$VERITY_DATA_BLOCKS" \
             --manifest-script "$RUNNER_TEMP/kcc/kernel-cache-manifest.py" \
             ${SEED_URL_TEMPLATE:+--seed-url-template "$SEED_URL_TEMPLATE"} > /dev/null
@@ -144,6 +147,15 @@ jobs:
           printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/kcc/id"
           printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/kcc/known_hosts"
 
+      - name: seed to verify
+        if: inputs.verify_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kernel-cache-seed
+          run-id: ${{ inputs.verify_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/kcc/verify
+
       - name: capture
         env:
           ENGINE_IMAGE: ${{ inputs.engine_image }}
@@ -151,15 +163,20 @@ jobs:
           MODEL_DEVICE: ${{ inputs.model_device }}
           VERITY_SALT: ${{ inputs.verity_salt }}
           VERITY_DATA_BLOCKS: ${{ inputs.verity_data_blocks }}
-          PARALLEL_START: ${{ inputs.parallel_start }}
           KEY: ${{ inputs.key }}
           SEED_URL_TEMPLATE: ${{ inputs.seed_url_template }}
+          NO_WORKER_LOGS: ${{ inputs.no_worker_logs }}
+          VERIFY: ${{ inputs.verify_run_id }}
           BUILDER: ${{ secrets.BUILDER_SSH_TARGET }}
         run: |
           set -euo pipefail
+          extra=()
+          [ "$NO_WORKER_LOGS" != true ] || extra+=(--no-worker-logs)
+          [ -z "$VERIFY" ] || extra+=(--verify-seed "$RUNNER_TEMP/kcc/verify/seed.tar"
+                                      --verify-manifest "$RUNNER_TEMP/kcc/verify/manifest.json")
           python3 -I tools/kernel-cache-capture/capture.py \
             --engine-image "$ENGINE_IMAGE" --plan "$PLAN" \
-            --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" --parallel-start "$PARALLEL_START" \
+            --pair-spec "$RUNNER_TEMP/kcc/pair-container.json" "${extra[@]}" \
             --model-device "$MODEL_DEVICE" --verity-salt "$VERITY_SALT" --verity-data-blocks "$VERITY_DATA_BLOCKS" \
             --manifest-script "$RUNNER_TEMP/kcc/kernel-cache-manifest.py" --skip-manifest-check \
             --builder "$BUILDER" --ssh-key "$RUNNER_TEMP/kcc/id" --known-hosts "$RUNNER_TEMP/kcc/known_hosts" \
@@ -169,9 +186,12 @@ jobs:
           import json, sys
           s = json.load(open(sys.argv[1]))
           if "skipped" in s:
-              print(f"### Seed {s['revision']}\n\nAlready published; nothing captured.")
+              print(f"### Seed {s['revision']}\n\nAlready published (manifest sha256 `{s['manifest_sha256']}`); nothing captured.")
           else:
               print(f"### Seed {s['revision']}\n\nmanifest sha256 `{s['manifest_sha256']}`, {s['files']} files, {s['bytes']} bytes")
+              if "verify" in s:
+                  v = s["verify"]
+                  print(f"\nverify of manifest `{v['manifest_sha256']}`: {v['new_files']} files compiled anew")
           PY
 
       - name: upload

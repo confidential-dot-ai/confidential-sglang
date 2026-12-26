@@ -11,17 +11,18 @@
 The builder is a plain GPU VM with Docker and the NVIDIA CDI spec, reachable
 over SSH (README.md). The command copies guest/ there and runs the pair of
 --pair-spec, the rendered sglang-pair container of this engine image and plan,
-unchanged except for parallelStart (--parallel-start) and env entries without a
-value, which are left out. When the pair is
-ready it sends one chat through the image's PD router, stops the pair, and
-snapshots the plan's kernel cache. It writes manifest.json, seed.tar,
-summary.json and logs.tar.gz to --out.
+unchanged. The spec must be the chart's (README.md, Inputs): its env only plain
+HOME and HOSTNAME values (valueFrom and any other entry are refused). When the
+pair is ready it sends one chat through the image's PD router, stops the pair,
+and snapshots the plan's kernel cache. It writes manifest.json, seed.tar,
+summary.json, fingerprint.json, layout.json, gpus.csv and logs.tar.gz to --out.
 
 The seed revision is sha256-<engine image digest>-<plan>, the only form the
 confidential-inference chart accepts today, or sha256-<kernel
 fingerprint>-<plan> with --key fingerprint (guest/fingerprint.py, computed in
-the image on the builder first). With --seed-url-template, a seed whose URL
-answers 200 is not captured again.
+the image on the builder first). With --seed-url-template (the URL of a seed's
+manifest.json), a seed whose manifest is published for this revision is not
+captured again.
 
 --dry-run checks the inputs (and runs the --manifest-script check when the
 script is given) and prints the guest parameters and the effective pair spec
@@ -59,6 +60,9 @@ CHART_HOST, CHART_WARMUP = "0.0.0.0", "confidential_cold_path"
 SERVED_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 # The worker env that sglang-pair sets itself (recipe-values.py PAIR_ENV).
 PAIR_ENV = ("CUDA_VISIBLE_DEVICES", "SGLANG_HOST_IP")
+# The worker env that the chart adds to the plan's (confidential-inference inference-pairs.yaml). Its
+# optional FLASHINFER_DISABLE_JIT is a kernel switch the plan does not set, so a spec with it is refused.
+CHART_ENV = {"HF_HUB_OFFLINE": "1", "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false"}
 # The pair container's own env as the chart renders it, the only names the capture runs.
 SPEC_ENV = ("HOME", "HOSTNAME")
 # Compiler caches whose default is outside SGLANG_CACHE_DIR: each worker sets them inside it, as the
@@ -79,6 +83,8 @@ GATE = "/usr/local/bin/wait-for-model"
 GATE_OPTIONS = ("--path", "--timeout-seconds", "--poll-seconds", "--expected-repository", "--expected-revision",
                 "--revision-metadata", "--expected-file", "--expected-verity-root", "--gpu-metrics-port",
                 "--prefetch-threads")
+# wait-for-model's documented no-op flag (release values of older recipes pass it), the one bare option.
+GATE_NO_OP = "--private-server-output"
 READY_FILE = "/run/dsv41/engram.ready"
 # The capture's own bounds: the smoke phase (capture.sh: 12 tries of 120 s plus 10 s) and the wait
 # for the pair to stop. A capture pair serves nothing, so it needs much less than the chart's
@@ -101,21 +107,36 @@ def revision(engine_image: str, plan: str) -> str:
 
 
 def seed_url_template(template: str) -> str:
-    if not template.startswith(("https://", "http://")) or "{revision}" not in template:
-        raise InputError("--seed-url-template is not an http(s) URL with {revision}")
+    if (not template.startswith(("https://", "http://")) or "{revision}" not in template
+            or not template.endswith("/manifest.json")):
+        raise InputError("--seed-url-template is not an http(s) URL of a manifest.json with {revision}")
     return template
 
 
-def seed_exists(template: str, ref: str) -> bool:
-    """True when <template with {revision} = ref> answers 200, False on 404."""
+def published_manifest(template: str, ref: str) -> bytes | None:
+    """The manifest published at <template with {revision} = ref>, or None on 404. Anything else
+    that is not this revision's manifest (an error page, another revision, no files) stops the
+    capture: only a published seed is skipped."""
     url = template.replace("{revision}", ref)
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60):
-            return True
+        with urllib.request.urlopen(url, timeout=60) as response:
+            raw = response.read(64 << 20)
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            return False
-        raise
+            return None
+        raise InputError(f"{url} answers {error.code}") from None
+    except urllib.error.URLError as error:
+        raise InputError(f"{url}: {error.reason}") from None
+    try:
+        manifest = json.loads(raw)
+        files = manifest["files"]
+        ok = (manifest["immutable_revision"] == ref and isinstance(files, list) and files
+              and all(isinstance(item, dict) and {"path", "content_sha256", "size"} <= set(item) for item in files))
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise InputError(f"{url} is not the manifest of {ref}")
+    return raw
 
 
 def flag(argv: list[str], name: str) -> str | None:
@@ -128,15 +149,16 @@ def flag(argv: list[str], name: str) -> str | None:
     return None
 
 
-def pair_config(spec: dict) -> tuple[dict, int]:
-    """The supervisor config of the spec and the index of its --config-json argument.
+def pair_config(spec: dict) -> dict:
+    """The supervisor config of the spec.
 
     The args must be the chart's: one --config-json (the supervisor takes the last one, so a
-    second could run a config this check never saw) and at most a --run-dir below /tmp."""
+    second could run a config this check never saw) and one --run-dir=<dir below /tmp> (the
+    supervisor's default run directory is outside the fresh /tmp the capture mounts)."""
     args = spec.get("args")
     if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
         raise InputError("the pair spec's args are not a list of strings")
-    found, skip = [], False
+    found, run_dirs, skip = [], 0, False
     for index, item in enumerate(args):
         if skip:
             skip = False
@@ -145,11 +167,15 @@ def pair_config(spec: dict) -> tuple[dict, int]:
         elif item == "--config-json" and index + 1 < len(args):
             found.append((index, args[index + 1]))
             skip = True
-        elif not (item.startswith("--run-dir=/tmp/") and MOUNT_PATH.fullmatch(item[len("--run-dir="):])):
+        elif item.startswith("--run-dir=/tmp/") and MOUNT_PATH.fullmatch(item[len("--run-dir="):]):
+            run_dirs += 1
+        else:
             raise InputError(f"the pair spec has an argument the capture does not take: {item!r}")
     if len(found) != 1:
         raise InputError(f"the pair spec has {len(found)} --config-json arguments, not one")
-    index, text = found[0]
+    if run_dirs != 1:
+        raise InputError(f"the pair spec has {run_dirs} --run-dir=<dir below /tmp> arguments, not one")
+    text = found[0][1]
     try:
         config = json.loads(text)
     except ValueError as error:
@@ -158,7 +184,7 @@ def pair_config(spec: dict) -> tuple[dict, int]:
             isinstance(worker, dict) for worker in config["workers"]):
         raise InputError("the pair spec's --config-json is not an object with a workers list")
     check_numbers(config)
-    return config, index
+    return config
 
 
 def integer(value: object, low: int, high: int, what: str) -> int:
@@ -185,16 +211,9 @@ def check_numbers(config: dict) -> None:
         integer(worker.get("port"), 1024, 65534, f"worker {index} port")
 
 
-def set_config(args: list[str], index: int, config: dict) -> None:
-    text = json.dumps(config, separators=(",", ":"))
-    if args[index].startswith("--config-json="):
-        args[index] = "--config-json=" + text
-    else:
-        args[index + 1] = text
-
-
-def effective_spec(spec: dict, engine_image: str, parallel_start: bool | None) -> tuple[dict, list[str]]:
-    """The spec to run and the differences from the given one; refuses a spec of another image."""
+def check_spec(spec: dict, engine_image: str) -> None:
+    """Refuse a spec of another image, or whose command, env or args are not the chart's. The
+    capture runs the spec as it is: a seed holds what the deployment's own spec compiles."""
     digest = engine_image.split("@", 1)[1]
     if spec.get("image", "").split("@")[-1] != digest:
         raise InputError(f"the pair spec runs {spec.get('image')!r}, not {engine_image}")
@@ -206,14 +225,7 @@ def effective_spec(spec: dict, engine_image: str, parallel_start: bool | None) -
     if not all(isinstance(item, dict) and set(item) == {"name", "value"} and item["name"] in SPEC_ENV
                and isinstance(item["value"], str) for item in env):
         raise InputError(f"the pair spec's env is not plain values of {SPEC_ENV}: {env!r}")
-    config, index = pair_config(spec)
-    differences = []
-    out = json.loads(json.dumps(spec))
-    if parallel_start is not None and config.get("parallelStart", False) != parallel_start:
-        config["parallelStart"] = parallel_start
-        differences.append(f"parallelStart set to {str(parallel_start).lower()}")
-    set_config(out["args"], index, config)
-    return out, differences
+    pair_config(spec)
 
 
 def cache_dir(config: dict) -> str:
@@ -251,7 +263,7 @@ def model_gate(config: dict, python: str) -> tuple[str, str]:
         raise InputError(f"the model gate does not run {GATE} (a pair spec rendered without a kernel cache seed "
                          f"or a model download): {gate[0]!r}")
     for option in options:
-        if option.partition("=")[0] not in GATE_OPTIONS or "=" not in option:
+        if option != GATE_NO_OP and (option.partition("=")[0] not in GATE_OPTIONS or "=" not in option):
             raise InputError(f"the model gate has an option the capture does not take: {option!r}")
     path, root = flag(options, "--path"), flag(options, "--expected-verity-root")
     if not path:
@@ -346,7 +358,8 @@ def check_plan(layout: dict, config: dict, gpus: list[str]) -> None:
     `layout` is /opt/sglang/layouts/<plan>.json of the image and `gpus` the builder's
     `nvidia-smi --query-gpu=name,...` lines. Each worker must have its plan worker's role, GPU
     count and port, run its flags, except those the chart sets (CHART_FLAGS), and set its env,
-    except what sglang-pair sets (PAIR_ENV), with the plan's model path replaced by the spec's.
+    except what sglang-pair sets (PAIR_ENV) and with what the chart adds (CHART_ENV), with the
+    plan's model path replaced by the spec's.
     The model gate's Engram holder must be the plan's."""
     plan_workers, name = layout["plan"]["workers"], layout["layout"]
     if len(config["workers"]) != len(plan_workers):
@@ -367,7 +380,7 @@ def check_plan(layout: dict, config: dict, gpus: list[str]) -> None:
             raise InputError(f"worker {index} of the pair spec does not run the flags of plan {name} {planned['name']}")
         # Exactly the plan's env: an added compiler, loader or kernel switch would build another seed.
         env = worker["env"]
-        planned_env = {key: value for key, value in expected["env"].items() if key not in PAIR_ENV}
+        planned_env = {**{key: value for key, value in expected["env"].items() if key not in PAIR_ENV}, **CHART_ENV}
         differ = sorted(key for key in env.keys() | planned_env.keys() if env.get(key) != planned_env.get(key))
         if differ:
             raise InputError(f"worker {index} of the pair spec does not set the env of plan {name} {planned['name']}: {differ}")
@@ -383,7 +396,7 @@ def check_plan(layout: dict, config: dict, gpus: list[str]) -> None:
 def guest_params(args: argparse.Namespace, spec: dict) -> dict[str, str]:
     if not args.model_device:
         raise InputError("missing: --model-device")
-    config, _ = pair_config(spec)
+    config = pair_config(spec)
     model_path, root = model_gate(config, spec["command"][0])
     for worker in config["workers"]:
         if not isinstance(worker.get("command"), list) or not all(isinstance(item, str) for item in worker["command"]):
@@ -469,14 +482,13 @@ class Builder:
             subprocess.run([*self.ssh, shlex.join([*self.sudo, "cat", f"{self.work}/{name}"])], stdout=stream, check=True)
 
 
-def kit_files(params: dict[str, str], spec: dict, differences: list[str],
-              manifest_script: bytes) -> dict[str, tuple[bytes, int, int]]:
+def kit_files(params: dict[str, str], spec: dict, manifest_script: bytes) -> dict[str, tuple[bytes, int, int]]:
     """<work>/kit: root-owned. The helpers are readable by all (the pair runs run_pair.py as uid
     UID); the pair spec only by root and the pair's group; params.env, which capture.sh sources as
     root, only by root."""
     shared = {name: (HERE / "guest" / name).read_bytes()
               for name in ("capture.sh", "run_pair.py", "snapshot.py", "fingerprint.py")}
-    shared |= {"kernel-cache-manifest.py": manifest_script, "differences.json": (json.dumps(differences) + "\n").encode()}
+    shared["kernel-cache-manifest.py"] = manifest_script
     return {**{name: (data, 0o644, 0) for name, data in shared.items()},
             "pair-container.json": ((json.dumps(spec, indent=1) + "\n").encode(), 0o640, UID),
             "params.env": (env_file(params).encode(), 0o600, 0)}
@@ -505,6 +517,89 @@ def wait_ready(builder: Builder, seconds: int, poll: int = 60, failures: int = 5
         time.sleep(poll)
 
 
+def check_verify_seed(seed_tar: Path, manifest_raw: bytes) -> str:
+    """The revision of the manifest that seed.tar must be: each member a regular file the manifest
+    lists, with its size and SHA-256, and each file it lists a member."""
+    try:
+        manifest = json.loads(manifest_raw)
+        listed = {item["path"]: (item["size"], item["content_sha256"]) for item in manifest["files"]}
+        ref = manifest["immutable_revision"]
+    except (ValueError, KeyError, TypeError):
+        raise InputError("--verify-manifest is not a kernel cache manifest") from None
+    found = {}
+    with tarfile.open(seed_tar) as tar:
+        for member in tar:
+            if not member.isfile():
+                raise InputError(f"--verify-seed has a member that is not a regular file: {member.name}")
+            digest = hashlib.sha256()
+            with tar.extractfile(member) as stream:
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+            found[member.name] = (member.size, digest.hexdigest())
+    differ = sorted(path for path in found.keys() | listed.keys() if found.get(path) != listed.get(path))
+    if differ:
+        raise InputError(f"--verify-seed is not the files of --verify-manifest ({len(differ)} differ): {differ[:5]}")
+    return ref
+
+
+def skip_published(args: argparse.Namespace, seed: str) -> bool:
+    """With --seed-url-template: True, after writing its manifest and a summary to --out, when the
+    seed's manifest is published."""
+    raw = args.seed_url_template and published_manifest(args.seed_url_template, seed)
+    if not raw:
+        return False
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "manifest.json").write_bytes(raw)
+    (args.out / "summary.json").write_text(json.dumps({
+        "revision": seed, "skipped": "published", "manifest_sha256": hashlib.sha256(raw).hexdigest()}) + "\n")
+    print(f"capture: {seed} is already published; nothing to capture", file=sys.stderr)
+    return True
+
+
+def capture_on(builder: Builder, args: argparse.Namespace, spec: dict, seed: str, verify_ref: str | None) -> int:
+    """The phases on the builder; the caller fetches the logs and cleans up."""
+    try:
+        builder.phase("health")
+        # The model volume first: wrong verity parameters fail here, before the image pull.
+        builder.phase("prepare")
+        builder.phase("fingerprint")
+        for name in ("fingerprint.json", "layout.json"):
+            builder.get(name, args.out / name)
+        builder.get("logs/gpus.csv", args.out / "gpus.csv")
+        config = pair_config(spec)
+        check_plan(json.loads((args.out / "layout.json").read_text()), config,
+                   (args.out / "gpus.csv").read_text().splitlines())
+        if args.key == "fingerprint":
+            key = json.loads((args.out / "fingerprint.json").read_text())["fingerprint"]
+            seed = f"sha256-{key}-{args.plan}"
+            if skip_published(args, seed):
+                return 0
+        if verify_ref is not None and verify_ref != seed:
+            raise InputError(f"--verify-manifest is the manifest of {verify_ref}, not of {seed}")
+        # kernel-cache-manifest.py derives the revision from the digest of --engine-image.
+        builder.append("params.env", env_file({"REVISION": seed, "MANIFEST_IMAGE": f"kernel-cache@sha256:{seed[7:71]}"}))
+        print(f"capture: seed revision {seed}", flush=True)
+        builder.phase("start")
+        wait_ready(builder, args.ready_timeout)
+        builder.phase("smoke")
+        builder.phase("stop")
+        builder.phase("snapshot")
+        for name in ("manifest.json", "summary.json", "seed.tar"):
+            builder.get(name, args.out / name)
+    except InputError as error:
+        print(f"capture: {error}", file=sys.stderr)
+        return 2
+    summary = json.loads((args.out / "summary.json").read_text())
+    gate = config["modelGate"][:config["modelGate"].index("--")]
+    # Not part of the revision: a plan is one model's (README.md, The model).
+    summary["model"] = {name: flag(gate, f"--expected-{name}") for name in ("repository", "revision", "verity-root")}
+    if verify_ref is not None:
+        summary["verify"]["manifest_sha256"] = hashlib.sha256(args.verify_manifest.read_bytes()).hexdigest()
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    print(f"capture: {seed} -> {args.out}/manifest.json, seed.tar", file=sys.stderr)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--engine-image", required=True)
@@ -515,9 +610,8 @@ def main() -> int:
                         help="key the seed by the image's digest (default, what the chart accepts today) "
                         "or by its kernel fingerprint")
     parser.add_argument("--seed-url-template",
-                        help="URL of a published seed with {revision}; skip the capture when it answers 200")
-    parser.add_argument("--parallel-start", choices=["true", "false", "spec"], default="spec",
-                        help="start the workers together, one at a time, or as the spec says (default)")
+                        help="URL of a published seed's manifest.json with {revision}; skip the capture when "
+                        "it is this revision's manifest")
     parser.add_argument("--model-device", help="the model volume's block device on the builder")
     parser.add_argument("--verity-salt", default="")
     parser.add_argument("--verity-data-blocks", type=int, default=0)
@@ -530,6 +624,9 @@ def main() -> int:
     parser.add_argument("--verify-seed", type=Path,
                         help="seed.tar of an earlier capture of this revision: start the pair from it and record "
                         "in summary.json verify what the start and the smoke chat still compiled")
+    parser.add_argument("--verify-manifest", type=Path,
+                        help="with --verify-seed: the manifest.json that the deployment pins; seed.tar must be "
+                        "exactly its files")
     parser.add_argument("--no-worker-logs", action="store_true",
                         help="run the image's supervisor unpatched (no worker or gate log files)")
     parser.add_argument("--builder", help="user@host of the builder")
@@ -541,10 +638,11 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("kernel-cache-capture-out"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    parallel = {"true": True, "false": False, "spec": None}[args.parallel_start]
+    verify_ref = None
     try:
         seed = revision(args.engine_image, args.plan)
-        spec, differences = effective_spec(json.loads(args.pair_spec.read_text()), args.engine_image, parallel)
+        spec = json.loads(args.pair_spec.read_text())
+        check_spec(spec, args.engine_image)
         if not args.dry_run:
             missing = [name for name in ("model_device", "builder", "ssh_key", "known_hosts", "manifest_script")
                        if not getattr(args, name)]
@@ -553,56 +651,44 @@ def main() -> int:
         if args.manifest_script and not args.skip_manifest_check:
             check_manifest_script(args.manifest_script, args.plan)
         params = guest_params(args, spec)
+        if bool(args.verify_seed) != bool(args.verify_manifest):
+            raise InputError("--verify-seed and --verify-manifest go together")
+        if args.verify_seed:
+            if args.seed_url_template:
+                raise InputError("--verify-seed captures again: it takes no --seed-url-template")
+            verify_ref = check_verify_seed(args.verify_seed, args.verify_manifest.read_bytes())
+            if args.key == "engine" and verify_ref != seed:
+                raise InputError(f"--verify-manifest is the manifest of {verify_ref}, not of {seed}")
         if args.seed_url_template:
             seed_url_template(args.seed_url_template)
-            if args.verify_seed:
-                raise InputError("--verify-seed captures again: it takes no --seed-url-template")
-    except (InputError, OSError, ValueError) as error:
+    except (InputError, OSError, ValueError, tarfile.TarError) as error:
         print(f"capture: {error}", file=sys.stderr)
         return 2
     if args.dry_run:
         print(env_file(params), end="")
         shown = seed if args.key == "engine" else f"sha256-<kernel fingerprint>-{args.plan}"
-        print(json.dumps({"revision": shown, "differences": differences, "spec": spec}, indent=1))
+        print(json.dumps({"revision": shown, "spec": spec}, indent=1))
         return 0
-    digest = IMAGE.fullmatch(args.engine_image)["digest"]
-    # A new work directory per attempt: a failed or cancelled run never blocks the next one.
-    work = args.work or f"/var/lib/kernel-cache-capture/{digest[:12]}-{args.plan}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-    args.out.mkdir(parents=True, exist_ok=True)
-    builder = Builder(args.builder, args.ssh_key, args.known_hosts, work)
-    builder.put(kit_files(params, spec, differences, args.manifest_script.read_bytes()))
-    if args.verify_seed:
-        builder.upload(args.verify_seed, "kit/verify-seed.tar")
-    print(f"capture: work directory {work}", flush=True)
     try:
-        builder.phase("health")
-        builder.phase("fingerprint")
-        for name in ("fingerprint.json", "layout.json"):
-            builder.get(name, args.out / name)
-        builder.get("logs/gpus.csv", args.out / "gpus.csv")
-        check_plan(json.loads((args.out / "layout.json").read_text()), pair_config(spec)[0],
-                   (args.out / "gpus.csv").read_text().splitlines())
-        if args.key == "fingerprint":
-            key = json.loads((args.out / "fingerprint.json").read_text())["fingerprint"]
-            seed = f"sha256-{key}-{args.plan}"
-        # kernel-cache-manifest.py derives the revision from the digest of --engine-image.
-        builder.append("params.env", env_file({"REVISION": seed, "MANIFEST_IMAGE": f"kernel-cache@sha256:{seed[7:71]}"}))
-        print(f"capture: seed revision {seed}", flush=True)
-        if args.seed_url_template and seed_exists(args.seed_url_template, seed):
-            (args.out / "summary.json").write_text(json.dumps({"revision": seed, "skipped": "the seed exists"}) + "\n")
-            print(f"capture: {seed} is already published; nothing to capture", file=sys.stderr)
+        if args.key == "engine" and skip_published(args, seed):
             return 0
-        builder.phase("prepare")
-        builder.phase("start")
-        wait_ready(builder, args.ready_timeout)
-        builder.phase("smoke")
-        builder.phase("stop")
-        builder.phase("snapshot")
-        for name in ("manifest.json", "summary.json", "seed.tar"):
-            builder.get(name, args.out / name)
     except InputError as error:
         print(f"capture: {error}", file=sys.stderr)
         return 2
+    digest = IMAGE.fullmatch(args.engine_image)["digest"]
+    # A new work directory per attempt. A run that reaches cleanup leaves nothing that blocks the
+    # next; a killed or cancelled one leaves its pair container (fixed name) until
+    # `capture.sh <its work directory> cleanup` runs on the builder (README.md).
+    work = args.work or f"/var/lib/kernel-cache-capture/{digest[:12]}-{args.plan}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    args.out.mkdir(parents=True, exist_ok=True)
+    builder = Builder(args.builder, args.ssh_key, args.known_hosts, work)
+    builder.put(kit_files(params, spec, args.manifest_script.read_bytes()))
+    if args.verify_seed:
+        builder.upload(args.verify_seed, "kit/verify-seed.tar")
+    print(f"capture: work directory {work}", flush=True)
+    cleaned = False
+    try:
+        status = capture_on(builder, args, spec, seed, verify_ref)
     finally:
         try:
             if builder.phase("logs", check=False).returncode == 0:
@@ -610,10 +696,11 @@ def main() -> int:
         except subprocess.CalledProcessError as error:
             print(f"capture: the logs were not fetched: {error}", file=sys.stderr)
         finally:
-            builder.phase("cleanup", check=False)
-    print(f"capture: {seed} -> {args.out}/manifest.json, seed.tar", file=sys.stderr)
-    return 0
-
+            cleaned = builder.phase("cleanup", check=False).returncode == 0
+            if not cleaned:
+                print(f"capture: cleanup failed; run `capture.sh {work} cleanup` on the builder before the next "
+                      "capture", file=sys.stderr)
+    return status if cleaned else status or 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

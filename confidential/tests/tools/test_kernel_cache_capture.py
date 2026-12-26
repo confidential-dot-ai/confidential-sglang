@@ -1,10 +1,12 @@
 """tools/kernel-cache-capture: inputs, guest parameters, snapshot rules and the supervisor patch
 (python3 -m pytest confidential/tests/tools)."""
 
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,7 +48,8 @@ def worker(mode, port, bootstrap=None, gpus=1):
         command += ["--disaggregation-bootstrap-port", str(bootstrap)]
     cache = "/tmp/dsv41/kernel-cache"
     return {"role": mode, "gpus": gpus, "ranks": gpus, "port": port, "command": command,
-            "env": {"SGLANG_CACHE_DIR": cache, **{name: f"{cache}/{name.lower()}" for name in capture.CACHE_ENV}}}
+            "env": {"SGLANG_CACHE_DIR": cache, **{name: f"{cache}/{name.lower()}" for name in capture.CACHE_ENV},
+                    **capture.CHART_ENV}}
 
 
 def gate(*options, path="/mnt/models/persistent"):
@@ -67,7 +70,7 @@ def pair_spec(**config):
 
 
 def config_of(spec):
-    return capture.pair_config(spec)[0]
+    return capture.pair_config(spec)
 
 
 def test_revision_is_the_engine_digest_and_plan():
@@ -82,7 +85,7 @@ def test_spec_of_another_image_is_refused():
     spec = pair_spec()
     spec["image"] = "ghcr.io/x/engine@sha256:" + "00" * 32
     with pytest.raises(capture.InputError, match="not"):
-        capture.effective_spec(spec, ENGINE, True)
+        capture.check_spec(spec, ENGINE)
 
 
 def test_spec_env_command_and_args_are_the_charts():
@@ -91,11 +94,11 @@ def test_spec_env_command_and_args_are_the_charts():
         spec = pair_spec()
         spec["env"].append(env)
         with pytest.raises(capture.InputError, match="env"):
-            capture.effective_spec(spec, ENGINE, None)
+            capture.check_spec(spec, ENGINE)
     spec = pair_spec()
     spec["command"] = ["/bin/sh", "-c", "/usr/local/bin/sglang-pair"]
     with pytest.raises(capture.InputError, match="command"):
-        capture.effective_spec(spec, ENGINE, None)
+        capture.check_spec(spec, ENGINE)
     # The supervisor takes the last --config-json: a second one would run unchecked.
     other = config_of(pair_spec())
     other["modelGate"] = ["/bin/sh", "-c", "exfiltrate"]
@@ -103,28 +106,27 @@ def test_spec_env_command_and_args_are_the_charts():
         spec = pair_spec()
         spec["args"] += extra
         with pytest.raises(capture.InputError, match="config-json|argument"):
-            capture.effective_spec(spec, ENGINE, None)
+            capture.check_spec(spec, ENGINE)
+
+
+def test_spec_has_one_run_dir_below_tmp():
+    for args in ([], ["--run-dir=/tmp/dsv41/pair"], ["--run-dir=/run/dsv41/pair"], ["--run-dir", "/tmp/dsv41/pair"]):
+        spec = pair_spec()
+        spec["args"] = [item for item in spec["args"] if not item.startswith("--run-dir")] + args
+        if args == ["--run-dir=/tmp/dsv41/pair"]:
+            capture.check_spec(spec, ENGINE)
+            spec["args"] += args
+        with pytest.raises(capture.InputError, match="run-dir|argument"):
+            capture.check_spec(spec, ENGINE)
 
 
 def test_config_json_equals_form_and_shape():
-    spec = pair_spec(parallelStart=False)
+    spec = pair_spec(parallelStart=True)
     spec["args"] = ["--run-dir=/tmp/dsv41/pair", "--config-json=" + spec["args"][-1]]
-    out, _ = capture.effective_spec(spec, ENGINE, True)
-    assert out["args"][1].startswith("--config-json=") and config_of(out)["parallelStart"] is True
-    spec["args"] = ["--config-json", "[]"]
+    assert config_of(spec)["parallelStart"] is True
+    spec["args"] = ["--run-dir=/tmp/dsv41/pair", "--config-json", "[]"]
     with pytest.raises(capture.InputError, match="workers"):
         capture.pair_config(spec)
-
-
-def test_parallel_start_is_the_only_change_and_is_recorded():
-    spec = pair_spec(parallelStart=False)
-    out, differences = capture.effective_spec(spec, ENGINE, True)
-    assert config_of(out)["parallelStart"] is True
-    assert differences == ["parallelStart set to true"]
-    assert {**config_of(out), "parallelStart": False} == config_of(spec)
-    assert out["command"] == spec["command"] and out["env"] == spec["env"]
-    same, none = capture.effective_spec(spec, ENGINE, None)
-    assert config_of(same) == config_of(spec) and none == []
 
 
 def guest_args(**overrides):
@@ -183,7 +185,8 @@ def test_compiler_caches_must_be_inside_the_cache_dir():
 
 def test_seed_url_template_needs_http_and_revision():
     assert capture.seed_url_template("https://m/kc/resolve/{revision}/manifest.json")
-    for template in ("https://m/kc/resolve/manifest.json", "file:///etc/{revision}"):
+    for template in ("https://m/kc/resolve/manifest.json", "file:///etc/{revision}/manifest.json",
+                     "https://m/kc/resolve/{revision}/triton/x"):
         with pytest.raises(capture.InputError):
             capture.seed_url_template(template)
 
@@ -251,6 +254,13 @@ def test_model_gate_is_the_charts_command():
         config["modelGate"] = item
         with pytest.raises(capture.InputError, match="model gate"):
             capture.model_gate(config, PYTHON)
+    # wait-for-model's documented no-op flag is the one bare option.
+    config["modelGate"] = gate(pinned, "--private-server-output")
+    assert capture.model_gate(config, PYTHON) == ("/mnt/models/persistent", ROOT)
+    for option in ("--private-server-output=1", "--prefetch-threads"):
+        config["modelGate"] = gate(pinned, option)
+        with pytest.raises(capture.InputError, match="model gate"):
+            capture.model_gate(config, PYTHON)
 
 
 def test_model_path_cannot_inject_mount_options():
@@ -267,7 +277,8 @@ def layout(config):
         command = [arg for arg in item["command"] if arg.partition("=")[0] not in capture.CHART_FLAGS]
         workers.append({"name": "w", "port": item["port"],
                         "command": command[:3] + ["--model-path", "/mnt/c8s-data/models/m"] + command[3:],
-                        "env": {**item["env"], "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(item["gpus"])))}})
+                        "env": {**{key: value for key, value in item["env"].items() if key not in capture.CHART_ENV},
+                                "CUDA_VISIBLE_DEVICES": ",".join(map(str, range(item["gpus"])))}})
     return {"layout": "p", "paths": {"model": "/mnt/c8s-data/models/m", "python": PYTHON, "engram_holder": HOLDER},
             "plan": {"workers": workers},
             "target": {"gpu_count": 4, "gpu_models": ["B300", "GB300"]}}
@@ -296,11 +307,17 @@ def test_spec_and_builder_must_match_the_plan():
     other["plan"]["workers"][2]["env"]["SGLANG_TOOL_STRICT_LEVEL"] = "1"
     with pytest.raises(capture.InputError, match="SGLANG_TOOL_STRICT_LEVEL"):
         capture.check_plan(other, config, GPUS)
-    for key, value in (("CXX", "c++\nbuild x: phony"), ("LD_PRELOAD", "/tmp/x.so"), ("SGLANG_ENABLE_JIT_DEEPGEMM", "0")):
+    for key, value in (("CXX", "c++\nbuild x: phony"), ("LD_PRELOAD", "/tmp/x.so"), ("SGLANG_ENABLE_JIT_DEEPGEMM", "0"),
+                       ("FLASHINFER_DISABLE_JIT", "1"), ("HF_HUB_OFFLINE", "0")):
         extra = json.loads(json.dumps(config))
         extra["workers"][1]["env"][key] = value
         with pytest.raises(capture.InputError, match=key):
             capture.check_plan(plan, extra, GPUS)
+    # The chart adds its env to every worker: a spec without it is not the chart's.
+    bare = json.loads(json.dumps(config))
+    del bare["workers"][0]["env"]["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"]
+    with pytest.raises(capture.InputError, match="SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"):
+        capture.check_plan(plan, bare, GPUS)
     other["plan"]["workers"].pop()
     with pytest.raises(capture.InputError, match="workers"):
         capture.check_plan(other, config, GPUS)
@@ -319,7 +336,7 @@ def test_kit_modes_and_owners(monkeypatch):
     sent = {}
     monkeypatch.setattr(capture.subprocess, "run", lambda command, **kw: sent.setdefault(len(sent), kw.get("input")))
     builder = capture.Builder("root@builder", Path("key"), Path("known"), "/var/lib/w")
-    builder.put(capture.kit_files({"PLAN": "p"}, pair_spec(), [], b"script"))
+    builder.put(capture.kit_files({"PLAN": "p"}, pair_spec(), b"script"))
     with tarfile.open(fileobj=io.BytesIO(sent[1])) as tar:
         found = {info.name: (oct(info.mode), info.uid, info.gid) for info in tar.getmembers()}
     # Root sources params.env and runs the helpers: nothing there is owned or writable by the pair's uid.
@@ -352,7 +369,6 @@ def test_dry_run_prints_the_parameters(tmp_path):
                              "--verity-data-blocks", "8", "--dry-run"], check=True, capture_output=True, text=True)
     assert f"ENGINE={ENGINE}\n" in result.stdout
     assert f'"sha256-{DIGEST}-dsv41"' in result.stdout
-    assert '"differences": []' in result.stdout
 
 
 def test_dry_run_needs_the_model_device(tmp_path):
@@ -595,23 +611,106 @@ def test_fingerprint_of_this_tree():
     assert any(path.startswith("kernels/jit/csrc/") for path in result["inputs"]["kernel_sources"])
 
 
-def test_seed_exists_reads_the_status(monkeypatch):
+def test_published_manifest_must_be_this_revisions(monkeypatch):
+    ref = f"sha256-{DIGEST}-p"
+    good = {"immutable_revision": ref, "repository": "confidential-ai/kernel-cache",
+            "files": [{"path": "triton/k", "content_sha256": "0" * 64, "size": 1}]}
+    answers = {"good": json.dumps(good).encode(), "other": json.dumps({**good, "immutable_revision": "x"}).encode(),
+               "html": b"<html>ok</html>", "empty": json.dumps({**good, "files": []}).encode()}
     seen = []
 
-    class Answer:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    def opener(request, timeout):
-        seen.append(request.full_url)
-        if "missing" in request.full_url:
-            raise capture.urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
-        return Answer()
+    def opener(url, timeout):
+        seen.append(url)
+        name = url.split("/")[3]
+        if name in ("missing", "teapot"):
+            raise capture.urllib.error.HTTPError(url, 404 if name == "missing" else 418, name, {}, None)
+        return io.BytesIO(answers[name])
 
     monkeypatch.setattr(capture.urllib.request, "urlopen", opener)
-    assert capture.seed_exists("https://seeds.example/{revision}.json", "sha256-aa-p") is True
-    assert capture.seed_exists("https://seeds.example/missing/{revision}.json", "sha256-aa-p") is False
-    assert seen[0] == "https://seeds.example/sha256-aa-p.json"
+    template = "https://seeds.example/{name}/{revision}/manifest.json"
+    assert capture.published_manifest(template.replace("{name}", "good"), ref) == answers["good"]
+    assert seen[0] == f"https://seeds.example/good/{ref}/manifest.json"
+    assert capture.published_manifest(template.replace("{name}", "missing"), ref) is None
+    for name in ("other", "html", "empty", "teapot"):
+        with pytest.raises(capture.InputError):
+            capture.published_manifest(template.replace("{name}", name), ref)
+
+
+def seed_and_manifest(tmp_path, files, ref=f"sha256-{DIGEST}-p"):
+    with tarfile.open(tmp_path / "seed.tar", "w") as tar:
+        for path, data in files.items():
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    listed = [{"path": path, "content_sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+              for path, data in files.items()]
+    return tmp_path / "seed.tar", {"immutable_revision": ref, "files": listed}
+
+
+def test_verify_seed_must_be_the_pinned_manifests_files(tmp_path):
+    seed, manifest = seed_and_manifest(tmp_path, {"triton/a/k.cubin": b"k", "deep_gemm/x/.committed": b""})
+    assert capture.check_verify_seed(seed, json.dumps(manifest).encode()) == f"sha256-{DIGEST}-p"
+    for change in (lambda m: m["files"].pop(), lambda m: m["files"][0].update(size=2),
+                   lambda m: m["files"][0].update(content_sha256="0" * 64),
+                   lambda m: m["files"].append({"path": "triton/b", "content_sha256": "0" * 64, "size": 0})):
+        other = json.loads(json.dumps(manifest))
+        change(other)
+        with pytest.raises(capture.InputError, match="differ"):
+            capture.check_verify_seed(seed, json.dumps(other).encode())
+    with pytest.raises(capture.InputError, match="manifest"):
+        capture.check_verify_seed(seed, b"<html>")
+
+
+def test_failed_cleanup_fails_the_capture(monkeypatch, tmp_path):
+    spec = tmp_path / "pair.json"
+    spec.write_text(json.dumps(pair_spec()))
+    script = tmp_path / "script.py"
+    script.write_text("")
+    phases = []
+
+    def phase(self, name, check=True, capture=False):
+        phases.append(name)
+        return subprocess.CompletedProcess([], 1 if name == "cleanup" else 0, "", "")
+
+    monkeypatch.setattr(capture.Builder, "put", lambda self, files: None)
+    monkeypatch.setattr(capture.Builder, "get", lambda self, name, out: None)
+    monkeypatch.setattr(capture.Builder, "phase", phase)
+    argv = ["capture.py", "--engine-image", ENGINE, "--plan", "dsv41", "--pair-spec", str(spec),
+            "--model-device", "/dev/vdb", "--verity-salt", SALT, "--verity-data-blocks", "8",
+            "--manifest-script", str(script), "--skip-manifest-check", "--builder", "root@b", "--ssh-key", "k",
+            "--known-hosts", "h", "--out", str(tmp_path / "out")]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(capture, "capture_on", lambda *args: 0)
+    assert capture.main() == 1 and phases == ["logs", "cleanup"]
+    monkeypatch.setattr(capture, "capture_on", lambda *args: 2)
+    assert capture.main() == 2
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures/kernel-cache-capture"
+
+
+def test_a_chart_rendered_pair_spec_passes():
+    """The sglang-pair container of a real chart-rendered pair (DeepSeek-V4.1 1214 on 4x B300, the
+    spec of a published seed; hashes replaced) against its image's plan, built by build_layouts.py."""
+    spec = json.loads((FIXTURES / "pair-container-dsv41-b300-4x-ced-1214.json").read_text())
+    plan = json.loads((FIXTURES / "layout-dsv41-b300-4x-ced-1214.json").read_text())
+    engine = spec["image"]
+    capture.check_spec(spec, engine)
+    params = capture.guest_params(guest_args(engine_image=engine), spec)
+    assert params["MODEL_PATH"] == "/mnt/c8s-data/models/persistent"
+    assert params["CACHE_DIR"] == plan["paths"]["kernel_cache_dir"]
+    capture.check_plan(plan, config_of(spec), GPUS)
+
+
+def test_fingerprint_follows_the_kernel_provider_packages(monkeypatch):
+    lock = (REPO / "confidential/engine/requirements.lock").read_text()
+    providers = set(re.findall(r"^((?:flashinfer|nvidia-cutlass-dsl)[a-z0-9-]*)\b", lock, re.M))
+    assert {"flashinfer-jit-cache-sm100a", "nvidia-cutlass-dsl-libs-cu13"} <= providers
+    assert providers <= set(fingerprint.distributions())
+    installed = {}
+    monkeypatch.setattr(fingerprint.importlib.metadata, "version", lambda name: installed.get(name, "1.0"))
+    base = fingerprint.fingerprint({"distributions": fingerprint.versions(fingerprint.distributions())})
+    installed["requests"] = "9.9"
+    assert fingerprint.fingerprint({"distributions": fingerprint.versions(fingerprint.distributions())}) == base
+    installed["flashinfer-jit-cache-sm103a"] = "0.7.4"
+    assert fingerprint.fingerprint({"distributions": fingerprint.versions(fingerprint.distributions())}) != base
