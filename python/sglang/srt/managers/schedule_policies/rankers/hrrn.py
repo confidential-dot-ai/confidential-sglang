@@ -2,24 +2,53 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_policies.rankers.base import BaseRanker, QueueMatch
+from sglang.srt.managers.schedule_policies.rankers.base import (
+    BaseRanker,
+    QueueMatch,
+    prefill_work,
+)
+from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
 class HrrnRanker(BaseRanker):
     match_plan = QueueMatch()
     falls_back_to_fcfs = True
+    shares_chunk_in_queue_order = True
 
     @staticmethod
     def _uncached_len(r: Req) -> int:
         """Number of tokens that must actually be prefilled for this req
         (all cache levels, device and host via hicache, counted as cached)."""
         return max(0, len(r.origin_input_ids) - r.num_matched_prefix_tokens)
+
+    def chunk_share_rule(
+        self,
+        tree_cache: BasePrefixCache,
+        chunked_req: Req,
+        remaining: int,
+        budget: int,
+        min_tokens: int,
+        page_size: int,
+        *,
+        processed_tokens: int = 0,
+        now: Optional[float] = None,
+    ) -> Optional[tuple[int, Callable[[Req], bool]]]:
+        """Waiters with less prefill work than the chunk's rest share its pass.
+        The chunk keeps ``min_tokens``, or SGLANG_HRRN_CHUNK_MIN_SHARE of the
+        budget, so a long prompt still progresses under a stream of short ones."""
+        floor = min_tokens
+        if not floor:
+            share = envs.SGLANG_HRRN_CHUNK_MIN_SHARE.get()
+            floor = budget if share >= 1 else int(budget * share)
+        keep = max(page_size, ceil_div(floor, page_size) * page_size)
+        return keep, lambda req: prefill_work(tree_cache, req) < remaining
 
     def sort(
         self,

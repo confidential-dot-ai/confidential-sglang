@@ -235,6 +235,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "gluon",
     "megamoe",
     "intel_xpu",
+    "mlu",
 ]
 
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [

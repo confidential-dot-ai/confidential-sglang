@@ -62,9 +62,39 @@ class BaseRanker:
     # FCFS without matching.
     falls_back_to_fcfs: bool = False
     # Admission order follows uncached prefill work (``prefill_rank``):
-    # `SchedulePlanner` polls storage prefetches before ranking and caps the
-    # active prefill chunk to leave room for requests ranked ahead of it.
+    # `SchedulePlanner` polls storage prefetches before ranking and shares the
+    # active prefill pass with requests ranked ahead of the chunk.
     ranks_by_prefill_work: bool = False
+    # The first waiter that may not join the chunked request's pass keeps every
+    # waiter behind it out too, so sharing never overtakes the queue order.
+    shares_chunk_in_queue_order: bool = False
+    uses_consensus_clock: bool = False
+
+    def set_consensus_clock(self, now: Optional[float]) -> None:
+        pass
+
+    def chunk_share_rule(
+        self,
+        tree_cache: BasePrefixCache,
+        chunked_req: Req,
+        remaining: int,
+        budget: int,
+        min_tokens: int,
+        page_size: int,
+        *,
+        processed_tokens: int = 0,
+        now: Optional[float] = None,
+    ) -> Optional[tuple[int, Callable[[Req], bool]]]:
+        if not self.ranks_by_prefill_work:
+            return None
+        chunked_rank = self.prefill_rank(chunked_req, remaining, processed_tokens)
+        return (
+            page_size,
+            lambda req: (
+                self.prefill_rank(req, prefill_work(tree_cache, req), processed_tokens)
+                < chunked_rank
+            ),
+        )
 
     def sort(
         self,
