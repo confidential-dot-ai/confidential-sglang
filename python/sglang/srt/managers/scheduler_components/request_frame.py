@@ -79,22 +79,15 @@ def broadcast_req_frame(
     groups: Sequence,
     codec=None,
     exchange: Optional[ShmTagExchange] = None,
-    device_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> tuple[List, RequestHeader]:
     """Broadcast ``(reqs, header)`` across ``groups``.
 
     Serializes once at the initial source and forwards raw bytes across
     multi-hop groups (CP -> TP); empty lists skip the payload broadcast.
-    ``device_group`` is an NCCL group over the only group's ranks; without an
-    ``exchange`` the header and payload go through it instead of gloo.
     """
     if not groups:
         return (reqs if reqs is not None else []), header
-    assert (exchange is None and device_group is None) or len(groups) == 1
-    if exchange is None and device_group is not None:
-        return _broadcast_req_frame_on_device(
-            reqs, header, group=groups[0], device_group=device_group, codec=codec
-        )
+    assert exchange is None or len(groups) == 1
     wire = codec if codec is not None else request_batch_wire()
     is_initial_src = groups[0].rank == groups[0].ranks[0]
     data: Optional[torch.Tensor] = None
@@ -134,19 +127,19 @@ def broadcast_req_frame(
     return (wire.loads(data.numpy()) if data is not None else []), header
 
 
-def _broadcast_req_frame_on_device(
+def broadcast_req_frame_on_device(
     reqs: Optional[List],
     header: RequestHeader,
     *,
     group,
     device_group: torch.distributed.ProcessGroup,
-    codec=None,
+    codec,
 ) -> tuple[List, RequestHeader]:
-    wire = codec if codec is not None else request_batch_wire()
+    """`broadcast_req_frame` for one group, over an NCCL ``device_group`` of its ranks."""
     device = torch.device("cuda", torch.cuda.current_device())
     src = group.ranks[0]
     if group.rank == src:
-        payload = wire.dumps(reqs) if reqs else b""
+        payload = codec.dumps(reqs) if reqs else b""
         torch.distributed.broadcast(
             header.pack_wire(len(payload)).to(device), src=src, group=device_group
         )
@@ -161,7 +154,7 @@ def _broadcast_req_frame_on_device(
         return [], header
     data = torch.empty(size, dtype=torch.uint8, device=device)
     torch.distributed.broadcast(data, src=src, group=device_group)
-    return wire.loads(data.cpu().numpy()), header
+    return codec.loads(data.cpu().numpy()), header
 
 
 def pp_send_req_frame(

@@ -49,6 +49,7 @@ from sglang.srt.managers.scheduler_components.request_frame import (
     EMPTY_HEADER,
     RequestHeader,
     broadcast_req_frame,
+    broadcast_req_frame_on_device,
     is_shard_leader,
     pp_peer_rank,
     pp_recv_req_frame,
@@ -317,19 +318,29 @@ class SchedulerRequestReceiver:
                 # NCCL measured ~9x lower per-call latency than gloo at these
                 # message sizes. SGLANG_FORCE_GLOO_METADATA_BROADCAST forces gloo.
                 force_gloo = os.environ.get("SGLANG_FORCE_GLOO_METADATA_BROADCAST")
-                device_group = None if force_gloo else self.tp_metadata_nccl_group
-                # The fork's NCCL and gloo paths keep the TP broadcast codec.
-                codec = self.batch_wire
-                if exchange is None:
-                    codec = self._broadcast_wire.get("codec")
-                recv_reqs, header = broadcast_req_frame(
-                    recv_reqs,
-                    header,
-                    groups=groups,
-                    codec=codec,
-                    exchange=exchange,
-                    device_group=device_group,
-                )
+                broadcast_wire = self._broadcast_wire.get("codec", self.batch_wire)
+                if (
+                    exchange is None
+                    and self.tp_metadata_nccl_group is not None
+                    and not force_gloo
+                ):
+                    recv_reqs, header = broadcast_req_frame_on_device(
+                        recv_reqs,
+                        header,
+                        group=groups[0],
+                        device_group=self.tp_metadata_nccl_group,
+                        codec=broadcast_wire,
+                    )
+                else:
+                    recv_reqs, header = broadcast_req_frame(
+                        recv_reqs,
+                        header,
+                        groups=groups,
+                        codec=(
+                            broadcast_wire if exchange is None else self.batch_wire
+                        ),
+                        exchange=exchange,
+                    )
         object.__setattr__(self, "last_header", header)
         return recv_reqs
 
