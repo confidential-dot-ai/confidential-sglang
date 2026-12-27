@@ -20,7 +20,7 @@ SOURCE_HASHES = {
     "srt/utils/video_decoder.py": "93f805f0e34501cfd2f29e1b8a7a2213adb35ca3358794ef84c661df65876519",
     "srt/multimodal/cache/identity.py": "52f280a541545e3e4faa063d0c2970313fb97f45addab2893a2c6e9ef8ce6d81",
     "srt/multimodal/processors/mimo_v2.py":
-        "e2b076188663031d69c1f320a1dce3884bd355061f8921f10bd36bb94655175c",
+        "cf15493619e3fa0a0f72e42e6391cc2373b88c1fb0446de1e3b43cdedb8bfd4c",
     "srt/multimodal/processors/mimo_audio.py":
         "a5b82934dd6d1e37aae71c85d533107cdd05bd6a4dd8486bf483bcbc4a86b281",
     "srt/multimodal/processors/moss_vl.py":

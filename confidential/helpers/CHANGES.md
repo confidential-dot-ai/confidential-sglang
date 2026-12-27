@@ -540,3 +540,19 @@ upstream `4a8d6c4701`, and every pin moved to the merged files.
   processor first (#60271 removed its switch). It reads inputs through the
   hardened `inkling/image_processing.py` `_load_image_bytes`. Pin moved for
   `inkling.py` `48d6b09e…c343`.
+
+## Upstream merge to 65af15c860 (2026-12-27)
+
+Also covers the merges to acdd459769 and b6d3af7c5f, which moved pinned files
+without a re-pin.
+
+- `harden_dist.py`: `srt/disaggregation/decode.py` picks its device module for
+  the deferred destination publish (#50829) and can order the merged batch
+  longest KV first (#37208); `srt/disaggregation/common/conn.py` stamps when a
+  room's transfer finished. No new listener, bind or network argument; the
+  edits still apply once. Pins moved for decode `0b2d7aab…1002` and conn
+  `6e150f43…c066`; other files unchanged.
+- `harden_http.py`: `http_server.py` and `launch` unchanged.
+- `harden_media.py`: `processors/mimo_v2.py` takes its resize arithmetic and
+  `smart_nframes` from shared modules (#58842); its input readers are the same.
+  Pin moved for `mimo_v2.py` `cf154936…fd4c`.
