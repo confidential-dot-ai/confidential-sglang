@@ -681,6 +681,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             device="cpu",
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
             _promote_ready_grammar_requests=lambda: None,
+            disagg_decode_admit_cap=None,
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(
