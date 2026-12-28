@@ -39,6 +39,7 @@ easydict==1.13
 einops==0.8.2
 executing==2.3.0
 fastapi==0.146.0
+fastokens==0.3.6
 filelock==4.2.4
 flash-attn-4==4.0.0b35
 flashinfer-python==0.7.3
