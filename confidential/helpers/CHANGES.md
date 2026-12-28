@@ -556,3 +556,17 @@ without a re-pin.
 - `harden_media.py`: `processors/mimo_v2.py` takes its resize arithmetic and
   `smart_nframes` from shared modules (#58842); its input readers are the same.
   Pin moved for `mimo_v2.py` `cf154936…fd4c`.
+
+## Upstream merge to fa668c4513 (2026-12-28)
+
+- `harden_http.py`: upstream removed the deprecated aliases `/get_model_info`,
+  `/get_server_info` and `/get_remote_instance_transfer_engine_info` (#62110).
+  The first two were served here, so they leave the allowlist and the tests;
+  `/model_info` and `/server_info` stay. No new route. Pin moved for `http`
+  `eaffbae4…8b63`; `launch` unchanged.
+- `harden_dist.py`: `srt/disaggregation/decode.py` gains the optional decode
+  admission cap (#54634, off by default), which only picks how many waiting
+  requests join a batch. No new listener, bind or network argument; the edits
+  still apply once. Pin moved for decode `f095f05a…8e64`; other files
+  unchanged.
+- `harden_media.py`: no pinned media file changed.

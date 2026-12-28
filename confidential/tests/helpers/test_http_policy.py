@@ -28,8 +28,8 @@ SGLANG = ROOT / "python/sglang"
 # Routes declared in http_server.py that stay after hardening. Outside this
 # file, /v1/loads (v1_loads_router) and /metrics (--enable-metrics) also stay.
 SERVING_ROUTES = {
-    "/", "/health", "/health_generate", "/model_info", "/get_model_info", "/server_info",
-    "/get_server_info", "/generate", "/encode", "/classify",
+    "/", "/health", "/health_generate", "/model_info", "/server_info",
+    "/generate", "/encode", "/classify",
     "/parse_function_call", "/separate_reasoning", "/v1/completions", "/v1/chat/completions",
     "/v1/embeddings", "/v1/classify", "/v1/tokenize", "/tokenize", "/v1/detokenize", "/detokenize",
     "/v1/audio/transcriptions", "/v1/realtime", "/v1/models", "/v1/models/{model:path}", "/v1/score",
@@ -141,7 +141,7 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
                     response = client.post(path, content=payload)
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.content, payload + b"\n[DONE]")
-                for path in ("/health", "/health_generate", "/model_info", "/server_info", "/get_server_info"):
+                for path in ("/health", "/health_generate", "/model_info", "/server_info"):
                     self.assertEqual(client.get(path).status_code, 200)
                 if variant == "pd":
                     self.assertEqual(client.get("/ready").status_code, 200)

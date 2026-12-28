@@ -10,10 +10,10 @@ import hashlib
 from pathlib import Path
 
 # The reviewed confidential-sglang files (fork main merged with upstream
-# fceeea9e1d): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
-SOURCE_HASHES = {'pd': {'http': 'fab6e78d0407b6fd5fb17c6064146d6932323a0a78bd1887632e24e612b49c5a', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
+# fa668c4513): python/sglang/srt/entrypoints/http_server.py and launch_server.py.
+SOURCE_HASHES = {'pd': {'http': 'eaffbae4cdc2d00fd4b8cc98a4a29e9940f25696cde80627c0f5cdfa50f98b63', 'launch': '28b97762d825e4b82e615d2118c05d70bc9ad4ebfb7c9a3261ab1e2660b58609'}}
 
-SERVING_HANDLERS = frozenset(['health_generate', 'ready', 'get_model_info', 'model_info', 'get_server_info', 'server_info', 'get_load', 'generate_request', 'encode_request', 'classify_request', 'parse_function_call_request', 'separate_reasoning_request', 'openai_v1_completions', 'openai_v1_chat_completions', 'openai_v1_embeddings', 'openai_v1_classify', 'openai_v1_tokenize', 'openai_v1_detokenize', 'openai_v1_audio_transcriptions', 'openai_v1_realtime_transcription', 'available_models', 'retrieve_model', 'v1_score_request', 'v1_responses_request', 'v1_retrieve_responses', 'v1_cancel_responses', 'v1_rerank_request', 'ollama_chat', 'ollama_generate', 'ollama_tags', 'ollama_show', 'anthropic_v1_messages', 'anthropic_v1_count_tokens', 'sagemaker_health', 'sagemaker_chat_completions', 'vertex_generate', 'sglang_root', 'ollama_root'])
+SERVING_HANDLERS = frozenset(['health_generate', 'ready', 'model_info', 'server_info', 'get_load', 'generate_request', 'encode_request', 'classify_request', 'parse_function_call_request', 'separate_reasoning_request', 'openai_v1_completions', 'openai_v1_chat_completions', 'openai_v1_embeddings', 'openai_v1_classify', 'openai_v1_tokenize', 'openai_v1_detokenize', 'openai_v1_audio_transcriptions', 'openai_v1_realtime_transcription', 'available_models', 'retrieve_model', 'v1_score_request', 'v1_responses_request', 'v1_retrieve_responses', 'v1_cancel_responses', 'v1_rerank_request', 'ollama_chat', 'ollama_generate', 'ollama_tags', 'ollama_show', 'anthropic_v1_messages', 'anthropic_v1_count_tokens', 'sagemaker_health', 'sagemaker_chat_completions', 'vertex_generate', 'sglang_root', 'ollama_root'])
 
 # Startup settings that write request content, or data derived from it, to
 # logs, files or hooks. The worker refuses them before it starts, so no
