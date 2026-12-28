@@ -261,6 +261,13 @@ def parser():
         "chat prompt in about 0.18 s, which caps a single process near 5.7 req/s",
     )
     p.add_argument(
+        "--tokenizer-backend",
+        choices=("huggingface", "fastokens"),
+        default="huggingface",
+        help="Prompt tokenizer of both roles; fastokens encodes DeepSeek-V4.1 recipe "
+        "prompts segment by segment in Rust, with the same ids",
+    )
+    p.add_argument(
         "--prefill-schedule-policy",
         choices=("fcfs", "hrrn", "lpm", "shortest-prefill-first"),
         default="fcfs",
@@ -1295,6 +1302,8 @@ def build_plan(args):
         ]
         if args.tokenizer_workers != 1:
             command += ["--tokenizer-worker-num", str(args.tokenizer_workers)]
+        if args.tokenizer_backend != "huggingface":
+            command += ["--tokenizer-backend", args.tokenizer_backend]
         if args.warmups:
             command += ["--warmups", args.warmups]
         if args.loader_threads:
