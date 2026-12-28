@@ -232,6 +232,9 @@ def _scheduler(transport, inbound=()):
     scheduler.__dict__.update(
         pp_copy_engine=transport,
         pp_comm_stream=None,
+        schedule_stream=None,
+        forward_stream=None,
+        copy_stream=None,
         pp_comm_stream_ctx=nullcontext(),
         pp_send_done_event=None,
         send_proxy_work=[],

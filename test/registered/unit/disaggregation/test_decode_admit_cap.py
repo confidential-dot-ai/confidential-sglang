@@ -277,6 +277,7 @@ class TestPrebuiltBatchHonoursCap(CustomTestCase):
             spec_algorithm=None,
             device="cpu",
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
+            _promote_ready_grammar_requests=lambda: None,
             disagg_decode_admit_cap=_cap(k=1),
         )
         with (

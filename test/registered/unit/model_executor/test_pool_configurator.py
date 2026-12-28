@@ -1490,7 +1490,7 @@ def mock_dtype_env(tp_size=1):
     with (
         patch("torch._utils._element_size", side_effect=FAKE_ELEMENT_SIZES.__getitem__),
         patch(
-            "sglang.srt.model_executor.pool_configurator.is_float4_e2m1fn_x2",
+            "sglang.srt.mem_cache.kv_cache_configurator.configurator.is_float4_e2m1fn_x2",
             side_effect=lambda dtype: dtype == FAKE_FP4,
         ),
         get_parallel().override(attn_tp_size=tp_size),
@@ -1519,7 +1519,7 @@ class TestDflashFp4DraftCell(CustomTestCase):
 
     def _cell_size(self, mr):
         with mock_dtype_env():
-            from sglang.srt.model_executor.pool_configurator import (
+            from sglang.srt.mem_cache.kv_cache_configurator import (
                 create_memory_pool_configurator,
             )
 
@@ -1527,7 +1527,7 @@ class TestDflashFp4DraftCell(CustomTestCase):
 
     def test_resolved_chunk_size_reserves_target_hidden_transient(self):
         """An unset CLI chunk still resolves to a nonzero hidden-state peak."""
-        from sglang.srt.model_executor.pool_configurator import (
+        from sglang.srt.mem_cache.kv_cache_configurator import (
             create_memory_pool_configurator,
         )
 
