@@ -1599,6 +1599,15 @@ class TestLaunch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launch.validate(self.args(*bad))
 
+    def test_tokenizer_backend_applies_to_both_roles(self):
+        flag = "--tokenizer-backend"
+        for worker in launch.build_plan(self.args())["workers"]:
+            self.assertNotIn(flag, worker["command"])
+        plan = launch.build_plan(self.args("--tokenizer-backend", "fastokens"))
+        for worker in plan["workers"]:
+            command = worker["command"]
+            self.assertEqual(command[command.index(flag) + 1], "fastokens")
+
     def test_tokenizer_workers_apply_to_both_roles(self):
         flag = "--tokenizer-worker-num"
         for worker in launch.build_plan(self.args())["workers"]:
