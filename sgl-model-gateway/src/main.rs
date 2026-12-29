@@ -437,6 +437,10 @@ struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Retry Configuration")]
     disable_retries: bool,
 
+    /// Retry a pd-router's prefill-admission 429 (prefill_busy) once on a pd-router not tried yet
+    #[arg(long, default_value_t = false, help_heading = "Retry Configuration")]
+    retry_prefill_busy: bool,
+
     // ==================== Circuit Breaker ====================
     /// Number of failures before circuit opens
     #[arg(long, default_value_t = 10, help_heading = "Circuit Breaker")]
@@ -1132,6 +1136,7 @@ impl CliArgs {
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .dp_aware(self.dp_aware)
             .retries(!self.disable_retries)
+            .retry_prefill_busy(self.retry_prefill_busy)
             .circuit_breaker(!self.disable_circuit_breaker)
             .enable_wasm(self.enable_wasm)
             .igw(self.enable_igw)

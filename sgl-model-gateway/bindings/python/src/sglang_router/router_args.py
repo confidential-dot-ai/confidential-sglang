@@ -123,6 +123,7 @@ class RouterArgs:
     retry_backoff_multiplier: float = 1.5
     retry_jitter_factor: float = 0.2
     disable_retries: bool = False
+    retry_prefill_busy: bool = False
     # Health check configuration
     health_failure_threshold: int = 3
     health_success_threshold: int = 2
@@ -675,6 +676,12 @@ class RouterArgs:
             f"--{prefix}disable-retries",
             action="store_true",
             help="Disable retries (equivalent to setting retry_max_retries=1)",
+        )
+        retry_group.add_argument(
+            f"--{prefix}retry-prefill-busy",
+            action="store_true",
+            help="Retry a pd-router's prefill-admission 429 (prefill_busy) once on a "
+            "pd-router this request has not tried",
         )
 
         # Circuit breaker configuration

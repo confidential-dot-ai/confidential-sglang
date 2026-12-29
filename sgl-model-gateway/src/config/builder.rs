@@ -296,6 +296,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn retry_prefill_busy(mut self, enable: bool) -> Self {
+        self.config.retry_prefill_busy = enable;
+        self
+    }
+
     // ==================== Circuit Breaker ====================
 
     pub fn circuit_breaker_config(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {

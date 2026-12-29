@@ -86,6 +86,10 @@ pub struct RouterConfig {
     /// When true, overrides retry.max_retries to 1
     #[serde(default)]
     pub disable_retries: bool,
+    /// Retry a pd-router's prefill-admission 429 (`prefill_busy`) once on a
+    /// pd-router the request has not tried.
+    #[serde(default)]
+    pub retry_prefill_busy: bool,
     /// When true, overrides circuit_breaker.failure_threshold to u32::MAX
     #[serde(default)]
     pub disable_circuit_breaker: bool,
@@ -572,6 +576,7 @@ impl Default for RouterConfig {
             retry: RetryConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             disable_retries: false,
+            retry_prefill_busy: false,
             disable_circuit_breaker: false,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,

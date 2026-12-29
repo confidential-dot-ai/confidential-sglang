@@ -309,6 +309,11 @@ pub(crate) fn init_metrics() {
         "smg_worker_retries_exhausted_total",
         "Requests that exhausted all retries by worker_type and endpoint"
     );
+    describe_counter!(
+        "smg_router_prefill_busy_retries_total",
+        "pd-router prefill-admission 429s by outcome (--retry-prefill-busy): retried, \
+         rescued, refused_again, no_untried_worker, no_retry_budget"
+    );
     describe_histogram!(
         "smg_worker_retry_backoff_seconds",
         "Retry backoff duration by attempt number"
@@ -1081,6 +1086,15 @@ impl Metrics {
             "smg_worker_retries_total",
             "worker_type" => worker_type,
             "endpoint" => endpoint
+        )
+        .increment(1);
+    }
+
+    /// Record what happened to a pd-router's prefill-admission 429.
+    pub fn record_prefill_busy_retry(outcome: &'static str) {
+        counter!(
+            "smg_router_prefill_busy_retries_total",
+            "outcome" => outcome
         )
         .increment(1);
     }

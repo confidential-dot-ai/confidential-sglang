@@ -44,6 +44,15 @@ use crate::{
     },
 };
 
+/// `X-SMG-Error-Code` of a pd-router's 429 when every prefill of its pair
+/// refused the request at admission (`pd_router.rs`). 429s for key or
+/// concurrency limits carry other codes and are never retried.
+const PREFILL_BUSY: &str = "prefill_busy";
+
+/// Response extension: the worker an attempt was sent to.
+#[derive(Clone)]
+struct AttemptWorker(String);
+
 /// Regular router that uses injected load balancing policies
 pub struct Router {
     worker_registry: Arc<WorkerRegistry>,
@@ -52,6 +61,7 @@ pub struct Router {
     dp_aware: bool,
     enable_igw: bool,
     retry_config: RetryConfig,
+    retry_prefill_busy: bool,
 }
 
 impl std::fmt::Debug for Router {
@@ -63,6 +73,7 @@ impl std::fmt::Debug for Router {
             .field("dp_aware", &self.dp_aware)
             .field("enable_igw", &self.enable_igw)
             .field("retry_config", &self.retry_config)
+            .field("retry_prefill_busy", &self.retry_prefill_busy)
             .finish()
     }
 }
@@ -77,6 +88,7 @@ impl Router {
             dp_aware: ctx.router_config.dp_aware,
             enable_igw: ctx.router_config.enable_igw,
             retry_config: ctx.router_config.effective_retry_config(),
+            retry_prefill_busy: ctx.router_config.retry_prefill_busy,
         })
     }
 
@@ -138,6 +150,7 @@ impl Router {
         backends: Option<&[String]>,
         text: Option<&str>,
         headers: Option<&HeaderMap>,
+        excluded: &[String],
     ) -> Option<Arc<dyn Worker>> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
@@ -156,7 +169,7 @@ impl Router {
 
         let available: Vec<Arc<dyn Worker>> = workers
             .iter()
-            .filter(|w| w.is_available())
+            .filter(|w| w.is_available() && !excluded.iter().any(|url| url == w.url()))
             .cloned()
             .collect();
         if available.is_empty() {
@@ -200,6 +213,70 @@ impl Router {
         Some(available[idx].clone())
     }
 
+    /// Whether a selection for this model could still land on an available
+    /// worker outside `excluded`.
+    fn has_untried_worker(
+        &self,
+        model_id: Option<&str>,
+        backends: Option<&[String]>,
+        excluded: &[String],
+    ) -> bool {
+        let effective_model_id = if !self.enable_igw { None } else { model_id };
+        let workers = match backends {
+            Some(backends) => self.worker_registry.workers_for_backends(backends),
+            None => self.worker_registry.get_workers_filtered(
+                effective_model_id,
+                Some(WorkerType::Regular),
+                Some(ConnectionMode::Http),
+                None,
+                false,
+            ),
+        };
+        workers
+            .iter()
+            .any(|w| w.is_available() && !excluded.iter().any(|url| url == w.url()))
+    }
+
+    /// Whether `res` is a pd-router's prefill-admission refusal that may be
+    /// retried once on a pd-router this request has not tried (upstream
+    /// sgl-router retries Backpressure on untried workers, #55696/#55699). The
+    /// refusing worker is excluded from every later attempt.
+    fn retry_prefill_busy_elsewhere(
+        &self,
+        res: &Response,
+        attempt: u32,
+        model_id: Option<&str>,
+        backends: Option<&[String]>,
+        excluded: &std::sync::Mutex<Vec<String>>,
+        retried: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.retry_prefill_busy
+            || res.status() != StatusCode::TOO_MANY_REQUESTS
+            || extract_error_code_from_response(res) != PREFILL_BUSY
+        {
+            return false;
+        }
+        let outcome = if retried.load(Ordering::Relaxed) {
+            "refused_again"
+        } else if attempt + 1 >= self.retry_config.max_retries.max(1) {
+            "no_retry_budget"
+        } else if let Some(AttemptWorker(url)) = res.extensions().get::<AttemptWorker>() {
+            let mut excluded = excluded.lock().unwrap();
+            excluded.push(url.clone());
+            if self.has_untried_worker(model_id, backends, &excluded) {
+                retried.store(true, Ordering::Relaxed);
+                "retried"
+            } else {
+                "no_untried_worker"
+            }
+        } else {
+            "no_untried_worker"
+        };
+        Metrics::record_prefill_busy_retry(outcome);
+        outcome == "retried"
+    }
+
     pub async fn route_typed_request<T: GenerationRequest + serde::Serialize + Clone>(
         &self,
         headers: Option<&HeaderMap>,
@@ -216,6 +293,9 @@ impl Router {
         let backends = self.worker_registry.resolve_model_route(model_id);
         let selected_backend = std::sync::Mutex::new(None::<String>);
         let endpoint = route_to_endpoint(route);
+        // pd-routers that refused this request at prefill admission.
+        let excluded = std::sync::Mutex::new(Vec::<String>::new());
+        let busy_retried = std::sync::atomic::AtomicBool::new(false);
 
         // Record request start (Layer 2)
         Metrics::record_router_request(
@@ -231,6 +311,7 @@ impl Router {
             &self.retry_config,
             // operation per attempt
             |_: u32| async {
+                let excluded = excluded.lock().unwrap().clone();
                 let res = self
                     .route_typed_request_once(
                         headers,
@@ -241,6 +322,7 @@ impl Router {
                         &selected_backend,
                         is_stream,
                         &text,
+                        &excluded,
                     )
                     .await;
 
@@ -254,7 +336,17 @@ impl Router {
                 res
             },
             // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, attempt| {
+                is_retryable_status(res.status())
+                    || self.retry_prefill_busy_elsewhere(
+                        res,
+                        attempt,
+                        model_id,
+                        backends.as_deref(),
+                        &excluded,
+                        &busy_retried,
+                    )
+            },
             // on_backoff hook
             |delay, attempt| {
                 // Layer 3 worker metrics
@@ -267,6 +359,9 @@ impl Router {
             },
         )
         .await;
+        if busy_retried.load(std::sync::atomic::Ordering::Relaxed) && response.status().is_success() {
+            Metrics::record_prefill_busy_retry("rescued");
+        }
 
         if response.status().is_success() {
             let duration = start.elapsed();
@@ -302,6 +397,7 @@ impl Router {
         selected_backend: &std::sync::Mutex<Option<String>>,
         is_stream: bool,
         text: &str,
+        excluded: &[String],
     ) -> Response {
         // Admission shares the withdrawal lock. A selection made before the
         // fence must retry rather than send a request after withdrawal.
@@ -313,6 +409,7 @@ impl Router {
                     pinned.as_ref().map(std::slice::from_ref).or(backends),
                     Some(text),
                     headers,
+                    excluded,
                 )
                 .await
             {
@@ -358,6 +455,10 @@ impl Router {
 
         events::RequestReceivedEvent {}.emit();
 
+        let mut response = response;
+        response
+            .extensions_mut()
+            .insert(AttemptWorker(worker.url().to_string()));
         let status = response.status();
         // For streaming responses, the wrapped body (`BreakerTrackedStream`)
         // records the circuit-breaker outcome once the stream actually
@@ -940,6 +1041,159 @@ mod tests {
     use super::*;
     use crate::core::BasicWorkerBuilder;
 
+    async fn spawn_worker(
+        router: &Router,
+        status: StatusCode,
+        code: Option<&'static str>,
+        hits: Arc<std::sync::atomic::AtomicU32>,
+    ) -> tokio::task::JoinHandle<()> {
+        let backend = axum::Router::new().route(
+            "/v1/completions",
+            axum::routing::post(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    match code {
+                        Some(code) => error::too_many_requests(code, "busy", 5),
+                        None => (status, Json(serde_json::json!({"ok": true}))).into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, backend).await.unwrap();
+        });
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        router.worker_registry.register(worker);
+        server
+    }
+
+    fn empty_router(retry_prefill_busy: bool) -> Router {
+        let mut router = create_test_regular_router();
+        for (id, _) in router.worker_registry.get_all_with_ids() {
+            router.worker_registry.remove(&id);
+        }
+        router.retry_prefill_busy = retry_prefill_busy;
+        router.retry_config = RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            backoff_multiplier: 1.0,
+            jitter_factor: 0.0,
+        };
+        router
+    }
+
+    async fn statuses(router: &Router, n: usize) -> Vec<StatusCode> {
+        let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "prompt": "test", "max_tokens": 2
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(
+                router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await
+                    .status(),
+            );
+        }
+        out
+    }
+
+    fn counter() -> Arc<std::sync::atomic::AtomicU32> {
+        Arc::new(std::sync::atomic::AtomicU32::new(0))
+    }
+
+    #[tokio::test]
+    async fn a_prefill_busy_429_is_retried_once_on_another_worker() {
+        let router = empty_router(true);
+        let (busy, ok) = (counter(), counter());
+        let servers = [
+            spawn_worker(&router, StatusCode::OK, Some(PREFILL_BUSY), busy.clone()).await,
+            spawn_worker(&router, StatusCode::OK, None, ok.clone()).await,
+        ];
+        // Round robin sends half the first attempts to the refusing worker.
+        assert!(statuses(&router, 6).await.iter().all(|s| *s == StatusCode::OK));
+        let busy = busy.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(busy >= 1, "the refusing worker was never tried");
+        assert_eq!(ok.load(std::sync::atomic::Ordering::Relaxed), 6);
+        for server in servers {
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_flag_a_prefill_busy_429_reaches_the_client() {
+        let router = empty_router(false);
+        let busy = counter();
+        let servers = [
+            spawn_worker(&router, StatusCode::OK, Some(PREFILL_BUSY), busy.clone()).await,
+            spawn_worker(&router, StatusCode::OK, None, counter()).await,
+        ];
+        let got = statuses(&router, 6).await;
+        assert!(got.contains(&StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(
+            got.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count() as u32,
+            busy.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        for server in servers {
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn other_429s_are_never_retried() {
+        let router = empty_router(true);
+        let limited = counter();
+        let servers = [
+            spawn_worker(&router, StatusCode::OK, Some("rate_limited"), limited.clone()).await,
+            spawn_worker(&router, StatusCode::OK, None, counter()).await,
+        ];
+        let got = statuses(&router, 6).await;
+        assert_eq!(
+            got.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count() as u32,
+            limited.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(got.contains(&StatusCode::TOO_MANY_REQUESTS));
+        for server in servers {
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_refusal_or_a_lone_worker_returns_the_429() {
+        // Every worker refuses: one retry, then the 429 goes back.
+        let router = empty_router(true);
+        let (a, b) = (counter(), counter());
+        let servers = [
+            spawn_worker(&router, StatusCode::OK, Some(PREFILL_BUSY), a.clone()).await,
+            spawn_worker(&router, StatusCode::OK, Some(PREFILL_BUSY), b.clone()).await,
+        ];
+        let got = statuses(&router, 2).await;
+        assert!(got.iter().all(|s| *s == StatusCode::TOO_MANY_REQUESTS));
+        let attempts =
+            a.load(std::sync::atomic::Ordering::Relaxed) + b.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(attempts, 4, "each request tries both workers once");
+        for server in servers {
+            server.abort();
+        }
+
+        // One worker: nothing untried, so no retry.
+        let router = empty_router(true);
+        let lone = counter();
+        let server = spawn_worker(&router, StatusCode::OK, Some(PREFILL_BUSY), lone.clone()).await;
+        assert_eq!(statuses(&router, 1).await, vec![StatusCode::TOO_MANY_REQUESTS]);
+        assert_eq!(lone.load(std::sync::atomic::Ordering::Relaxed), 1);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn test_retry_keeps_the_first_admitted_backend_model() {
         let router = create_test_regular_router();
@@ -992,6 +1246,7 @@ mod tests {
                 &pinned,
                 false,
                 "test",
+                &[],
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1011,6 +1266,7 @@ mod tests {
                 &pinned,
                 false,
                 "test",
+                &[],
             )
             .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1025,6 +1281,7 @@ mod tests {
                 &std::sync::Mutex::new(None),
                 false,
                 "test",
+                &[],
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1079,6 +1336,7 @@ mod tests {
                 &std::sync::Mutex::new(None),
                 true,
                 "test",
+                &[],
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1130,6 +1388,7 @@ mod tests {
             client: Client::new(),
             retry_config: RetryConfig::default(),
             enable_igw: false,
+            retry_prefill_busy: false,
         }
     }
 
