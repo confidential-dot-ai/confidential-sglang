@@ -187,3 +187,13 @@ worker's readiness nor a compile after it. Now:
   per Triton compile that is not a cache hit, from the existing Triton
   listener (`triton_load_watch.py`): the kernel's function name and the
   compile time only.
+
+## fetch_model.py: files up to 64 MiB are verified in memory
+
+- A file of at most 64 MiB (`CHUNK`) is downloaded to memory, checked against
+  the manifest there, and only then written to disk. All such files together
+  hold at most 1 GiB (`MEMORY`) at once.
+- A larger file is still written range by range and checked once it is
+  complete. A retry of a range asks only for the bytes that are missing, so no
+  attempt overwrites the bytes of another.
+- The command line, the events and the manifest format do not change.
