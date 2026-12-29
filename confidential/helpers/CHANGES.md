@@ -570,3 +570,16 @@ without a re-pin.
   still apply once. Pin moved for decode `f095f05a…8e64`; other files
   unchanged.
 - `harden_media.py`: no pinned media file changed.
+
+## Upstream merge to 9adc3120b8 (2026-12-29)
+
+- `harden_http.py`: `http_server.py` gains a catch-all exception handler that
+  returns 500 with `Connection: close`. No new route. Pin moved for `http`
+  `9d4779d3…8440`; `launch` unchanged.
+- `harden_dist.py`: `srt/disaggregation/decode.py` follows the scheduler's
+  `draft_worker` -> `spec_worker` rename and reuses its `is_fake` flag;
+  `srt/disaggregation/common/conn.py` gates the DSA cache-layer-split fan-out on
+  CP-TP group sharing. No new listener, bind or network argument; the edits
+  still apply once. Pins moved for decode `38a3af8f…32e8` and conn
+  `e38ec350…52e2`; other files unchanged.
+- `harden_media.py`: no pinned media file changed.
