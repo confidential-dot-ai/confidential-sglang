@@ -2343,6 +2343,9 @@ class Envs:
     # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
     # Off by default; requires the FP8 wo_a path.
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
+    # SM103a (GB300): Split-K=2 2-CTA cluster DSMEM MXFP8 wo_a_einsum kernel for
+    # DeepSeek-V4.1 mega attention (M <= 128, G=8, N=1024, K=4096).
+    SGLANG_OPT_DSV41_SM103_WO_A_EINSUM = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one

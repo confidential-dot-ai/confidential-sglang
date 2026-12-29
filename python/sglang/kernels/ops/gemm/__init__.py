@@ -401,6 +401,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.wo_a_einsum_mxfp8_sm103",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.dsv4_wo_a_einsum_sm103:wo_a_einsum_mxfp8_sm103",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.hopper_bf16_gemv",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.hopper_bf16_gemv:hopper_bf16_gemv",
