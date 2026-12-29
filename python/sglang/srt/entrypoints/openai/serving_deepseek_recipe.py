@@ -8,6 +8,7 @@ import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional, Union
 
+from sglang.srt.entrypoints.openai import pd_shared_prompt_ids
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
     ADAPTER_OUTPUT_PARSERS,
     OPENAI_CHAT_WIRE,
@@ -32,7 +33,7 @@ from sglang.srt.parser.deepseek_recipe_renderer import (
     DeepSeekRecipe,
     parse_effort_budget,
 )
-from sglang.srt.runtime_context import get_serving
+from sglang.srt.runtime_context import get_disagg, get_serving
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import ChatOutputHooks
@@ -149,15 +150,38 @@ class DeepSeekRecipeChatEncodingAdapter:
             body["tool_choice"] = wire.get("tool_choice")
         body = {key: value for key, value in body.items() if value is not None}
         image_urls = []
-        prompt_ids = self._encode(
-            body,
-            effort=request.reasoning_effort,
-            task=request.task,
-            image_urls=image_urls,
+
+        def encode() -> list[int]:
+            prompt_ids = self._encode(
+                body,
+                effort=request.reasoning_effort,
+                task=request.task,
+                image_urls=image_urls,
+            )
+            if task_prefix:
+                prompt_ids += self.deepseek_recipe.encode_text(task_prefix)
+            return prompt_ids
+
+        shared = (
+            pd_shared_prompt_ids.enabled()
+            and isinstance(request.bootstrap_room, int)
+            and pd_shared_prompt_ids.is_text_only(wire_messages)
         )
+        if not shared:
+            prompt_ids = encode()
+        elif get_disagg().disaggregation_mode == "decode":
+            prompt_ids = pd_shared_prompt_ids.race(
+                request.bootstrap_room, pd_shared_prompt_ids.request_key(request), encode
+            )
+        else:
+            prompt_ids = encode()
+            if get_disagg().disaggregation_mode == "prefill" and not image_urls:
+                pd_shared_prompt_ids.publish(
+                    request.bootstrap_room,
+                    pd_shared_prompt_ids.request_key(request),
+                    prompt_ids,
+                )
         image_data.extend(ImageData(url=url) for url in image_urls)
-        if task_prefix:
-            prompt_ids += self.deepseek_recipe.encode_text(task_prefix)
         return prompt_ids
 
     def _encode(

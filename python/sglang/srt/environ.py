@@ -2049,6 +2049,14 @@ class Envs:
     SGLANG_OPT_PREFIX_PROMPT_ENCODE = EnvBool(False)
     # Per tokenizer process; one entry per active conversation (~0.5 MB at 38K tokens).
     SGLANG_PREFIX_PROMPT_ENCODE_CACHE_MB = EnvInt(256)
+    # PD: prefill publishes a request's prompt ids in the pair's tmpfs and decode
+    # takes them if they come before its own encode (pd_shared_prompt_ids.py).
+    SGLANG_OPT_PD_SHARED_PROMPT_IDS = EnvBool(False)
+    # The pair's own tmpfs (prefill and decode share one container); never a
+    # volume another workload can read.
+    SGLANG_PD_SHARED_PROMPT_IDS_DIR = EnvStr("/dev/shm/sglang-pd-prompt-ids")
+    # Files nobody took (decode's own encode won, or decode never came).
+    SGLANG_PD_SHARED_PROMPT_IDS_TTL_S = EnvFloat(60.0)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
