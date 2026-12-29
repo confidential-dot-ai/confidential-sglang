@@ -421,6 +421,34 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
         assert len(cache) == 1, (operation, bs, token_count, len(cache))
 
 
+def test_dspark_commit_swa_graph():
+    from sglang.kernels.ops.speculative.dspark.commit_swa import committed_swa_locations
+
+    # An odd width splits requests across block boundaries.
+    bs, width = 87, 3
+    locations = torch.arange(bs * width, device="cuda")
+    locations[-1] = -1
+    mapping = torch.arange(bs * width + 1, device="cuda", dtype=torch.int64).flip(0)
+    mapped = mapping[locations].int()
+    loc = locations.clone()
+    lens = torch.zeros(bs, device="cuda", dtype=torch.int32)
+
+    committed_swa_locations(loc, mapping, lens, width)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = committed_swa_locations(loc, mapping, lens, width)
+
+    # Sampling can disable all commits for a step and re-enable them on replay.
+    columns = torch.arange(width, device="cuda")
+    for length in (width, 1, 0, width):
+        lens.fill_(length)
+        mask = (columns < lens[:, None]).flatten()
+        # Rejected slots may contain invalid indices. Never use them to read the map.
+        loc.copy_(torch.where(mask, locations, mapping.numel()))
+        graph.replay()
+        torch.testing.assert_close(out, torch.where(mask, mapped, -1))
+
+
 if __name__ == "__main__":
     import sys
 
