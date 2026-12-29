@@ -1545,6 +1545,7 @@ class TestDflashAuxHiddenReserve(CustomTestCase):
             _dflash_aux_hidden_capture_bytes,
         )
 
+        _publish_config(self)
         kvc = self._kvc(
             self._runner(dflash=True, num_layers=4),
             self._runner(dflash=False, num_layers=3),
