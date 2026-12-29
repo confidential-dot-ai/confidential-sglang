@@ -155,3 +155,11 @@ none of these values.
 The CA and token files come from a volume that the cluster supplies, so the
 TLS check proves only that the router talks to the API server the cluster
 chose. The API server stays outside the trust boundary.
+
+Discovery therefore registers a pod only if its `podIP` is an IP address that
+a pod can have: not unspecified, loopback, link-local, multicast or broadcast,
+and not an address of the API server. When the server URL names a host,
+discovery resolves it once, pausing until it resolves, and connects only to
+the addresses it resolved to. Each pod watch uses the first of them that
+answers. A change of the API server addresses takes effect when the router
+restarts.
