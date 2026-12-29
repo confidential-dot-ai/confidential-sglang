@@ -112,6 +112,7 @@ class TestOutputStreamerStreamInterval(unittest.TestCase):
                 SimpleNamespace(stream_interval=4, weight_version="default"),
             ),
             ("get_parallel", SimpleNamespace(dp_rank=0, attn_tp_rank=0)),
+            ("response_dp_rank", 0),
             # Upstream #49863 reads the PD role from config.
             ("current_disaggregation_mode", DisaggregationMode.NULL),
             (
