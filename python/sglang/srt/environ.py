@@ -2201,6 +2201,8 @@ class Envs:
     SGLANG_DSV41_ENGRAM_CP2_DIR = EnvStr(None)
     # "k/n": this worker keeps row shard k of n of every CP2 table on its GPU and
     # exports it to readers on the same host; on a CP2 checkpoint it also reads all n.
+    # "tp": each TP rank keeps shard tp_rank of tp_size and reads the other ranks'
+    # shards in place, with any checkpoint (e.g. a TP2 decode worker).
     SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD = EnvStr(None)
     # >0: this worker reads its Engram rows from that many CP2 host shards over
     # NVLink instead of its own tables.

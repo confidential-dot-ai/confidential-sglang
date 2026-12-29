@@ -70,6 +70,7 @@ from sglang.srt.layers.engram_cp2 import (
     Cp2Table,
     cp2_finish_layer,
     cp2_host_shard,
+    cp2_hosts_tp_shards,
     cp2_read_shards,
     cp2_table_dir,
 )
@@ -1144,8 +1145,14 @@ class EngramEmbedding(nn.Module):
         self.cp2_table: Optional[Cp2Table] = None
         self.cp2_dir: Optional[Path] = None
         host = cp2_host_shard()
-        if host is not None and self.tp_size != 1:
-            raise ValueError("SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD needs --tp-size 1")
+        # A TP-sharded host reads the other ranks' shards, as a CP2-checkpoint host
+        # reads the other hosts', whatever the checkpoint's own tables are.
+        tp_hosted = cp2_hosts_tp_shards()
+        if host is not None and self.tp_size != 1 and not tp_hosted:
+            raise ValueError(
+                "SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD=k/n needs --tp-size 1; "
+                "use SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD=tp to shard over TP ranks"
+            )
         if host is not None and cp2_read_shards() > 0:
             # A host reads the other hosts itself (CP2 checkpoint) or not at all.
             raise ValueError(
@@ -1156,7 +1163,7 @@ class EngramEmbedding(nn.Module):
             self.cp2_dir = cp2_table_dir(
                 get_model().model_path if cp2_checkpoint else None
             )
-        if cp2_checkpoint or cp2_read_shards() > 0:
+        if cp2_checkpoint or cp2_read_shards() > 0 or tp_hosted:
             if envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.get():
                 raise ValueError(
                     "This worker looks its Engram rows up in CP2 tables; "

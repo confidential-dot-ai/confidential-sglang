@@ -542,6 +542,13 @@ def parser():
         "decode reads only the CP2 tables, over NVLink. Needs TP1 prefills",
     )
     p.add_argument(
+        "--engram-cp2-on-decode",
+        action="store_true",
+        help="With --engram-cp2-dir: the decode TP ranks host the CP2 shards (rank r "
+        "keeps shard r of the decode TP size and reads the others over NVLink), and "
+        "the prefills keep only their fp8 lookups and staging. Any prefill TP",
+    )
+    p.add_argument(
         "--compact-host-memory",
         action="store_true",
         help="Before each worker starts, drop the page cache and compact host memory "
@@ -693,7 +700,9 @@ def pool_estimate(args, role, tp, tokens=None):
         )
     if role == "prefill" and ced_tp1_prefill(args):
         # validate() allows CP2 tables only with these TP1 prefills.
-        hosts_cp2 = args.engram_cp2 or args.engram_cp2_dir
+        hosts_cp2 = args.engram_cp2 or (
+            args.engram_cp2_dir and not args.engram_cp2_on_decode
+        )
         cp2_gib = ENGRAM_CP2_GIB / args.num_prefill if hosts_cp2 else 0.0
         return dict(
             layers=CED_TP1_ENCODER["layers"],
@@ -707,6 +716,19 @@ def pool_estimate(args, role, tp, tokens=None):
                 tokens=tokens,
             ),
             estimated="sum of the two CED PP2 stages' weights, KV bytes and SWA share",
+        )
+    if role == "decode" and args.engram_cp2_dir and args.engram_cp2_on_decode:
+        # Each decode TP rank hosts 1/tp of the CP2 tables.
+        cp2_gib = ENGRAM_CP2_GIB / tp
+        return dict(
+            engram_cp2_gib=round(cp2_gib, 2),
+            **rank_budget(
+                args,
+                role,
+                weights=weights_gib(tp) + cp2_gib,
+                kv_bytes=KV_BYTES_PER_TOKEN,
+                tokens=tokens,
+            ),
         )
     return rank_budget(
         args, role, weights=weights_gib(tp), kv_bytes=KV_BYTES_PER_TOKEN, tokens=tokens
@@ -820,7 +842,9 @@ def resolve_pool_sizes(args):
 def validate(args):
     if args.engram_cp2 and args.engram_cp2_dir:
         raise ValueError("--engram-cp2 and --engram-cp2-dir are exclusive")
-    if (args.engram_cp2 or args.engram_cp2_dir) and (
+    if args.engram_cp2_on_decode and not args.engram_cp2_dir:
+        raise ValueError("--engram-cp2-on-decode needs --engram-cp2-dir")
+    if (args.engram_cp2 or (args.engram_cp2_dir and not args.engram_cp2_on_decode)) and (
         args.prefill_tp != 1 or args.prefill_pp != 1
     ):
         raise ValueError("CP2 tables keep one shard per prefill: needs TP1 PP1 prefills")
@@ -1073,15 +1097,23 @@ def check_cp2_tables(args):
 
 
 def cp2_dir_env(args, role, prefill_index):
-    """--engram-cp2-dir: prefills host a CP2 shard beside their fp8 tables, decode reads CP2 only."""
+    """--engram-cp2-dir: prefills host a CP2 shard beside their fp8 tables, decode reads CP2 only;
+    with --engram-cp2-on-decode the decode TP ranks host the shards and prefills keep fp8."""
     env = {"SGLANG_DSV41_ENGRAM_CP2_DIR": str(engram_cp2_dir(args))}
+    if role == "prefill" and args.engram_cp2_on_decode:
+        # The decode ranks hold the tables; prefills keep their fp8 lookups only.
+        return {}
     if role == "prefill":
         env["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] = f"{prefill_index}/{args.num_prefill}"
         return env
+    if args.engram_cp2_on_decode:
+        # Each decode TP rank hosts shard tp_rank of tp_size and reads the others.
+        env["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"] = "tp"
+    else:
+        env["SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS"] = str(args.num_prefill)
     # The engine refuses CPU staging on a worker that looks up in CP2.
     return dict(
         env,
-        SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS=str(args.num_prefill),
         SGLANG_DSV41_ENGRAM_CPU_STAGING="0",
         SGLANG_OPT_DSV41_ENGRAM_STAGING_PREFETCH="0",
         SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE="0",

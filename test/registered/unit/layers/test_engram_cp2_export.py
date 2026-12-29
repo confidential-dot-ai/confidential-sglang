@@ -282,5 +282,50 @@ class TestEngramCp2Checkpoint(unittest.TestCase):
                 build()
 
 
+    def test_tp_hosted_shards_on_an_fp8_checkpoint(self):
+        """SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD=tp on a TP2 worker of an fp8 checkpoint:
+        rank r hosts shard r of 2 and looks every row up in CP2 (no fp8 tables);
+        a fixed k/n host still needs TP1."""
+        made = []
+
+        def table(layer_id, num_rows, dim, *, directory, num_shards):
+            made.append(num_shards)
+            return SimpleNamespace()
+
+        def build():
+            return engram.EngramEmbedding(
+                12, 256, 1, column_bounds=(0, 12), num_engram_layers=2
+            )
+
+        parallel = SimpleNamespace(tp_size=2, tp_rank=1)
+        with (
+            patch.object(engram, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.runtime_context.get_parallel", return_value=parallel
+            ),
+            patch.object(engram, "Cp2Table", side_effect=table),
+            patch.object(
+                engram, "cp2_table_dir", side_effect=lambda d: Path(d or "/env")
+            ),
+            envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.override(False),
+            envs.SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD.override("tp"),
+        ):
+            self.assertEqual(engram_cp2.cp2_host_shard(), (1, 2))
+            embed = build()
+            self.assertEqual(made, [2])
+            self.assertEqual(embed.cp2_dir, Path("/env"))
+            self.assertEqual(list(embed.parameters()), [])
+            with (
+                envs.SGLANG_DSV41_ENGRAM_CPU_STAGING.override(True),
+                self.assertRaisesRegex(ValueError, "SGLANG_DSV41_ENGRAM_CPU_STAGING"),
+            ):
+                build()
+            with (
+                envs.SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD.override("1/2"),
+                self.assertRaisesRegex(ValueError, "HOST_SHARD=tp"),
+            ):
+                build()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -72,11 +72,22 @@ def cp2_read_shards() -> int:
     return envs.SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS.get()
 
 
+def cp2_hosts_tp_shards() -> bool:
+    """SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD=tp: each TP rank of this worker hosts
+    shard tp_rank of tp_size and reads the other ranks' shards in place (the
+    upstream TP peer-shard layout, #46180, with CP2 rows)."""
+    return envs.SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD.get() == "tp"
+
+
 def cp2_host_shard() -> Optional[tuple[int, int]]:
     """(k, n) when this worker hosts CP2 shard k of n, else None."""
     raw = envs.SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD.get()
     if not raw:
         return None
+    if raw == "tp":
+        from sglang.srt.runtime_context import get_parallel
+
+        return get_parallel().tp_rank, get_parallel().tp_size
     k, n = (int(x) for x in raw.split("/"))
     if not 0 <= k < n:
         raise ValueError(f"SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD={raw!r}: need 0 <= k < n")

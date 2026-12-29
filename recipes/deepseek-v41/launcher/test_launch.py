@@ -394,6 +394,49 @@ class TestLaunch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "TP1 PP1"):
             launch.validate(self.args("--engram-cp2-dir", "x", "--prefill-tp", "2"))
 
+    def test_engram_cp2_on_decode_hosts_on_the_decode_tp_ranks(self):
+        """--engram-cp2-on-decode: decode hosts and reads CP2 over its TP ranks, the
+        prefills get no CP2 env at all and may be any TP; the shard moves from the
+        prefill budget to the decode budget."""
+        flags = (
+            "--engram-cp2-dir", "/cp2", "--engram-cp2-on-decode", "--cpu-engram-staging",
+            "--split-cuda-graphs", "--resident-engram-pid", "1", "--num-prefill", "2",
+            "--ced-split", "--prefill-tp", "1", "--decode-tp", "2", "--gpus", "0,1,2,3",
+        )
+        plan = launch.build_plan(self.args(*flags))
+        prefills = [w for w in plan["workers"] if "prefill" in w["name"]]
+        (decode,) = [w for w in plan["workers"] if "decode" in w["name"]]
+        for worker in prefills:
+            self.assertFalse(
+                [key for key in worker["env"] if "ENGRAM_CP2" in key], worker["env"]
+            )
+            self.assertEqual(worker["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "1")
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CP2_HOST_SHARD"], "tp")
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CP2_DIR"], "/cp2")
+        self.assertNotIn("SGLANG_DSV41_ENGRAM_CP2_READ_SHARDS", decode["env"])
+        self.assertEqual(decode["env"]["SGLANG_DSV41_ENGRAM_CPU_STAGING"], "0")
+        with self.assertRaisesRegex(ValueError, "needs --engram-cp2-dir"):
+            launch.validate(self.args("--engram-cp2-on-decode"))
+        launch.validate(
+            self.args("--engram-cp2-dir", "x", "--engram-cp2-on-decode", "--prefill-tp", "2")
+        )
+        budget = (
+            "--memory-profile", "B300", "--ced-split", "--num-prefill", "2",
+            "--prefill-tp", "1", "--decode-tp", "2", "--max-total-tokens", "auto",
+            "--cpu-engram-staging", "--split-cuda-graphs",
+        )
+        fp8, moved = self.args(*budget), self.args(*budget, *flags[:3])
+        self.assertEqual(
+            launch.pool_estimate(fp8, "prefill", 1)["max_pool_tokens"],
+            launch.pool_estimate(moved, "prefill", 1)["max_pool_tokens"],
+        )
+        decode_budget = launch.pool_estimate(moved, "decode", 2)
+        self.assertEqual(decode_budget["engram_cp2_gib"], round(launch.ENGRAM_CP2_GIB / 2, 2))
+        self.assertLess(
+            decode_budget["max_pool_tokens"],
+            launch.pool_estimate(fp8, "decode", 2)["max_pool_tokens"],
+        )
+
     def test_staging_disables_graphs_in_both_workers(self):
         plan = launch.build_plan(self.args("--cpu-engram-staging"))
         for worker in plan["workers"]:
