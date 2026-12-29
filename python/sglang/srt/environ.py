@@ -2049,6 +2049,9 @@ class Envs:
     SGLANG_OPT_PREFIX_PROMPT_ENCODE = EnvBool(False)
     # Per tokenizer process; one entry per active conversation (~0.5 MB at 38K tokens).
     SGLANG_PREFIX_PROMPT_ENCODE_CACHE_MB = EnvInt(256)
+    # DeepSeek-V4/V4.1 recipe prompts: memoize each plain span's ids, so a
+    # follow-up turn encodes only its new spans. MB per tokenizer process; 0 = off.
+    SGLANG_OPT_DSV41_SEGMENT_ENCODE_CACHE_MB = EnvInt(0)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

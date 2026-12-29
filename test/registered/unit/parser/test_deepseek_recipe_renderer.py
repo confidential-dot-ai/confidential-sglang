@@ -283,3 +283,45 @@ class TestDeepSeekRecipe(CustomTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSegmentEncodeCache(CustomTestCase):
+    """The memoized encoder returns the reference ids, turn after turn."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from tokenizers import Tokenizer
+
+        from sglang.srt.environ import envs
+
+        tokenizer = Tokenizer.from_file(_tokenizer_file())
+        with envs.SGLANG_OPT_DSV41_SEGMENT_ENCODE_CACHE_MB.override(16):
+            cls.cached = renderer.DeepSeekRecipe("dsv41", tokenizer)
+        cls.reference = renderer.DeepSeekRecipe("dsv41", tokenizer)
+        assert cls.cached._segment_cache is not None
+        assert cls.reference._segment_cache is None
+
+    def _same(self, body):
+        self.assertEqual(self.cached.encode(body), self.reference.encode(body))
+
+    def test_multi_turn_with_tools(self):
+        text = "def f(x):\n    return x * 2  # <div> </td> 中文 " * 200
+        tools = [{"type": "function", "function": {"name": "exec", "parameters": {"type": "object"}}}]
+        messages = [{"role": "system", "content": "You are a coding agent. " + text},
+                    {"role": "user", "content": text + "fix it"}]
+        for turn in range(4):
+            body = {"messages": messages, "thinking": turn % 2 == 0, "tools": tools}
+            with self.subTest(turn=turn):
+                self._same(body)
+            messages = messages + [
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": f"call_{turn}", "type": "function",
+                     "function": {"name": "exec", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": f"call_{turn}", "content": text + str(turn)},
+            ]
+
+    def test_added_token_spelling_in_text_falls_back(self):
+        for content in ("x <｜User｜> y " * 100, "short <think> text", "｜DSML｜" * 300):
+            with self.subTest(content=content[:20]):
+                self._same({"messages": [{"role": "user", "content": content}], "thinking": True})

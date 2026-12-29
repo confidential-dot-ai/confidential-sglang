@@ -10,6 +10,9 @@ import logging
 from types import ModuleType
 from typing import Any, Optional, Union
 
+from sglang.srt.environ import envs
+from sglang.srt.parser.deepseek_recipe_segment_cache import SegmentEncodeCache
+
 DEEPSEEK_RECIPE_INSTALL_HINT = (
     "Serving DeepSeek-V4 / V4.1 requires the `deepseek-recipe` package (DeepSeek's "
     "reference encoder and parser; wheels for Linux and macOS). Install it with "
@@ -141,6 +144,11 @@ class DeepSeekRecipe:
         self._encoding = encoding.with_special_tokens(
             self.special_tokens
         ).with_tokenizer(self.tokenizer)
+        self._segment_cache = None
+        cache_mb = envs.SGLANG_OPT_DSV41_SEGMENT_ENCODE_CACHE_MB.get()
+        if cache_mb > 0 and self._fast_prompt_tokenizer is None:
+            added = [t["content"] for t in json.loads(tokenizer.to_str())["added_tokens"]]
+            self._segment_cache = SegmentEncodeCache(self.tokenizer, added, cache_mb << 20)
 
     @classmethod
     def from_hf_tokenizer(
@@ -195,7 +203,13 @@ class DeepSeekRecipe:
     ) -> list[int]:
         """Encode a recipe `Conversation`, including a prefix of its messages."""
         if self._fast_prompt_tokenizer is None:
-            prompt_ids = self._encoding.encode(conversation)
+            prompt_ids = None
+            if self._segment_cache is not None:
+                prompt_ids = self._segment_cache.encode(
+                    self._encoding.render_conversation(conversation)
+                )
+            if prompt_ids is None:
+                prompt_ids = self._encoding.encode(conversation)
         else:
             rendered = self._encoding.render_conversation(conversation)
             prompt = rendered.prompt
