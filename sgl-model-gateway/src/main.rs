@@ -225,7 +225,7 @@ struct CliArgs {
     #[arg(long, help_heading = "PD Disaggregation")]
     input_ids_model_id: Option<String>,
 
-    /// Encode input_ids with fastokens
+    /// Encode input_ids with fastokens (needs a build with the `input-ids-fast` feature)
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
     input_ids_tokenizer_fast: bool,
 

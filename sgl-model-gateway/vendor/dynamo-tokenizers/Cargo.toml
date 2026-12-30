@@ -41,11 +41,11 @@ repository = "https://github.com/ai-dynamo/frontend-crates.git"
 
 [features]
 # Patched: no `baseten` (basetenkenizer, pcre2) and no Ergo (sentencepiece)
-# backend; their dependencies are removed and their code is cfg-ed out.
+# backend; their dependencies are removed and their code is cfg-ed out. fastokens
+# (pcre2) is not a default feature either; dependents that want it ask for it.
 default = [
     "parallel",
     "hf",
-    "fastokens",
 ]
 fastokens = [
     "dep:fastokens",

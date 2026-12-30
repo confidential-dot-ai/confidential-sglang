@@ -443,7 +443,7 @@ class RouterArgs:
             f"--{prefix}input-ids-tokenizer-fast",
             action="store_true",
             default=RouterArgs.input_ids_tokenizer_fast,
-            help="Encode input_ids with fastokens",
+            help="Encode input_ids with fastokens (needs a router built with the input-ids-fast feature)",
         )
         pd_group.add_argument(
             f"--{prefix}input-ids-l1-cache-mb",

@@ -15,6 +15,9 @@ grpc-server = []
 mcp = ["dep:smg-mcp", "dep:rmcp"]
 # WASM middleware (--enable-wasm). Off by default: it pulls in the wasmtime runtime.
 wasm = ["dep:smg-wasm", "dep:wasmtime"]
+# fastokens for --input-ids-tokenizer-fast. Off by default: it compiles pcre2 (C)
+# into the request path; the default build encodes with Hugging Face tokenizers.
+input-ids-fast = ["sgl-prompt-ids/fast"]
 
 vendored-openssl = ["openssl/vendored"]
 
