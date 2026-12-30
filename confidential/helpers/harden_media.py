@@ -18,13 +18,13 @@ IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 SOURCE_HASHES = {
     "srt/multimodal/media_io.py": "4bb10c28acaa26eafed24ad5118f1fd588747e46b795b8605c8b1863f9ef85b2",
     "srt/utils/video_decoder.py": "93f805f0e34501cfd2f29e1b8a7a2213adb35ca3358794ef84c661df65876519",
-    "srt/multimodal/cache/identity.py": "52f280a541545e3e4faa063d0c2970313fb97f45addab2893a2c6e9ef8ce6d81",
+    "srt/multimodal/cache/identity.py": "8b4dab42a99f4bc0aeab554277029051d62075239734f5755e70bb23c1fcb899",
     "srt/multimodal/processors/mimo_v2.py":
-        "cf15493619e3fa0a0f72e42e6391cc2373b88c1fb0446de1e3b43cdedb8bfd4c",
+        "b95623d44500a7f0050091c2d0a8ce63f20e94b34d91fb6d53b549bd248ad75a",
     "srt/multimodal/processors/mimo_audio.py":
         "a5b82934dd6d1e37aae71c85d533107cdd05bd6a4dd8486bf483bcbc4a86b281",
     "srt/multimodal/processors/moss_vl.py":
-        "b6a1449e2c8ee12d98288b061600d49b3b00a242e93036e7a44ad032de2e6e91",
+        "b9de70277513ed591fa4c610d4d0757aa76c433b6f123f6f7ba6a361e901119f",
     "srt/multimodal/processors/inkling.py":
         "48d6b09e82b8f0162f9fcd765fa2085c9c55b2f631edb10d8bb249602d29c343",
     "srt/multimodal/inkling/image_processing.py":
@@ -41,7 +41,7 @@ SOURCE_HASHES = {
     "srt/multimodal/inkling2/image_processing.py":
         "98840bba1aa282dca28063e4ed206656323fb542ede5bf7f01a4df0c863b0a3b",
     "srt/multimodal/inkling2/processor.py":
-        "82fc470b656addb5baa313bbac970da944b93421067cd5a7ff856dc1d2124a25",
+        "13e1113b4efe234f48373cc00d811642a9444545a8fddaf874747836d931c172",
 }
 
 INLINE_ONLY = "Media URLs and paths are not supported; send media inline as a data: URL or base64"
