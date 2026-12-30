@@ -418,6 +418,7 @@ struct Router {
     input_ids_model_id: Option<String>,
     input_ids_tokenizer_fast: bool,
     input_ids_l1_cache_mb: usize,
+    prefill_busy_keep_affinity: bool,
     reject_video: bool,
     max_inflight_images: i64,
     max_inflight_megapixels: i64,
@@ -660,6 +661,7 @@ impl Router {
                 self.input_ids_tokenizer_fast,
                 self.input_ids_l1_cache_mb,
             )
+            .prefill_busy_keep_affinity(self.prefill_busy_keep_affinity)
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
@@ -762,6 +764,7 @@ impl Router {
         input_ids_model_id = None,
         input_ids_tokenizer_fast = false,
         input_ids_l1_cache_mb = 1024,
+        prefill_busy_keep_affinity = false,
         reject_video = false,
         max_inflight_images = 0,
         max_inflight_megapixels = 0,
@@ -865,6 +868,7 @@ impl Router {
     input_ids_model_id: Option<String>,
     input_ids_tokenizer_fast: bool,
     input_ids_l1_cache_mb: usize,
+        prefill_busy_keep_affinity: bool,
         reject_video: bool,
         max_inflight_images: i64,
         max_inflight_megapixels: i64,
@@ -981,6 +985,7 @@ impl Router {
             input_ids_model_id,
             input_ids_tokenizer_fast,
             input_ids_l1_cache_mb,
+            prefill_busy_keep_affinity,
             reject_video,
             max_inflight_images,
             max_inflight_megapixels,

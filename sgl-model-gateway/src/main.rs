@@ -233,6 +233,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 1024, help_heading = "PD Disaggregation")]
     input_ids_l1_cache_mb: usize,
 
+    /// A prefill's 429 moves a request to another prefill of the pair only when the refusing prefill holds no cache affinity for it (manual policy: the request's routing key is pinned there); a rescued request's key moves to the prefill that ran it
+    #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
+    prefill_busy_keep_affinity: bool,
+
     /// Timeout in seconds for worker startup and registration
     #[arg(long, default_value_t = 1800, help_heading = "PD Disaggregation")]
     worker_startup_timeout_secs: u64,
@@ -1145,6 +1149,7 @@ impl CliArgs {
                 self.input_ids_tokenizer_fast,
                 self.input_ids_l1_cache_mb,
             )
+            .prefill_busy_keep_affinity(self.prefill_busy_keep_affinity)
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())

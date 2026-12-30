@@ -314,6 +314,10 @@ pub(crate) fn init_metrics() {
         "Total retry attempts by worker_type and endpoint"
     );
     describe_counter!(
+        "smg_pd_prefill_refused_total",
+        "PD prefill 429s by outcome (--prefill-busy-keep-affinity): retried, kept_affinity, rescued"
+    );
+    describe_counter!(
         "smg_worker_retries_exhausted_total",
         "Requests that exhausted all retries by worker_type and endpoint"
     );
@@ -1101,6 +1105,13 @@ impl Metrics {
             "endpoint" => endpoint
         )
         .increment(1);
+    }
+
+    /// A prefill's 429 in a PD router under --prefill-busy-keep-affinity:
+    /// retried on another prefill, kept_affinity (returned), rescued (the retry
+    /// succeeded and the key moved).
+    pub fn record_pd_prefill_refused(outcome: &'static str) {
+        counter!("smg_pd_prefill_refused_total", "outcome" => outcome).increment(1);
     }
 
     /// Record retries exhausted

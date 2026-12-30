@@ -58,6 +58,19 @@ values instead of `Client::try_default()`, as confidential-inference's
 Upstream's `sgl-model-gateway/e2e_test/k8s_integration` manifests do not set
 the values, so their discovery tests fail; this fork does not run them.
 
+## A prefill's 429 keeps a conversation on its prefill (`--prefill-busy-keep-affinity`)
+
+The PD router retries a prefill's 429 on another prefill of the pair (see
+above). With the manual policy a conversation's routing key stays pinned to
+the refusing prefill, so the retried turn prefilled cold on the other one and
+the next turn went back to a prefill that never saw it. Under load each refusal
+cost a cold re-prefill, which caused more refusals. With
+`--prefill-busy-keep-affinity` a 429 for a key that already ran on the refusing
+prefill reaches the client, and a rescued request's key moves to the prefill
+that ran it. `smg_pd_prefill_refused_total{outcome}` counts retried,
+kept_affinity and rescued. Off by default. Tests: `policies/manual.rs`,
+`tests/reliability/upstream_cancel_test.rs`.
+
 ## A configured worker is registered however late it starts
 
 A worker named in the router's own configuration (`--prefill`, `--decode`,

@@ -41,6 +41,11 @@ pub struct RouterConfig {
     /// Prefix-tokenization (L1) cache budget in MiB; 0 disables it.
     #[serde(default = "default_input_ids_l1_cache_mb")]
     pub input_ids_l1_cache_mb: usize,
+    /// PD: a prefill's 429 moves a request to another prefill of the pair only
+    /// when the refusing prefill holds no cache affinity for it; a rescued
+    /// request's affinity moves to the prefill that ran it.
+    #[serde(default)]
+    pub prefill_busy_keep_affinity: bool,
     pub api_key: Option<String>,
     /// Refuse chat requests carrying video parts. Set when the deployment has
     /// declared that it does not accept video traffic.
@@ -565,6 +570,7 @@ impl Default for RouterConfig {
             input_ids_model_id: None,
             input_ids_tokenizer_fast: false,
             input_ids_l1_cache_mb: default_input_ids_l1_cache_mb(),
+            prefill_busy_keep_affinity: false,
             api_key: None,
             reject_video: false,
             max_inflight_images: 0,
