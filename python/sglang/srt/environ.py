@@ -472,6 +472,9 @@ class Envs:
     # DeepSeek-V4.1 tool call; a step with none keeps the graphed accept
     # (speculative/dspark_components/grammar_gate.py).
     SGLANG_DSPARK_GRAMMAR_ACTIVE_GATING = EnvBool(False)
+    # DSpark host grammar path: a step whose mask was applied in place to the
+    # verify logits takes the graphed sampling accept instead of the eager one.
+    SGLANG_DSPARK_GRAMMAR_GRAPH_ACCEPT = EnvBool(False)
     # Device arena capacity shared by all live device_fsm grammars, allocated per
     # DSpark worker on the first grammar step: states cost 8 bytes, edges 12,
     # distinct mask rows ceil(vocab / 32) * 4 (~160 MiB at a 129K vocab). Arbitrary.

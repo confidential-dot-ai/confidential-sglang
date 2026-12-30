@@ -304,6 +304,40 @@ class TestGatePlan(CustomTestCase):
         self.assertEqual(banned, [[p, t] for p in range(4, 8) for t in (7, 8)])
 
 
+def test_grammar_steps_route_to_the_graphed_accept_only_as_flagged():
+    from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+        DSparkWorkerV2,
+    )
+
+    worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
+    worker._sampling_accept_graph = object()
+    worker._verify_planner = SimpleNamespace(mode_value="static")
+    info = SimpleNamespace(
+        is_any_greedy=False, is_all_greedy=False, need_top_k_sampling=False,
+        need_top_p_sampling=False, need_min_p_sampling=False,
+        has_custom_logit_processor=False, acc_additive_penalties=None,
+        acc_scaling_penalties=None, penalizer_orchestrator=None, grammar_mask=None,
+        logit_bias=None,
+    )
+
+    def eligible(free=False, masked=False):
+        return worker._sampling_graph_eligible(
+            batch=SimpleNamespace(has_grammar=True),
+            proposal_folded=True,
+            sampling_info=info,
+            simulate_bonus_sampling_info=None,
+            grammar_free_step=free,
+            grammar_masked_step=masked,
+        )
+
+    worker._grammar_graph_accept = False
+    assert not eligible()
+    assert eligible(free=True)
+    assert not eligible(masked=True)
+    worker._grammar_graph_accept = True
+    assert eligible(masked=True)
+
+
 def TestGrammarGateParity_tag():
     return json.dumps(
         {
