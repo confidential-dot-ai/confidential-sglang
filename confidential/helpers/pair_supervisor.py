@@ -647,8 +647,11 @@ class Supervisor:
             if state == "failed":
                 details = rank_failure_details(self.directory / f"{role}-{rank}.json", now, progress_budget)
                 emit("rank_progress_failed", role, rank=rank, **details)
-            elif state == "ready" and role == "decode" and role in self.ready_roles:
-                if self.should_sample_slow_decode((role, rank), info, now) and self.diagnostics is not None:
+            elif state == "ready" and role == "decode":
+                if role not in self.ready_roles:
+                    self.last_step_seq[(role, rank)] = info["step_seq"]
+                    self.last_slow_count[(role, rank)] = info["slow_step_count"]
+                elif self.should_sample_slow_decode((role, rank), info, now) and self.diagnostics is not None:
                     self.diagnostics.request_burst(
                         self.rank_pids, target_roles={"decode"},
                         samples=SLOW_SNAPSHOT_BURST_SAMPLES,
