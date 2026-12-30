@@ -441,6 +441,10 @@ struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Retry Configuration")]
     retry_prefill_busy: bool,
 
+    /// Read each worker's waiting uncached prefill tokens every this many ms (pd-routers' /v1/prefill_load); cache_aware low-match requests go to the least loaded
+    #[arg(long, help_heading = "Routing Policy")]
+    prefill_load_poll_ms: Option<u64>,
+
     // ==================== Circuit Breaker ====================
     /// Number of failures before circuit opens
     #[arg(long, default_value_t = 10, help_heading = "Circuit Breaker")]
@@ -1137,6 +1141,7 @@ impl CliArgs {
             .dp_aware(self.dp_aware)
             .retries(!self.disable_retries)
             .retry_prefill_busy(self.retry_prefill_busy)
+            .maybe_prefill_load_poll_ms(self.prefill_load_poll_ms)
             .circuit_breaker(!self.disable_circuit_breaker)
             .enable_wasm(self.enable_wasm)
             .igw(self.enable_igw)

@@ -1511,6 +1511,9 @@ class SchedulerMetricsReporter:
         )
         self.stats.num_grammar_queue_reqs = len(lists[ListKind.GRAMMAR])
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.stats.num_waiting_uncached_tokens = (
+                self.scheduler.load_inquirer.get_num_waiting_uncached_tokens()
+            )
             self.stats.num_prefill_bootstrap_queue_reqs = QueueCount.from_reqs(
                 lists[ListKind.PD_BOOTSTRAP], priority_enabled
             )

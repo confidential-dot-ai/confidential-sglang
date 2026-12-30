@@ -483,7 +483,8 @@ impl AppContextBuilder {
                 .clone(),
             client.clone(),
             config.worker_startup_check_interval_secs,
-        )));
+        )
+        .with_prefill_poll(config.prefill_load_poll_ms)));
         self
     }
 

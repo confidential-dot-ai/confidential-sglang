@@ -309,6 +309,14 @@ pub(crate) fn init_metrics() {
         "smg_worker_retries_exhausted_total",
         "Requests that exhausted all retries by worker_type and endpoint"
     );
+    describe_gauge!(
+        "smg_router_prefill_waiting_uncached_tokens",
+        "Uncached prompt tokens waiting in a worker's prefills (--prefill-load-poll-ms)"
+    );
+    describe_counter!(
+        "smg_router_low_match_picks_total",
+        "cache_aware low-match picks by signal: prefill_tokens (--prefill-load-poll-ms) or requests"
+    );
     describe_counter!(
         "smg_router_prefill_busy_retries_total",
         "pd-router prefill-admission 429s by outcome (--retry-prefill-busy): retried, \
@@ -1088,6 +1096,18 @@ impl Metrics {
             "endpoint" => endpoint
         )
         .increment(1);
+    }
+
+    pub fn set_prefill_waiting_uncached_tokens(worker: &str, tokens: isize) {
+        gauge!(
+            "smg_router_prefill_waiting_uncached_tokens",
+            "worker" => worker.to_string()
+        )
+        .set(tokens as f64);
+    }
+
+    pub fn record_low_match_pick(signal: &'static str) {
+        counter!("smg_router_low_match_picks_total", "signal" => signal).increment(1);
     }
 
     /// Record what happened to a pd-router's prefill-admission 429.

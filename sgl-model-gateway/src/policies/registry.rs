@@ -254,6 +254,24 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
+    /// Every policy instance (default, prefill, decode, per model), each once.
+    pub fn get_all_policies(&self) -> Vec<Arc<dyn LoadBalancingPolicy>> {
+        let mut all: Vec<Arc<dyn LoadBalancingPolicy>> = vec![Arc::clone(&self.default_policy)];
+        let candidates = self
+            .prefill_policy
+            .get()
+            .into_iter()
+            .chain(self.decode_policy.get())
+            .cloned()
+            .chain(self.model_policies.iter().map(|entry| Arc::clone(entry.value())));
+        for policy in candidates {
+            if !all.iter().any(|p| Arc::ptr_eq(p, &policy)) {
+                all.push(policy);
+            }
+        }
+        all
+    }
+
     /// Get all PowerOfTwo policies that need load updates (lock-free)
     pub fn get_all_power_of_two_policies(&self) -> Vec<Arc<dyn LoadBalancingPolicy>> {
         let mut power_of_two_policies = Vec::new();

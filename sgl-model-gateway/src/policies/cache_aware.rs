@@ -72,7 +72,10 @@ use super::{
     get_healthy_worker_indices, normalize_model_key, tree::Tree, utils::PeriodicTask,
     CacheAwareConfig, LoadBalancingPolicy, SelectWorkerInfo,
 };
-use crate::core::{Worker, WorkerType, UNKNOWN_MODEL_ID};
+use crate::{
+    core::{Worker, WorkerType, UNKNOWN_MODEL_ID},
+    observability::metrics::Metrics,
+};
 
 /// Tag used to isolate prefill/decode/regular worker pools in the cache_aware tree key.
 ///
@@ -114,6 +117,76 @@ pub struct CacheAwarePolicy {
     trees: Arc<DashMap<String, Arc<Tree>>>,
     mesh_sync: OptionalMeshSyncManager,
     _eviction_task: Option<PeriodicTask>,
+    prefill_loads: std::sync::Mutex<PrefillLoads>,
+}
+
+/// Uncached prompt tokens waiting in each worker's prefills, polled from the
+/// pd-routers (`--prefill-load-poll-ms`), plus what this router sent since the
+/// last poll: a burst of new prompts would otherwise all see the same stale
+/// minimum and land on one pair.
+#[derive(Debug, Default)]
+struct PrefillLoads {
+    polled: std::collections::HashMap<String, isize>,
+    polled_at: Option<std::time::Instant>,
+    sent: std::collections::HashMap<String, Vec<(std::time::Instant, isize)>>,
+}
+
+/// Polled loads older than this are not used (the poller stopped answering).
+const PREFILL_LOAD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Characters per token for the uncached-work estimate of a routed request.
+const CHARS_PER_TOKEN: f32 = 4.0;
+
+impl PrefillLoads {
+    fn update(&mut self, loads: &std::collections::HashMap<String, isize>) {
+        let now = std::time::Instant::now();
+        self.polled = loads.clone();
+        self.polled_at = Some(now);
+        // A dispatch before this poll is in its result (or done); keep only later ones.
+        self.sent.retain(|_, sent| {
+            sent.retain(|(at, _)| *at > now);
+            !sent.is_empty()
+        });
+    }
+
+    /// The healthy candidate with the least waiting plus just-sent uncached
+    /// tokens (random among ties), recording `estimate` against it; None when
+    /// the poll is stale or misses a candidate.
+    fn pick(
+        &mut self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[usize],
+        estimate: isize,
+    ) -> Option<usize> {
+        let fresh = self
+            .polled_at
+            .is_some_and(|at| at.elapsed() <= PREFILL_LOAD_MAX_AGE);
+        if !fresh {
+            return None;
+        }
+        let loads: Vec<(usize, isize)> = candidates
+            .iter()
+            .map(|&idx| {
+                let url = workers[idx].url();
+                let polled = *self.polled.get(url)?;
+                let sent: isize = self
+                    .sent
+                    .get(url)
+                    .map_or(0, |sent| sent.iter().map(|(_, n)| n).sum());
+                Some((idx, polled + sent))
+            })
+            .collect::<Option<_>>()?;
+        let min = loads.iter().map(|&(_, load)| load).min()?;
+        let idx = loads
+            .iter()
+            .filter(|&&(_, load)| load == min)
+            .map(|&(idx, _)| idx)
+            .choose(&mut rand::rng())?;
+        self.sent
+            .entry(workers[idx].url().to_string())
+            .or_default()
+            .push((std::time::Instant::now(), estimate.max(0)));
+        Some(idx)
+    }
 }
 
 impl CacheAwarePolicy {
@@ -154,6 +227,7 @@ impl CacheAwarePolicy {
             trees,
             mesh_sync: None,
             _eviction_task: eviction_task,
+            prefill_loads: Default::default(),
         }
     }
 
@@ -448,11 +522,24 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                     .iter()
                     .position(|w| w.url() == tenant_url)
                     .filter(|&idx| workers[idx].is_healthy())
+            } else if let Some(idx) = {
+                // Low cache match with polled prefill loads: the pair with the least
+                // uncached prompt work waiting, counting what this router just sent.
+                let uncached = result.input_char_count as f32 * (1.0 - match_rate);
+                self.prefill_loads.lock().unwrap().pick(
+                    workers,
+                    &healthy_indices,
+                    (uncached / CHARS_PER_TOKEN) as isize,
+                )
+            } {
+                Metrics::record_low_match_pick("prefill_tokens");
+                Some(idx)
             } else {
                 // Low cache match: use worker with minimum load. Tie break randomly.
                 // Snapshot load() (live atomic count of load). Without snapshot
                 // there could be no workers found matching min_load because of
                 // load update.
+                Metrics::record_low_match_pick("requests");
                 let loads: Vec<(usize, usize)> = healthy_indices
                     .iter()
                     .map(|&idx| (idx, workers[idx].load()))
@@ -541,6 +628,10 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         "cache_aware"
     }
 
+    fn update_prefill_loads(&self, loads: &std::collections::HashMap<String, isize>) {
+        self.prefill_loads.lock().unwrap().update(loads);
+    }
+
     fn needs_request_text(&self) -> bool {
         true // Cache-aware policy needs request text for cache affinity
     }
@@ -560,6 +651,82 @@ impl Default for CacheAwarePolicy {
 mod tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, WorkerType};
+
+
+    fn three_workers() -> Vec<Arc<dyn Worker>> {
+        ["http://a:1", "http://b:1", "http://c:1"]
+            .iter()
+            .map(|url| {
+                Arc::new(BasicWorkerBuilder::new(*url).worker_type(WorkerType::Regular).build())
+                    as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    fn untested_policy() -> CacheAwarePolicy {
+        CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        })
+    }
+
+    async fn pick(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>], text: &str) -> usize {
+        policy
+            .select_worker(
+                workers,
+                &SelectWorkerInfo {
+                    request_text: Some(text),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn low_match_requests_go_to_the_least_prefill_work_counting_what_was_sent() {
+        let policy = untested_policy();
+        let workers = three_workers();
+        policy.init_workers(&workers);
+        policy.update_prefill_loads(&std::collections::HashMap::from([
+            ("http://a:1".to_string(), 500_000),
+            ("http://b:1".to_string(), 0),
+            ("http://c:1".to_string(), 120_000),
+        ]));
+        // 400K characters, no match: ~100K tokens go to b, then b counts them.
+        let big = "x".repeat(400_000);
+        assert_eq!(pick(&policy, &workers, &big).await, 1);
+        let other = "y".repeat(400_000);
+        assert_eq!(pick(&policy, &workers, &other).await, 1);
+        // b now holds ~200K sent tokens, c 120K: the next new prompt goes to c.
+        let third = "z".repeat(4_000);
+        assert_eq!(pick(&policy, &workers, &third).await, 2);
+        // A fresh poll replaces what was sent before it.
+        policy.update_prefill_loads(&std::collections::HashMap::from([
+            ("http://a:1".to_string(), 0),
+            ("http://b:1".to_string(), 300_000),
+            ("http://c:1".to_string(), 300_000),
+        ]));
+        assert_eq!(pick(&policy, &workers, "w").await, 0);
+    }
+
+    #[tokio::test]
+    async fn without_a_complete_fresh_poll_low_match_keeps_request_counts() {
+        let workers = three_workers();
+        let mut loads = PrefillLoads::default();
+        // Never polled.
+        assert_eq!(loads.pick(&workers, &[0, 1, 2], 10), None);
+        // A poll that misses a candidate.
+        loads.update(&std::collections::HashMap::from([
+            ("http://a:1".to_string(), 0),
+            ("http://b:1".to_string(), 0),
+        ]));
+        assert_eq!(loads.pick(&workers, &[0, 1, 2], 10), None);
+        assert!(loads.pick(&workers, &[0, 1], 10).is_some());
+        // A stale poll.
+        loads.polled_at = Some(std::time::Instant::now() - PREFILL_LOAD_MAX_AGE * 2);
+        assert_eq!(loads.pick(&workers, &[0, 1], 10), None);
+    }
 
     #[tokio::test]
     async fn test_cache_aware_with_balanced_load() {

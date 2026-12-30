@@ -399,6 +399,7 @@ struct Router {
     retry_jitter_factor: f32,
     disable_retries: bool,
     retry_prefill_busy: bool,
+    prefill_load_poll_ms: Option<u64>,
     cb_failure_threshold: u32,
     cb_success_threshold: u32,
     cb_timeout_duration_secs: u64,
@@ -663,6 +664,7 @@ impl Router {
             .dp_aware(self.dp_aware)
             .retries(!self.disable_retries)
             .retry_prefill_busy(self.retry_prefill_busy)
+            .maybe_prefill_load_poll_ms(self.prefill_load_poll_ms)
             .circuit_breaker(!self.disable_circuit_breaker)
             .igw(self.enable_igw)
             .pool_idle_timeout_secs(self.pool_idle_timeout_secs)
@@ -735,6 +737,7 @@ impl Router {
         retry_jitter_factor = 0.2,
         disable_retries = false,
         retry_prefill_busy = false,
+        prefill_load_poll_ms = None,
         cb_failure_threshold = 10,
         cb_success_threshold = 3,
         cb_timeout_duration_secs = 60,
@@ -835,6 +838,7 @@ impl Router {
         retry_jitter_factor: f32,
         disable_retries: bool,
         retry_prefill_busy: bool,
+        prefill_load_poll_ms: Option<u64>,
         cb_failure_threshold: u32,
         cb_success_threshold: u32,
         cb_timeout_duration_secs: u64,
@@ -948,6 +952,7 @@ impl Router {
             retry_jitter_factor,
             disable_retries,
             retry_prefill_busy,
+            prefill_load_poll_ms,
             cb_failure_threshold,
             cb_success_threshold,
             cb_timeout_duration_secs,

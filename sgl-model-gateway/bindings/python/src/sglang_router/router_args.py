@@ -124,6 +124,7 @@ class RouterArgs:
     retry_jitter_factor: float = 0.2
     disable_retries: bool = False
     retry_prefill_busy: bool = False
+    prefill_load_poll_ms: Optional[int] = None
     # Health check configuration
     health_failure_threshold: int = 3
     health_success_threshold: int = 2
@@ -682,6 +683,14 @@ class RouterArgs:
             action="store_true",
             help="Retry a pd-router's prefill-admission 429 (prefill_busy) once on a "
             "pd-router this request has not tried",
+        )
+        retry_group.add_argument(
+            f"--{prefix}prefill-load-poll-ms",
+            type=int,
+            default=RouterArgs.prefill_load_poll_ms,
+            help="Read each worker's waiting uncached prefill tokens (a pd-router's "
+            "/v1/prefill_load) every this many ms; cache_aware's low-match requests then "
+            "go to the worker with the least",
         )
 
         # Circuit breaker configuration

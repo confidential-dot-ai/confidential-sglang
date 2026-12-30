@@ -776,6 +776,17 @@ async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Respo
         .into_response()
 }
 
+async fn get_prefill_load(State(state): State<Arc<AppState>>, _req: Request) -> Response {
+    Json(
+        WorkerManager::get_prefill_waiting_tokens(
+            &state.context.worker_registry,
+            &state.context.client,
+        )
+        .await,
+    )
+    .into_response()
+}
+
 async fn get_loads(State(state): State<Arc<AppState>>, _req: Request) -> Response {
     WorkerManager::get_all_worker_loads(&state.context.worker_registry, &state.context.client)
         .await
@@ -1035,6 +1046,7 @@ pub fn build_app(
         .route("/flush_cache", post(flush_cache))
         .route("/admission", get(get_admission).post(set_admission))
         .route("/v1/loads", get(get_loads))
+        .route("/v1/prefill_load", get(get_prefill_load))
         // TODO: Remove `/get_loads` alias after one release-cycle deprecation window.
         .route("/get_loads", get(get_loads))
         .route("/parse/function_call", post(parse_function_call))

@@ -77,6 +77,12 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that don't use load information
     }
 
+    /// Update the uncached prompt tokens each worker's prefills have waiting
+    /// (`--prefill-load-poll-ms`; a pd-router's `/v1/prefill_load`).
+    fn update_prefill_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+        // Default: no-op for policies that do not route by prefill work
+    }
+
     /// Set mesh sync manager
     fn set_mesh_sync(&mut self, _mesh_sync: OptionalMeshSyncManager) {
         // Default: no-op for policies that don't use mesh sync

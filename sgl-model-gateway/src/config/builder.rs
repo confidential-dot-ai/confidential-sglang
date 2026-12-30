@@ -301,6 +301,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn maybe_prefill_load_poll_ms(mut self, poll_ms: Option<u64>) -> Self {
+        self.config.prefill_load_poll_ms = poll_ms;
+        self
+    }
+
     // ==================== Circuit Breaker ====================
 
     pub fn circuit_breaker_config(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {

@@ -90,6 +90,10 @@ pub struct RouterConfig {
     /// pd-router the request has not tried.
     #[serde(default)]
     pub retry_prefill_busy: bool,
+    /// Read each worker's prefill work every this many ms (a pd-router's
+    /// /v1/prefill_load); cache_aware's low-match picks then go by it.
+    #[serde(default)]
+    pub prefill_load_poll_ms: Option<u64>,
     /// When true, overrides circuit_breaker.failure_threshold to u32::MAX
     #[serde(default)]
     pub disable_circuit_breaker: bool,
@@ -577,6 +581,7 @@ impl Default for RouterConfig {
             circuit_breaker: CircuitBreakerConfig::default(),
             disable_retries: false,
             retry_prefill_busy: false,
+            prefill_load_poll_ms: None,
             disable_circuit_breaker: false,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
