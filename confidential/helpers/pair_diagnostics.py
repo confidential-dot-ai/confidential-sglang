@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import stat
@@ -235,6 +236,16 @@ class StackSnapshots:
         except Exception:
             pass  # A log sink failure must not produce a raw traceback.
 
+    @staticmethod
+    def _send_nonblocking(connection, payload):
+        """Send without waiting on CPython's socket timeout if the send buffer is full."""
+        try:
+            _, writable, _ = select.select([], [connection], [], 0)
+            if writable:
+                connection.send(payload, socket.MSG_DONTWAIT)
+        except (OSError, ValueError):
+            pass
+
     def request(self, known_pids):
         with self.lock:
             if self.requested:
@@ -254,9 +265,9 @@ class StackSnapshots:
                 continue
             try:
                 os.kill(peer[0], signal.SIGUSR2)
-                peer[1].send(b"N", socket.MSG_DONTWAIT)
             except OSError:
                 pass
+            self._send_nonblocking(peer[1], b"N")
         threading.Thread(target=self._finish, args=(gen, sorted(self.ranks), True, SNAPSHOT_SECONDS), daemon=True).start()
 
     def _start_sample_capture(self, known_pids, ranks, *, require_peer=False):
@@ -266,9 +277,8 @@ class StackSnapshots:
             if self.requested or self.sample_active:
                 return None
             sample_peers = dict(self.sample_peers)
-            fatal_peers = dict(self.peers)
             matched = [
-                (key, sample_peers[key], fatal_peers.get(key)) for key in ranks
+                (key, sample_peers[key]) for key in ranks
                 if key in sample_peers and known_pids.get(key) == sample_peers[key][0]
             ]
             if require_peer and not matched:
@@ -276,16 +286,12 @@ class StackSnapshots:
             self.sample_active = True
             self.sample_generation += 1
             gen = ("sample", self.sample_generation)
-        for _, sample_peer, fatal_peer in matched:
+        for _, sample_peer in matched:
             try:
                 os.kill(sample_peer[0], SAMPLE_SIGNAL)
             except OSError:
                 pass
-            if fatal_peer is not None and fatal_peer[0] == sample_peer[0]:
-                try:
-                    fatal_peer[1].send(b"S", socket.MSG_DONTWAIT)
-                except OSError:
-                    pass
+            self._send_nonblocking(sample_peer[1], b"S")
         return gen
 
     def request_sample(self, known_pids, *, target_roles=None, cooldown_seconds=300.0, now=None, require_peer=False):
@@ -305,9 +311,8 @@ class StackSnapshots:
             if self.requested or self.sample_active or self.burst_active or current - self.last_sample < cooldown_seconds:
                 return False
             sample_peers = dict(self.sample_peers)
-            fatal_peers = dict(self.peers)
             matched = [
-                (key, sample_peers[key], fatal_peers.get(key)) for key in ranks
+                (key, sample_peers[key]) for key in ranks
                 if key in sample_peers and known_pids.get(key) == sample_peers[key][0]
             ]
             if require_peer and not matched:
@@ -316,16 +321,12 @@ class StackSnapshots:
             self.last_sample = current
             self.sample_generation += 1
             gen = ("sample", self.sample_generation)
-        for _, sample_peer, fatal_peer in matched:
+        for _, sample_peer in matched:
             try:
                 os.kill(sample_peer[0], SAMPLE_SIGNAL)
             except OSError:
                 pass
-            if fatal_peer is not None and fatal_peer[0] == sample_peer[0]:
-                try:
-                    fatal_peer[1].send(b"S", socket.MSG_DONTWAIT)
-                except OSError:
-                    pass
+            self._send_nonblocking(sample_peer[1], b"S")
         threading.Thread(target=self._finish, args=(gen, ranks, False), daemon=True).start()
         return True
 

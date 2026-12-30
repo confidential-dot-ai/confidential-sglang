@@ -52,47 +52,53 @@ def _scheduler_snapshot(directory, role, rank):
     _send_diagnostic(directory, record)
 
 
-def _diagnostic_requests(stream, directory, role, rank):
+def _diagnostic_requests(streams, directory, role, rank):
     import select
 
-    while True:
+    active = [s for s in streams if s is not None]
+    while active:
         try:
-            readable, _, _ = select.select([stream], [], [], 1)
+            readable, _, _ = select.select(active, [], [], 1)
             if not readable:
                 continue
-            command = stream.recv(1)
-            if not command:
-                return
         except (OSError, ValueError):
             return
-        if command not in (b"N", b"S"):
-            continue
-        try:
-            _scheduler_snapshot(directory, role, rank)
-        except Exception:
-            _send_diagnostic(directory, {"event": "scheduler_snapshot_unavailable", "role": role,
-                                         "rank": rank, "code": 2})
-        if command == b"S":
-            continue
-        try:
-            import torch
-            from sglang.srt.utils.pair_nccl_diagnostics import project_trace
+        for sock in readable:
+            try:
+                command = sock.recv(1)
+            except (OSError, ValueError):
+                command = b""
+            if not command:
+                active.remove(sock)
+                continue
+            if command not in (b"N", b"S"):
+                continue
+            try:
+                _scheduler_snapshot(directory, role, rank)
+            except Exception:
+                _send_diagnostic(directory, {"event": "scheduler_snapshot_unavailable", "role": role,
+                                             "rank": rank, "code": 2})
+            if command == b"S":
+                continue
+            try:
+                import torch
+                from sglang.srt.utils.pair_nccl_diagnostics import project_trace
 
-            raw = torch._C._distributed_c10d._dump_nccl_trace_json(True, False)
-            records, rejected = project_trace(raw)
-            del raw
-            sent = 0
-            for record in reversed(records):
-                # Preserve the newest operation first if a damaged receiver
-                # cannot accept the complete bounded snapshot.
-                sent += bool(_send_diagnostic(directory, {"event": "nccl_collective", "role": role,
-                                                          "rank": rank, **record}))
-            _send_diagnostic(directory, {"event": "nccl_snapshot", "role": role,
-                                         "rank": rank, "count": sent,
-                                         "rejected": rejected + len(records) - sent})
-        except Exception:
-            _send_diagnostic(directory, {"event": "nccl_snapshot_unavailable", "role": role,
-                                         "rank": rank, "code": 2})
+                raw = torch._C._distributed_c10d._dump_nccl_trace_json(True, False)
+                records, rejected = project_trace(raw)
+                del raw
+                sent = 0
+                for record in reversed(records):
+                    # Preserve the newest operation first if a damaged receiver
+                    # cannot accept the complete bounded snapshot.
+                    sent += bool(_send_diagnostic(directory, {"event": "nccl_collective", "role": role,
+                                                              "rank": rank, **record}))
+                _send_diagnostic(directory, {"event": "nccl_snapshot", "role": role,
+                                             "rank": rank, "count": sent,
+                                             "rejected": rejected + len(records) - sent})
+            except Exception:
+                _send_diagnostic(directory, {"event": "nccl_snapshot_unavailable", "role": role,
+                                             "rank": rank, "code": 2})
 
 
 def _send_diagnostic(directory, record):
@@ -324,17 +330,15 @@ def initialize(rank):
             stream.sendall(b"ready\n")
             stream.setblocking(False)
             _stack_stream = stream
-            import threading
-            threading.Thread(target=_diagnostic_requests,
-                             args=(stream, directory, role, rank), daemon=True).start()
         except (OSError, RuntimeError, ValueError):
             if registered:
                 faulthandler.unregister(signal.SIGUSR2)
             if stream is not None:
                 stream.close()
+                stream = None
             error_event("diagnostic_failed", rank=rank)
-        # Dedicated non-fatal sample channel so delayed sample bytes can never
-        # share a kernel buffer with or contaminate a fatal SIGUSR2 capture.
+        # Dedicated non-fatal sample channel so delayed sample bytes and sample
+        # commands can never share a kernel buffer with fatal SIGUSR2 captures.
         sample_stream = None
         sample_registered = False
         sample_signal = getattr(signal, "SIGRTMIN", None) if "signal" in locals() else None
@@ -357,6 +361,11 @@ def initialize(rank):
                     faulthandler.unregister(sample_signal)
                 if sample_stream is not None:
                     sample_stream.close()
+                    sample_stream = None
+        if stream is not None or sample_stream is not None:
+            import threading
+            threading.Thread(target=_diagnostic_requests,
+                             args=([stream, sample_stream], directory, role, rank), daemon=True).start()
 
 
 def scheduler_ready(scheduler):
