@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import List, Optional, Sequence
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 DSML_TOKEN = "｜DSML｜"
 # A batch row that skips the host DFS (generate_token_bitmask reads `.grammar`).
 NO_GRAMMAR_ROW = SimpleNamespace(grammar=None)
+LOG_INTERVAL_S = 60.0
 THINK_TAGS = ("<think>", "</think>")
 
 
@@ -81,6 +83,10 @@ class ToolGrammarGate:
         self._ban_dev = {}
         self.num_free_steps = 0
         self.num_mask_steps = 0
+        # Since the last log: steps, grammar rows and active (host-DFS) rows.
+        self._window = [0, 0, 0]
+        self._window_t = time.monotonic()
+        self._free_in_window = 0
 
     @classmethod
     def from_tokenizer(cls, tokenizer) -> Optional["ToolGrammarGate"]:
@@ -147,9 +153,43 @@ class ToolGrammarGate:
             self.num_mask_steps += 1
         else:
             self.num_free_steps += 1
+            self._free_in_window += 1
             if self.num_free_steps == 1:
                 logger.info("DSpark grammar gating: a step without a host mask (first).")
+        self._note(grammar_rows=sum(req.grammar is not None for req in reqs), active=len(active))
         return GatePlan(active=active, banned=banned)
+
+    def _note(self, *, grammar_rows: int, active: int) -> None:
+        """Log, about once a minute, the share of steps without a host mask and the
+        mean grammar and active rows per step."""
+        window = self._window
+        window[0] += 1
+        window[1] += grammar_rows
+        window[2] += active
+        now = time.monotonic()
+        if now - self._window_t < LOG_INTERVAL_S:
+            return
+        steps, rows, active_rows = window
+        logger.info(
+            "DSpark grammar gating: %d steps, %.1f%% without a host mask, "
+            "%.2f grammar rows and %.2f host-DFS rows per step (total %d free / %d masked)",
+            steps,
+            100.0 * self._free_in_window / steps,
+            rows / steps,
+            active_rows / steps,
+            self.num_free_steps,
+            self.num_mask_steps,
+        )
+        self._window = [0, 0, 0]
+        self._free_in_window = 0
+        self._window_t = now
+
+    @staticmethod
+    def mask_rows(reqs, plan: GatePlan):
+        """`reqs` with every row outside `plan.active` replaced by a grammar-less
+        row, so generate_token_bitmask runs the DFS for the active rows only."""
+        active = set(plan.active)
+        return [req if row in active else NO_GRAMMAR_ROW for row, req in enumerate(reqs)]
 
     def ban_on_device(self, logits: torch.Tensor, rows: List[int], chain_len: int):
         """Set the reasoning tags' logits to -inf at every chain position of `rows`."""

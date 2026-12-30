@@ -44,10 +44,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_sampler_capture_hook,
 )
 from sglang.srt.constrained.base_grammar_backend import GrammarMask
-from sglang.srt.speculative.dspark_components.grammar_gate import (
-    NO_GRAMMAR_ROW,
-    ToolGrammarGate,
-)
+from sglang.srt.speculative.dspark_components.grammar_gate import ToolGrammarGate
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
@@ -1531,10 +1528,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if not plan.needs_mask:
             self._grammar_gate.ban_on_device(logits, plan.banned, chain_len)
             return True
-        active = set(plan.active)
-        reqs = [
-            req if row in active else NO_GRAMMAR_ROW for row, req in enumerate(batch.reqs)
-        ]
+        reqs = self._grammar_gate.mask_rows(batch.reqs, plan)
         # build_grammar_vocab_mask's steps, with the bans written into the host mask.
         vocab_mask, grammar = generate_token_bitmask(
             reqs, *tree.resolve(), sampling_info.vocab_size
