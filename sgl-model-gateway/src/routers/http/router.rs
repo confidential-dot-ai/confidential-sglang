@@ -198,6 +198,7 @@ impl Router {
                     tokens: None, // HTTP doesn't have tokens, use gRPC for PrefixHash
                     headers,
                     hash_ring,
+                    excluded,
                 },
             )
             .await?;
@@ -215,14 +216,13 @@ impl Router {
 
     /// Whether a selection for this model could still land on an available
     /// worker outside `excluded`.
-    fn has_untried_worker(
+    fn model_workers(
         &self,
         model_id: Option<&str>,
         backends: Option<&[String]>,
-        excluded: &[String],
-    ) -> bool {
+    ) -> Vec<Arc<dyn Worker>> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
-        let workers = match backends {
+        match backends {
             Some(backends) => self.worker_registry.workers_for_backends(backends),
             None => self.worker_registry.get_workers_filtered(
                 effective_model_id,
@@ -231,10 +231,40 @@ impl Router {
                 None,
                 false,
             ),
-        };
-        workers
+        }
+    }
+
+    fn has_untried_worker(
+        &self,
+        model_id: Option<&str>,
+        backends: Option<&[String]>,
+        excluded: &[String],
+    ) -> bool {
+        self.model_workers(model_id, backends)
             .iter()
             .any(|w| w.is_available() && !excluded.iter().any(|url| url == w.url()))
+    }
+
+    /// Whether this request has no worker with enough of it cached to keep it
+    /// there (asked before the first attempt, which records it in the tree).
+    /// Only such requests are retried elsewhere: moving a continuing conversation
+    /// re-prefills it cold on the other worker.
+    fn is_low_cache_match(
+        &self,
+        model_id: Option<&str>,
+        backends: Option<&[String]>,
+        text: &str,
+    ) -> bool {
+        let policy = match model_id {
+            Some(model) => self.policy_registry.get_policy_or_default(model),
+            None => self.policy_registry.get_default_policy(),
+        };
+        let workers: Vec<_> = self
+            .model_workers(model_id, backends)
+            .into_iter()
+            .filter(|w| w.is_available())
+            .collect();
+        policy.is_low_cache_match(&workers, text).unwrap_or(true)
     }
 
     /// Whether `res` is a pd-router's prefill-admission refusal that may be
@@ -247,6 +277,7 @@ impl Router {
         attempt: u32,
         model_id: Option<&str>,
         backends: Option<&[String]>,
+        low_match: bool,
         excluded: &std::sync::Mutex<Vec<String>>,
         retried: &std::sync::atomic::AtomicBool,
     ) -> bool {
@@ -257,7 +288,9 @@ impl Router {
         {
             return false;
         }
-        let outcome = if retried.load(Ordering::Relaxed) {
+        let outcome = if !low_match {
+            "kept_affinity"
+        } else if retried.load(Ordering::Relaxed) {
             "refused_again"
         } else if attempt + 1 >= self.retry_config.max_retries.max(1) {
             "no_retry_budget"
@@ -296,6 +329,8 @@ impl Router {
         // pd-routers that refused this request at prefill admission.
         let excluded = std::sync::Mutex::new(Vec::<String>::new());
         let busy_retried = std::sync::atomic::AtomicBool::new(false);
+        let low_match = self.retry_prefill_busy
+            && self.is_low_cache_match(model_id, backends.as_deref(), &text);
 
         // Record request start (Layer 2)
         Metrics::record_router_request(
@@ -343,6 +378,7 @@ impl Router {
                         attempt,
                         model_id,
                         backends.as_deref(),
+                        low_match,
                         &excluded,
                         &busy_retried,
                     )

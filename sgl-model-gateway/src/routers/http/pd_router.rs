@@ -1537,6 +1537,7 @@ impl PDRouter {
                     tokens: None, // HTTP doesn't have tokens, use gRPC for PrefixHash
                     headers,
                     hash_ring,
+                    excluded: &[],
                 },
             )
             .await

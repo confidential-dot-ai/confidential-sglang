@@ -77,6 +77,13 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that don't use load information
     }
 
+    /// Whether `text` has no worker with enough of it cached to be worth
+    /// keeping there (cache_aware: match rate at most --cache-threshold).
+    /// None when the policy has no notion of cache affinity.
+    fn is_low_cache_match(&self, _workers: &[Arc<dyn Worker>], _text: &str) -> Option<bool> {
+        None
+    }
+
     /// Update the uncached prompt tokens each worker's prefills have waiting
     /// (`--prefill-load-poll-ms`; a pd-router's `/v1/prefill_load`).
     fn update_prefill_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
@@ -177,6 +184,9 @@ pub struct SelectWorkerInfo<'a> {
     /// Pre-computed hash ring for O(log n) consistent hashing
     /// Built and cached by WorkerRegistry, passed through to avoid per-request rebuilds
     pub hash_ring: Option<Arc<HashRing>>,
+    /// Workers this request already tried and must not get again (a retry).
+    /// Their cache affinity is kept: the policy routes around them.
+    pub excluded: &'a [String],
 }
 
 #[cfg(test)]

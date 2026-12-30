@@ -514,8 +514,13 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 result.matched_char_count as f32 / result.input_char_count as f32
             };
 
+            // The cached worker refused this request (a retry): route it like a new
+            // prompt among the rest, without dropping that worker's affinity.
+            let tenant_excluded = info.excluded.iter().any(|url| **url == *result.tenant);
+            let cache_hit = match_rate > self.config.cache_threshold && !tenant_excluded;
+
             // Select worker without String allocation
-            let selected_idx = if match_rate > self.config.cache_threshold {
+            let selected_idx = if cache_hit {
                 // Cache hit path: find worker by URL (compare &str directly, no allocation)
                 let tenant_url: &str = &result.tenant;
                 workers
@@ -525,7 +530,8 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             } else if let Some(idx) = {
                 // Low cache match with polled prefill loads: the pair with the least
                 // uncached prompt work waiting, counting what this router just sent.
-                let uncached = result.input_char_count as f32 * (1.0 - match_rate);
+                let cached = if tenant_excluded { 0.0 } else { match_rate };
+                let uncached = result.input_char_count as f32 * (1.0 - cached);
                 self.prefill_loads.lock().unwrap().pick(
                     workers,
                     &healthy_indices,
@@ -556,6 +562,9 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             if let Some(idx) = selected_idx {
                 // Update the tree with this request (use worker URL directly, no allocation)
                 tree.insert(text, workers[idx].url());
+                if tenant_excluded {
+                    tree.prefer_tenant(text, workers[idx].url());
+                }
 
                 // Sync insert operation to mesh if enabled (no-op if mesh is not enabled)
                 if let Some(ref mesh_sync) = self.mesh_sync {
@@ -577,7 +586,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             }
 
             // Selected worker no longer exists or unhealthy, remove stale tenant from tree
-            if match_rate > self.config.cache_threshold {
+            if cache_hit {
                 let tenant_url: &str = &result.tenant;
                 tree.remove_tenant(tenant_url);
                 debug!("Removed stale worker {} from cache tree", tenant_url);
@@ -626,6 +635,17 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn name(&self) -> &'static str {
         "cache_aware"
+    }
+
+    fn is_low_cache_match(&self, workers: &[Arc<dyn Worker>], text: &str) -> Option<bool> {
+        let tree_key = tree_key_for_worker(workers.first()?.as_ref());
+        let tree = self.trees.get(&tree_key).map(|entry| entry.value().clone())?;
+        let result = tree.prefix_match_with_counts(text);
+        if result.input_char_count == 0 {
+            return Some(true);
+        }
+        let match_rate = result.matched_char_count as f32 / result.input_char_count as f32;
+        Some(match_rate <= self.config.cache_threshold)
     }
 
     fn update_prefill_loads(&self, loads: &std::collections::HashMap<String, isize>) {
@@ -708,6 +728,43 @@ mod tests {
             ("http://c:1".to_string(), 300_000),
         ]));
         assert_eq!(pick(&policy, &workers, "w").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_retry_routes_around_the_refusing_worker_without_dropping_its_cache() {
+        let policy = untested_policy();
+        let workers = three_workers();
+        policy.init_workers(&workers);
+        let first = "conversation one ".repeat(50);
+        let other = "conversation two ".repeat(50);
+        let x = pick(&policy, &workers, &first).await;
+        // Pin the second conversation to the same worker.
+        let tree = policy.trees.get(&tree_key_for_worker(workers[0].as_ref())).unwrap().clone();
+        tree.insert(&other, workers[x].url());
+        assert_eq!(policy.is_low_cache_match(&workers, &first), Some(false));
+        assert_eq!(policy.is_low_cache_match(&workers, "a new prompt"), Some(true));
+
+        // Worker x refused `first`: the router retries it among the others.
+        let refused = [workers[x].url().to_string()];
+        let rest: Vec<_> = workers.iter().filter(|w| w.url() != refused[0]).cloned().collect();
+        let y_url = {
+            let idx = policy
+                .select_worker(
+                    &rest,
+                    &SelectWorkerInfo {
+                        request_text: Some(&first),
+                        excluded: &refused,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            rest[idx].url().to_string()
+        };
+        // x keeps its other conversation; the retried one follows where it ran.
+        assert_eq!(pick(&policy, &workers, &other).await, x);
+        let next_turn = format!("{first} and its next turn");
+        assert_eq!(workers[pick(&policy, &workers, &next_turn).await].url(), y_url);
     }
 
     #[tokio::test]

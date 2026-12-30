@@ -618,6 +618,36 @@ impl Tree {
         }
     }
 
+    /// Make `tenant` the one a match of `text` resolves to, if `tenant` holds
+    /// the node `text` ends in. A request retried on another worker was inserted
+    /// for both; its next turn should follow the worker that actually has it.
+    pub fn prefer_tenant(&self, text: &str, tenant: &str) {
+        let mut remaining = text;
+        let mut curr = Arc::clone(&self.root);
+        while !remaining.is_empty() {
+            let first_char = remaining.chars().next().unwrap();
+            let Some(child) = curr.children.get(&first_char).map(|e| e.value().clone()) else {
+                break;
+            };
+            let child_text = child.text.read().unwrap();
+            let shared = shared_prefix_count(remaining, child_text.as_str());
+            let full = shared == child_text.char_count();
+            drop(child_text);
+            remaining = advance_by_chars(remaining, shared);
+            curr = child;
+            if !full {
+                break;
+            }
+        }
+        if let Some(t) = curr
+            .tenant_last_access_time
+            .get(tenant)
+            .map(|kv| Arc::clone(kv.key()))
+        {
+            *curr.last_tenant.write() = Some(t);
+        }
+    }
+
     /// Legacy prefix_match API for backward compatibility.
     /// Note: This computes matched_text which has allocation overhead.
     pub fn prefix_match(&self, text: &str) -> (String, String) {
