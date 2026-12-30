@@ -43,6 +43,11 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.constrained.base_grammar_backend import GrammarMask
+from sglang.srt.speculative.dspark_components.grammar_gate import (
+    NO_GRAMMAR_ROW,
+    ToolGrammarGate,
+)
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
@@ -94,6 +99,7 @@ from sglang.srt.speculative.spec_utils import (
     build_grammar_vocab_mask,
     draft_pp_context,
     draft_tp_context,
+    generate_token_bitmask,
 )
 from sglang.srt.utils import (
     is_cuda,
@@ -533,6 +539,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if get_exec().kernel.grammar_backend == "device_fsm"
             and envs.SGLANG_DSPARK_DEVICE_GRAMMAR.get()
+            else None
+        )
+
+        # SGLANG_DSPARK_GRAMMAR_ACTIVE_GATING: no host mask on steps where no row
+        # can be in a tool call (grammar_gate.py).
+        self._grammar_gate = (
+            ToolGrammarGate.from_tokenizer(getattr(self.target_worker, "tokenizer", None))
+            if envs.SGLANG_DSPARK_GRAMMAR_ACTIVE_GATING.get()
+            and self._device_grammar is None
             else None
         )
 
@@ -1212,6 +1227,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        # No host mask this step (grammar gating): the graphed accept may run.
+        grammar_free_step = False
         if device_grammar_step is not None:
             # Same (bs * chain_len) row layout as the host mask below.
             self._device_grammar.mask(
@@ -1219,6 +1236,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                 logits=logits_output.next_token_logits,
                 chain_tokens=verify_ids_2d,
                 barrier=grammar_barrier,
+            )
+        elif batch.has_grammar and self._grammar_gate is not None:
+            grammar_free_step = self._gated_grammar_mask(
+                batch=batch,
+                tree=grammar_tree,
+                sampling_info=sampling_info,
+                logits=logits_output.next_token_logits,
+                barrier=grammar_barrier,
+                chain_len=verify_ids_2d.shape[1],
             )
         elif batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
@@ -1258,6 +1284,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 proposal_folded=proposal.folded,
                 sampling_info=sampling_info,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                grammar_free_step=grammar_free_step,
             )
         ):
             if simulate_bonus_sampling_info is not None:
@@ -1471,6 +1498,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         proposal_folded: bool,
         sampling_info,
         simulate_bonus_sampling_info,
+        grammar_free_step: bool = False,
     ) -> bool:
         """An all-sampled static step the sampling-accept region reproduces exactly."""
         return (
@@ -1488,8 +1516,36 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info is None
                 or simulate_bonus_sampling_info is sampling_info
             )
-            and not batch.has_grammar
+            and (not batch.has_grammar or grammar_free_step)
         )
+
+    def _gated_grammar_mask(
+        self, *, batch, tree, sampling_info, logits, barrier, chain_len
+    ) -> bool:
+        """The host mask for the rows that need it (grammar_gate.py); True when
+        no row did, so the step built no mask and may take the graphed accept."""
+        if barrier is not None:
+            barrier()
+        _, _, chain_tokens = tree.resolve()
+        plan = self._grammar_gate.plan(batch.reqs, chain_tokens)
+        if not plan.needs_mask:
+            self._grammar_gate.ban_on_device(logits, plan.banned, chain_len)
+            return True
+        active = set(plan.active)
+        reqs = [
+            req if row in active else NO_GRAMMAR_ROW for row, req in enumerate(batch.reqs)
+        ]
+        # build_grammar_vocab_mask's steps, with the bans written into the host mask.
+        vocab_mask, grammar = generate_token_bitmask(
+            reqs, *tree.resolve(), sampling_info.vocab_size
+        )
+        if vocab_mask is None:
+            return False
+        self._grammar_gate.ban_in_host_mask(vocab_mask, plan.banned, chain_len)
+        vocab_mask = vocab_mask.to(logits.device, non_blocking=True)
+        sampling_info.grammar_mask = None
+        GrammarMask(grammar, vocab_mask).apply(logits)
+        return False
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into

@@ -468,6 +468,10 @@ class Envs:
     # DSpark keeps device_fsm grammar state on the GPU (dspark_device_grammar.py);
     # off sends those requests through the host bitmask path like xgrammar's.
     SGLANG_DSPARK_DEVICE_GRAMMAR = EnvBool(True)
+    # DSpark host grammar path: build the mask only for rows that may be in a
+    # DeepSeek-V4.1 tool call; a step with none keeps the graphed accept
+    # (speculative/dspark_components/grammar_gate.py).
+    SGLANG_DSPARK_GRAMMAR_ACTIVE_GATING = EnvBool(False)
     # Device arena capacity shared by all live device_fsm grammars, allocated per
     # DSpark worker on the first grammar step: states cost 8 bytes, edges 12,
     # distinct mask rows ceil(vocab / 32) * 4 (~160 MiB at a 129K vocab). Arbitrary.
