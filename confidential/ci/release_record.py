@@ -3,8 +3,10 @@
 
 The images workflow writes it after both images are published, and attaches it
 to the GitHub release ``images-<first 12 hex of the commit>`` as
-``images-<12 hex>.json``. A consumer (confidential-inference) pins images from
-it: it checks the record with ``check`` and uses ``images[].reference``.
+``images-<12 hex>.json``, with its Sigstore bundle
+``images-<12 hex>.sigstore.json``. A consumer (confidential-inference) pins
+images from it: it verifies the signature, checks the record with ``check`` and
+uses ``images[].reference``.
 
 Record (schema confidential.ai/confidential-sglang-images/v1)::
 
