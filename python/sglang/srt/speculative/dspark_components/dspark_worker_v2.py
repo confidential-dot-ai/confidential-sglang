@@ -541,6 +541,9 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # SGLANG_DSPARK_GRAMMAR_ACTIVE_GATING: no host mask on steps where no row
         # can be in a tool call (grammar_gate.py).
+        # SGLANG_DSPARK_GRAMMAR_GRAPH_ACCEPT: a step whose host mask was applied
+        # in place may take the graphed sampling accept too.
+        self._grammar_graph_accept = envs.SGLANG_DSPARK_GRAMMAR_GRAPH_ACCEPT.get()
         self._grammar_gate = (
             ToolGrammarGate.from_tokenizer(getattr(self.target_worker, "tokenizer", None))
             if envs.SGLANG_DSPARK_GRAMMAR_ACTIVE_GATING.get()
@@ -1226,6 +1229,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         can_run_cuda_graph = target_verify.can_run_cuda_graph
         # No host mask this step (grammar gating): the graphed accept may run.
         grammar_free_step = False
+        # A host mask applied in place (SGLANG_DSPARK_GRAMMAR_GRAPH_ACCEPT).
+        grammar_masked_step = False
         if device_grammar_step is not None:
             # Same (bs * chain_len) row layout as the host mask below.
             self._device_grammar.mask(
@@ -1243,6 +1248,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 barrier=grammar_barrier,
                 chain_len=verify_ids_2d.shape[1],
             )
+            grammar_masked_step = not grammar_free_step
         elif batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
             # lines up with the logits on both verify paths.
@@ -1255,6 +1261,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if grammar_mask is not None:
                 grammar_mask.apply(logits_output.next_token_logits)
+            grammar_masked_step = True
 
         target_logits, watermark_rows = self._force_watermark(
             batch=batch,
@@ -1282,6 +1289,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
                 grammar_free_step=grammar_free_step,
+                grammar_masked_step=grammar_masked_step,
             )
         ):
             if simulate_bonus_sampling_info is not None:
@@ -1496,6 +1504,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         sampling_info,
         simulate_bonus_sampling_info,
         grammar_free_step: bool = False,
+        grammar_masked_step: bool = False,
     ) -> bool:
         """An all-sampled static step the sampling-accept region reproduces exactly."""
         return (
@@ -1513,7 +1522,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info is None
                 or simulate_bonus_sampling_info is sampling_info
             )
-            and (not batch.has_grammar or grammar_free_step)
+            and (
+                not batch.has_grammar
+                or grammar_free_step
+                # The host mask was applied in place to the verify graph's logits,
+                # which the region reads (it refuses any other buffer).
+                or (grammar_masked_step and self._grammar_graph_accept)
+            )
         )
 
     def _gated_grammar_mask(
