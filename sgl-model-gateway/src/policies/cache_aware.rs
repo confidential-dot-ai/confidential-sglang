@@ -761,7 +761,9 @@ mod tests {
                 .unwrap();
             rest[idx].url().to_string()
         };
-        // x keeps its other conversation; the retried one follows where it ran.
+        // x keeps its tree and its other conversation; the retried one follows
+        // where it ran.
+        assert!(tree.get_tenant_char_count().contains_key(workers[x].url()));
         assert_eq!(pick(&policy, &workers, &other).await, x);
         let next_turn = format!("{first} and its next turn");
         assert_eq!(workers[pick(&policy, &workers, &next_turn).await].url(), y_url);
