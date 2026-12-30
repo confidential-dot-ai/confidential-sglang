@@ -290,6 +290,72 @@ class TestPrefillAdmitDeadline(CustomTestCase):
             self.assertAlmostEqual(prefill_admit_deadline(325_000), 2 * 9.0)
         self.assertAlmostEqual(prefill_admit_deadline(10), 30.0)  # no curve: flat cap
 
+    def test_uncached_basis_reads_the_curve_at_own_work_plus_a_queue_tolerance(self):
+        curve = "1000:0.5,100000:2,1000000:30"
+        with envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(curve):
+            # The default basis ignores the uncached count.
+            self.assertAlmostEqual(prefill_admit_deadline(100_000, 1_000), 4.0)
+            with envs.SGLANG_PREFILL_ADMIT_DEADLINE_BASIS.override("uncached"):
+                # A long, mostly cached turn: 2 x curve(1000) + 5 s, not 2 x curve(100K).
+                self.assertAlmostEqual(prefill_admit_deadline(100_000, 1_000), 6.0)
+                # A big miss keeps its own time plus the tolerance, within the cap.
+                self.assertAlmostEqual(prefill_admit_deadline(100_000, 100_000), 9.0)
+                self.assertAlmostEqual(prefill_admit_deadline(10**6, 10**6), 30.0)
+                # Unknown uncached count: the prompt basis, as before.
+                self.assertAlmostEqual(prefill_admit_deadline(100_000), 4.0)
+                with envs.SGLANG_PREFILL_ADMIT_QUEUE_TOLERANCE_S.override(0.0):
+                    self.assertAlmostEqual(prefill_admit_deadline(100_000, 1_000), 2.0)
+            with (
+                envs.SGLANG_PREFILL_ADMIT_DEADLINE_BASIS.override("tokens"),
+                self.assertRaisesRegex(ValueError, "prompt or uncached"),
+            ):
+                prefill_admit_deadline(100_000, 1_000)
+
+    def test_uncached_basis_admits_a_short_request_behind_moderate_work(self):
+        # 10K tok/s, 2 s margin: 30K tokens ahead put a 2K request at ~5.2 s. The
+        # 2 s floor of the prompt basis refuses it; the uncached basis (2 x
+        # curve(2K) + 5 s, about 6 s) admits it.
+        curve = _OPENROUTER
+        now = time.perf_counter()
+        for basis, refused in (("prompt", ["s"]), ("uncached", [])):
+            with (
+                self.subTest(basis=basis),
+                envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(curve),
+                envs.SGLANG_PREFILL_ADMIT_DEADLINE_BASIS.override(basis),
+            ):
+                ahead = _req("a", 30_000, now, state="admitted")
+                short = _req(
+                    "s", 2_000, now, deadline=prefill_admit_deadline(2_000, 2_000)
+                )
+                aborts = _poll(_sched(waiting=[ahead], bootstrap=[short]))
+                self.assertEqual([x.rid for x in aborts], refused)
+
+    def test_note_prices_the_deadline_from_the_cache_match(self):
+        # A 165K turn with 157K cached: the note's deadline uses the 8K uncached.
+        def real(rid, n):
+            params = SamplingParams(max_new_tokens=8)
+            params.normalize(None)
+            return Req(rid, "", array("q", range(n)), params, bootstrap_host="10.0.0.2")
+
+        sched = _sched()
+        sched.tree_cache = SimpleNamespace(
+            match_prefix=lambda params: SimpleNamespace(device_prefix_len=157_000)
+        )
+        with (
+            envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.override(_OPENROUTER),
+            envs.SGLANG_PREFILL_ADMIT_DEADLINE_BASIS.override("uncached"),
+            mock.patch(
+                "sglang.srt.managers.scheduler._req_radix_key",
+                lambda cache, req, tokens: tokens,
+            ),
+        ):
+            r = real("turn", 165_000)
+            sched._prefill_admit_note(r, False)
+            expected = prefill_admit_deadline(165_000, 8_000)
+        self.assertEqual(r.admit_uncached, 8_000)
+        self.assertAlmostEqual(r.admit_deadline, expected)
+        self.assertAlmostEqual(r.admit_deadline, 2 * (0.51 + 0.11 * 7 / 9) + 5.0)
+
     def test_real_requests_carry_every_field_the_check_reads(self):
         # The check reads Req fields directly; a stand-in with a field Req lacks
         # (as fill_ids once was) hides an AttributeError on the scheduler loop.

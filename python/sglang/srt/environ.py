@@ -825,6 +825,12 @@ class Envs:
     SGLANG_PREFILL_ADMIT_TTFT_CURVE = EnvStr("")
     SGLANG_PREFILL_ADMIT_CURVE_SLACK = EnvFloat(2.0)
     SGLANG_PREFILL_ADMIT_MIN_DEADLINE_S = EnvFloat(2.0)
+    # "prompt": the curve is read at the whole prompt length (cached tokens
+    # included). "uncached": at the request's own uncached tokens, plus
+    # QUEUE_TOLERANCE_S for the wait behind other work (prefill_admit_deadline).
+    SGLANG_PREFILL_ADMIT_DEADLINE_BASIS = EnvStr("prompt")
+    # Default: the Retry-After of a prefill 429, what a refusal costs the client.
+    SGLANG_PREFILL_ADMIT_QUEUE_TOLERANCE_S = EnvFloat(5.0)
     # Seconds the estimate adds for tokenizing, KV transfer and decode's first step.
     SGLANG_PREFILL_ADMIT_MARGIN_S = EnvFloat(0.3)
     # Prefill rate (uncached tokens/s) assumed until one is measured, and the

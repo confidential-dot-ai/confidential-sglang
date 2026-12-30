@@ -519,18 +519,35 @@ def _parse_admit_curve(spec: str) -> Tuple[Tuple[int, float], ...]:
     return tuple(sorted(points))
 
 
-def prefill_admit_deadline(prompt_tokens: int) -> float:
+def prefill_admit_deadline(
+    prompt_tokens: int, uncached_tokens: Optional[int] = None
+) -> float:
     """confidential-sglang: the first-token deadline of a prompt this long.
     SGLANG_PREFILL_ADMIT_TTFT_CURVE ("tokens:seconds,...", interpolated
     linearly, extended past its ends) times SGLANG_PREFILL_ADMIT_CURVE_SLACK,
     within [SGLANG_PREFILL_ADMIT_MIN_DEADLINE_S, SGLANG_PREFILL_ADMIT_DEADLINE_S];
-    with no curve, the latter alone."""
+    with no curve, the latter alone.
+
+    With SGLANG_PREFILL_ADMIT_DEADLINE_BASIS=uncached the curve (first-token
+    times of uncached prompts) is read at the request's own uncached tokens,
+    and SGLANG_PREFILL_ADMIT_QUEUE_TOLERANCE_S is added for the wait behind
+    other work: a mostly cached long turn is no longer given the deadline of an
+    uncached one, and a short prompt may wait as long as a refusal would cost
+    its client (Retry-After) instead of being refused at the 2 s floor."""
     cap = envs.SGLANG_PREFILL_ADMIT_DEADLINE_S.get()
     curve = _parse_admit_curve(envs.SGLANG_PREFILL_ADMIT_TTFT_CURVE.get())
     if not curve:
         return cap
-    seconds = _admit_curve_at(curve, prompt_tokens)
+    basis = envs.SGLANG_PREFILL_ADMIT_DEADLINE_BASIS.get()
+    if basis not in ("prompt", "uncached"):
+        raise ValueError(
+            f"SGLANG_PREFILL_ADMIT_DEADLINE_BASIS={basis!r}: expected prompt or uncached"
+        )
+    by_uncached = basis == "uncached" and uncached_tokens is not None
+    seconds = _admit_curve_at(curve, uncached_tokens if by_uncached else prompt_tokens)
     seconds *= envs.SGLANG_PREFILL_ADMIT_CURVE_SLACK.get()
+    if by_uncached:
+        seconds += envs.SGLANG_PREFILL_ADMIT_QUEUE_TOLERANCE_S.get()
     return min(cap, max(envs.SGLANG_PREFILL_ADMIT_MIN_DEADLINE_S.get(), seconds))
 
 
@@ -4296,7 +4313,7 @@ class Scheduler(
         except Exception as e:  # an estimate only; count the whole prompt
             logger.debug(f"prefill admit: prefix match failed: {e!r}")
         req.admit_uncached = max(1, len(tokens) - cached)
-        req.admit_deadline = prefill_admit_deadline(len(tokens))
+        req.admit_deadline = prefill_admit_deadline(len(tokens), req.admit_uncached)
         req.admit_t = time.perf_counter()
         req.admit_pass = self.admit_pass
         req.admit_state = "new"
