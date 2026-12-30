@@ -919,22 +919,28 @@ def build_grammar_vocab_mask(
     overlaps that forward. ``barrier`` advances the previous batch's FSM over its
     committed tokens, which the traversal then reads, so it has to run first.
     """
-    if barrier is not None:
-        barrier()
-    vocab_mask, grammar = generate_token_bitmask(
-        reqs,
-        *tree.resolve(),
-        sampling_info.vocab_size,
+    from sglang.srt.observability.scheduler_stage_metrics import (
+        SCHEDULER_STAGE_GRAMMAR_MASK,
+        record_active_stage,
     )
-    if vocab_mask is None:
-        return None
 
-    # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
-    # order keeps the copy ahead of the sampler's apply_vocab_mask.
-    vocab_mask = vocab_mask.to(device, non_blocking=True)
-    # Otherwise the extend stage's leftover mask is applied instead.
-    sampling_info.grammar_mask = None
-    return GrammarMask(grammar, vocab_mask)
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_MASK):
+        if barrier is not None:
+            barrier()
+        vocab_mask, grammar = generate_token_bitmask(
+            reqs,
+            *tree.resolve(),
+            sampling_info.vocab_size,
+        )
+        if vocab_mask is None:
+            return None
+
+        # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
+        # order keeps the copy ahead of the sampler's apply_vocab_mask.
+        vocab_mask = vocab_mask.to(device, non_blocking=True)
+        # Otherwise the extend stage's leftover mask is applied instead.
+        sampling_info.grammar_mask = None
+        return GrammarMask(grammar, vocab_mask)
 
 
 def load_token_map(token_map_path: str) -> List[int]:

@@ -130,6 +130,93 @@ class SnapshotPrivacyTests(unittest.TestCase):
             record['line']=value
             self.assertIsNone(pair.reviewed_event(record))
 
+    def test_slow_step_sample_respects_cooldown_and_does_not_block_fatal_request(self):
+        from pair_diagnostics import SNAPSHOT_SECONDS
+        emitted = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snap = StackSnapshots(root, [('prefill', 0), ('decode', 0)],
+                                  lambda event, role='pair', **fields: emitted.append({'event': event, 'role': role, **fields}),
+                                  catalog={})
+            try:
+                # Non-fatal sample targets decode only and skips NCCL unavailable noise.
+                self.assertTrue(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1000.0))
+                # Active sample or cooldown rejects a second sample.
+                self.assertFalse(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1001.0))
+                time.sleep(SNAPSHOT_SECONDS + 0.3)
+                self.assertFalse(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1100.0))
+                # Sample emitted decode only, no prefill and no nccl_snapshot_unavailable.
+                self.assertEqual([r['role'] for r in emitted], ['decode'])
+                self.assertFalse(any(r['event'] == 'nccl_snapshot_unavailable' for r in emitted))
+                # After cooldown, a second sample is allowed.
+                emitted.clear()
+                self.assertTrue(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1301.0))
+                time.sleep(SNAPSHOT_SECONDS + 0.3)
+                self.assertEqual([r['role'] for r in emitted], ['decode'])
+                # Fatal request() still runs even after samples.
+                emitted.clear()
+                snap.request({})
+                time.sleep(SNAPSHOT_SECONDS + 0.3)
+                self.assertTrue(any(r['event'] == 'nccl_snapshot_unavailable' and r['role'] == 'prefill' for r in emitted))
+                self.assertTrue(any(r['event'] == 'nccl_snapshot_unavailable' and r['role'] == 'decode' for r in emitted))
+            finally:
+                snap.close()
+
+    def test_rank_status_accepts_last_step_ms_and_rejects_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'decode-0.json'
+            now = time.monotonic()
+            base = {'pid': os.getpid(), 'state': 'busy', 'updated': now, 'completed': now, 'pending_since': now}
+            path.write_text(json.dumps({**base, 'last_step_ms': 420}))
+            state, pid, step_ms = pair.rank_status(path, now, 10, None)
+            self.assertEqual((state, pid, step_ms), ('ready', os.getpid(), 420))
+            for bad in (-1, '420', True, 1.5):
+                path.write_text(json.dumps({**base, 'last_step_ms': bad}))
+                self.assertEqual(pair.rank_status(path, now, 10, None)[0], 'failed')
+
+    def test_scheduler_stage_metrics_nested_sub_stages(self):
+        import contextlib, importlib.util, types
+        mod_path = ROOT / 'python/sglang/srt/observability/scheduler_stage_metrics.py'
+        saved = {k: sys.modules.get(k) for k in (
+            'sglang', 'sglang.srt', 'sglang.srt.utils',
+            'sglang.srt.utils.pair_progress', 'sglang.srt.utils.nvtx_utils',
+        )}
+        try:
+            for name in saved:
+                sys.modules[name] = types.ModuleType(name)
+            sys.modules['sglang.srt.utils'].pair_progress = sys.modules['sglang.srt.utils.pair_progress']
+            sys.modules['sglang.srt.utils.pair_progress'].stage = lambda _n: contextlib.nullcontext()
+            sys.modules['sglang.srt.utils.nvtx_utils'].NVTX_SCHEDULER_ENABLED = False
+            sys.modules['sglang.srt.utils.nvtx_utils'].profile_range = lambda *_a, **_k: contextlib.nullcontext()
+            sys.modules['sglang.srt.utils.nvtx_utils'].scheduler_nvtx_method = lambda _n: (lambda f: f)
+            spec = importlib.util.spec_from_file_location('_test_ssm', mod_path)
+            ssm = importlib.util.module_from_spec(spec)
+            sys.modules['_test_ssm'] = ssm
+            spec.loader.exec_module(ssm)
+        finally:
+            sys.modules.pop('_test_ssm', None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        rec = ssm.SchedulerStageMetricsRecorder(enabled=True)
+        rec.start(time.monotonic_ns())
+        with rec.record(ssm.SCHEDULER_STAGE_RUN_BATCH):
+            time.sleep(0.01)
+            with ssm.record_active_stage(ssm.SCHEDULER_STAGE_GRAMMAR_MASK):
+                time.sleep(0.02)
+            with ssm.record_active_stage(ssm.SCHEDULER_STAGE_ENGRAM_STAGING):
+                time.sleep(0.01)
+        drained = rec.drain(time.monotonic_ns())
+        by_stage = {}
+        for (stage, _), ns in drained.items():
+            by_stage[stage] = by_stage.get(stage, 0) + ns
+        self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_GRAMMAR_MASK, 0), 10_000_000)
+        self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_ENGRAM_STAGING, 0), 5_000_000)
+        self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_RUN_BATCH, 0), 5_000_000)
+
 
 if __name__ == '__main__':
     unittest.main()

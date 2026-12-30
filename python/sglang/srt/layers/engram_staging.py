@@ -80,22 +80,28 @@ class EngramRowStager:
         lookup to the forward."""
         if not batch.forward_mode.is_extend_without_speculative():
             return None
-        windows = self._windows(batch)
-        if windows is None:
-            return None
-        ids, _ = self.hasher.hash_windows(*windows)
-        staged = []
-        for layer, (weight, scale) in enumerate(self.tables):
-            layer_ids = ids[:, layer].reshape(-1)
-            rows = self._gather(weight, layer_ids)
-            scales = self._gather(scale, layer_ids)
-            with torch.cuda.stream(self.copy_stream):
-                rows = rows.to(self.device, non_blocking=True)
-                scales = scales.to(self.device, non_blocking=True)
-                copied = torch.cuda.Event()
-                copied.record()
-            staged.append((rows, scales, copied))
-        return staged
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SCHEDULER_STAGE_ENGRAM_STAGING,
+            record_active_stage,
+        )
+
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_STAGING):
+            windows = self._windows(batch)
+            if windows is None:
+                return None
+            ids, _ = self.hasher.hash_windows(*windows)
+            staged = []
+            for layer, (weight, scale) in enumerate(self.tables):
+                layer_ids = ids[:, layer].reshape(-1)
+                rows = self._gather(weight, layer_ids)
+                scales = self._gather(scale, layer_ids)
+                with torch.cuda.stream(self.copy_stream):
+                    rows = rows.to(self.device, non_blocking=True)
+                    scales = scales.to(self.device, non_blocking=True)
+                    copied = torch.cuda.Event()
+                    copied.record()
+                staged.append((rows, scales, copied))
+            return staged
 
     def _windows(
         self, batch: ScheduleBatch

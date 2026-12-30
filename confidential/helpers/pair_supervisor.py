@@ -281,38 +281,77 @@ def rank_bases(workers: list[dict]) -> list[int]:
     return bases
 
 
-def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None]:
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= minimum else default
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+SLOW_STEP_MS = _env_int("SGLANG_PAIR_SLOW_STEP_MS", 250, minimum=0)
+SLOW_STEP_SECONDS = _env_float("SGLANG_PAIR_SLOW_STEP_SECONDS", 10.0, minimum=0.5)
+SLOW_SNAPSHOT_COOLDOWN_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_COOLDOWN_SECONDS", 300.0, minimum=5.0)
+PROGRESS_REQUIRED_KEYS = {"pid", "state", "updated", "completed", "pending_since"}
+PROGRESS_OPTIONAL_KEYS = {"last_step_ms"}
+
+
+def _valid_progress_keys(record: object) -> bool:
+    if type(record) is not dict:
+        return False
+    keys = set(record)
+    return PROGRESS_REQUIRED_KEYS <= keys <= (PROGRESS_REQUIRED_KEYS | PROGRESS_OPTIONAL_KEYS)
+
+
+def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None, int]:
     """Only scheduler-owned progress counts. A live HTTP frontend is insufficient."""
     try:
         if path.stat().st_size > 1024:
-            return "failed", known_pid
+            return "failed", known_pid, 0
         record = json.loads(path.read_text())
-        if set(record) != {"pid", "state", "updated", "completed", "pending_since"}:
-            return "failed", known_pid
+        if not _valid_progress_keys(record):
+            return "failed", known_pid, 0
         pid = record["pid"]
         if type(pid) is not int or pid <= 0 or (known_pid is not None and pid != known_pid):
-            return "failed", known_pid
+            return "failed", known_pid, 0
         os.kill(pid, 0)
         for key in ("updated", "completed", "pending_since"):
             value = record[key]
             if type(value) not in {int, float} or not math.isfinite(value) or value < 0 or value > now + 1:
-                return "failed", pid
+                return "failed", pid, 0
+        last_step_ms = record.get("last_step_ms", 0)
+        if type(last_step_ms) is not int or not 0 <= last_step_ms < 2**63:
+            return "failed", pid, 0
         state = record["state"]
         if state not in {"starting", "idle", "busy", "failed"}:
-            return "failed", pid
+            return "failed", pid, 0
         if state == "failed":
-            return "failed", pid
+            return "failed", pid, last_step_ms
         if state == "starting":
-            return "starting", pid
+            return "starting", pid, last_step_ms
         if now - record["updated"] > timeout:
-            return "failed", pid
+            return "failed", pid, last_step_ms
         if state == "busy" and (not record["pending_since"] or now - record["pending_since"] > timeout):
-            return "failed", pid
-        return "ready", pid
+            return "failed", pid, last_step_ms
+        return "ready", pid, last_step_ms
     except (FileNotFoundError, ProcessLookupError):
-        return ("starting" if known_pid is None else "failed"), known_pid
+        return ("starting" if known_pid is None else "failed"), known_pid, 0
     except (OSError, ValueError, TypeError, KeyError):
-        return "failed", known_pid
+        return "failed", known_pid, 0
 
 
 def rank_failure_details(path: Path, now: float, timeout: float) -> dict:
@@ -322,7 +361,7 @@ def rank_failure_details(path: Path, now: float, timeout: float) -> dict:
         if path.stat().st_size > 1024:
             return {"code": 1}
         record = json.loads(path.read_text())
-        if set(record) != {"pid", "state", "updated", "completed", "pending_since"}:
+        if not _valid_progress_keys(record):
             return {"code": 1}
         for key in ("updated", "pending_since"):
             number = record[key]
@@ -373,6 +412,7 @@ class Supervisor:
         # roles all of whose workers did: a role's later compiles are reported.
         self.ready_workers: set[str] = set()
         self.ready_roles: set[str] = set()
+        self.slow_since: dict[tuple[str, int], float] = {}
 
     def serve(self) -> None:
         supervisor = self
@@ -553,13 +593,23 @@ class Supervisor:
         progress_budget = (self.config["progressTimeoutSeconds"] if answered
                            else self.config["startupTimeoutSeconds"])
         for rank in range(self.bases[index], self.bases[index] + worker["ranks"]):
-            state, pid = rank_status(self.directory / f"{role}-{rank}.json", now,
-                                     progress_budget, self.rank_pids.get((role, rank)))
+            state, pid, last_step_ms = rank_status(self.directory / f"{role}-{rank}.json", now,
+                                                   progress_budget, self.rank_pids.get((role, rank)))
             if pid is not None:
                 self.rank_pids[(role, rank)] = pid
             if state == "failed":
                 details = rank_failure_details(self.directory / f"{role}-{rank}.json", now, progress_budget)
                 emit("rank_progress_failed", role, rank=rank, **details)
+            elif state == "ready" and role == "decode" and role in self.ready_roles and SLOW_STEP_MS > 0:
+                if last_step_ms >= SLOW_STEP_MS:
+                    since = self.slow_since.setdefault((role, rank), now)
+                    if now - since >= SLOW_STEP_SECONDS and self.diagnostics is not None:
+                        self.diagnostics.request_sample(
+                            self.rank_pids, target_roles={"decode"},
+                            cooldown_seconds=SLOW_SNAPSHOT_COOLDOWN_SECONDS, now=now,
+                        )
+                else:
+                    self.slow_since.pop((role, rank), None)
             states.append(state)
         if "failed" in states:
             return "failed"

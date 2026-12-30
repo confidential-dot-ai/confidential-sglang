@@ -56,6 +56,7 @@ class StackSnapshots:
         self.rejected = defaultdict(int)
         self.requested = False
         self.active = False
+        self.last_sample = float("-inf")
         self.trace_acks = set()
         self.readers = threading.BoundedSemaphore(max(1, len(self.ranks) * 2))
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -194,6 +195,9 @@ class StackSnapshots:
             if self.requested:
                 return
             self.requested = self.active = True
+            self.frames.clear()
+            self.rejected.clear()
+            self.trace_acks.clear()
             peers = dict(self.peers)
         for key in sorted(self.ranks):
             peer = peers.get(key)
@@ -204,14 +208,45 @@ class StackSnapshots:
                 peer[1].send(b"N", socket.MSG_DONTWAIT)
             except OSError:
                 pass
-        threading.Thread(target=self._finish, daemon=True).start()
+        threading.Thread(target=self._finish, args=(sorted(self.ranks), True), daemon=True).start()
+
+    def request_sample(self, known_pids, *, target_roles=None, cooldown_seconds=300.0, now=None):
+        """Non-fatal, rate-limited stack + scheduler snapshot for slow-step diagnosis.
+
+        Does not set self.requested so a later fatal request() still runs with
+        full NCCL diagnostics. Uses command b'S' (scheduler snapshot only) to
+        avoid NCCL trace overhead on a live worker.
+        """
+        current = time.monotonic() if now is None else now
+        ranks = [key for key in sorted(self.ranks) if target_roles is None or key[0] in target_roles]
+        if not ranks:
+            return False
+        with self.lock:
+            if self.requested or self.active or current - self.last_sample < cooldown_seconds:
+                return False
+            self.active = True
+            self.last_sample = current
+            self.frames.clear()
+            self.rejected.clear()
+            peers = dict(self.peers)
+        for key in ranks:
+            peer = peers.get(key)
+            if peer is None or known_pids.get(key) != peer[0]:
+                continue
+            try:
+                os.kill(peer[0], signal.SIGUSR2)
+                peer[1].send(b"S", socket.MSG_DONTWAIT)
+            except OSError:
+                pass
+        threading.Thread(target=self._finish, args=(ranks, False), daemon=True).start()
+        return True
 
     def acknowledge(self, role, rank):
         if type(role) is str and type(rank) is int and (role, rank) in self.ranks:
             with self.lock:
                 self.trace_acks.add((role, rank))
 
-    def _finish(self):
+    def _finish(self, target_ranks=None, expect_nccl=True):
         # Do not make shutdown depend on a worker or on CUDA/NCCL cleanup.
         time.sleep(SNAPSHOT_SECONDS)
         with self.lock:
@@ -220,7 +255,8 @@ class StackSnapshots:
             rejected = dict(self.rejected)
             trace_acks = set(self.trace_acks)
             self.frames.clear()
-        for role, rank in sorted(self.ranks):
+        ranks = sorted(self.ranks) if target_ranks is None else target_ranks
+        for role, rank in ranks:
             rows = frames.get((role, rank), [])
             rows.sort(key=lambda row: not row[0])  # Current thread first.
             for index, (_, thread, location, line) in enumerate(rows[:128]):
@@ -229,7 +265,7 @@ class StackSnapshots:
             self._emit("stack_dump_complete" if rows else "stack_dump_unavailable", role,
                       rank=rank, count=min(len(rows), 128),
                       rejected=rejected.get((role, rank), 0) + max(0, len(rows) - 128))
-            if (role, rank) not in trace_acks:
+            if expect_nccl and (role, rank) not in trace_acks:
                 self._emit("nccl_snapshot_unavailable", role, rank=rank, code=1)
 
     def close(self):

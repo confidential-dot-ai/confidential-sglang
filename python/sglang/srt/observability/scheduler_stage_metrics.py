@@ -36,6 +36,8 @@ SCHEDULER_STAGE_PROCESS_REQUESTS = "process_input_requests"
 SCHEDULER_STAGE_GET_NEXT_BATCH = "get_next_batch_to_run"
 SCHEDULER_STAGE_PROCESS_QUEUE = "process_queue"
 SCHEDULER_STAGE_RUN_BATCH = "run_batch"
+SCHEDULER_STAGE_GRAMMAR_MASK = "grammar_mask"
+SCHEDULER_STAGE_ENGRAM_STAGING = "engram_staging"
 SCHEDULER_STAGE_PROCESS_BATCH_RESULT = "process_batch_result"
 SCHEDULER_STAGE_SANITY_CHECK_CACHE = "sanity_check_cache"
 SCHEDULER_STAGE_IDLE = "idle"
@@ -47,6 +49,8 @@ SCHEDULER_STAGE_CATEGORIES = (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
     SCHEDULER_STAGE_PROCESS_QUEUE,
     SCHEDULER_STAGE_RUN_BATCH,
+    SCHEDULER_STAGE_GRAMMAR_MASK,
+    SCHEDULER_STAGE_ENGRAM_STAGING,
     SCHEDULER_STAGE_PROCESS_BATCH_RESULT,
     SCHEDULER_STAGE_SANITY_CHECK_CACHE,
     SCHEDULER_STAGE_IDLE,
@@ -91,6 +95,8 @@ class SchedulerStageMetricsRecorder:
     def start(self, wall_ns: int) -> None:
         if not self.enabled:
             return
+        global _active_recorder
+        _active_recorder = self
         self._current_stage = SCHEDULER_STAGE_OTHER
         self._last_wall_ns = wall_ns
         self._last_forward_active = (
@@ -163,6 +169,20 @@ class SchedulerStageMetricsRecorder:
             self._wall_ns[self._current_stage, overlap] += wall_ns - self._last_wall_ns
         self._last_wall_ns = wall_ns
         self._last_forward_active = forward_active
+
+
+_active_recorder: SchedulerStageMetricsRecorder | None = None
+
+
+@contextmanager
+def record_active_stage(stage: str) -> Iterator[None]:
+    """Record a nested sub-stage on the scheduler's active stage recorder, if any."""
+    recorder = _active_recorder
+    if recorder is None or not recorder.enabled or recorder._last_wall_ns is None:
+        yield
+        return
+    with recorder.record(stage):
+        yield
 
 
 _F = TypeVar("_F", bound=Callable)

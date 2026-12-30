@@ -62,13 +62,15 @@ def _diagnostic_requests(stream, directory, role, rank):
                 return
         except (OSError, ValueError):
             return
-        if command != b"N":
+        if command not in (b"N", b"S"):
             continue
         try:
             _scheduler_snapshot(directory, role, rank)
         except Exception:
             _send_diagnostic(directory, {"event": "scheduler_snapshot_unavailable", "role": role,
                                          "rank": rank, "code": 2})
+        if command == b"S":
+            continue
         try:
             import torch
             from sglang.srt.utils.pair_nccl_diagnostics import project_trace
@@ -194,7 +196,8 @@ class Progress:
                             + ([self.stage_started] if self.depth else []) or [0.0])
         state = "failed" if self.failed else "starting" if self.starting else "busy" if pending_since else "idle"
         record = {"pid": os.getpid(), "state": state, "updated": now,
-                  "completed": self.completed, "pending_since": pending_since}
+                  "completed": self.completed, "pending_since": pending_since,
+                  "last_step_ms": self.last_step_ms}
         temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         try:
             temporary.write_text(json.dumps(record))
