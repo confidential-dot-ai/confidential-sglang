@@ -35,6 +35,7 @@ def launch_server(
     """
     from sglang.srt.entrypoints.http_server import (
         _execute_server_warmup,
+        _limit_tokenizer_intra_op_threads,
         _setup_and_run_http_server,
     )
     from sglang.srt.ray.engine import RayEngine
@@ -42,6 +43,7 @@ def launch_server(
     if execute_warmup_func is None:
         execute_warmup_func = _execute_server_warmup
 
+    _limit_tokenizer_intra_op_threads()
     (
         tokenizer_manager,
         template_manager,
