@@ -221,13 +221,33 @@ class StackSnapshots:
         with self.lock:
             if self.requested:
                 return
-            # Atomically supersede any active non-fatal sample generation.
+            was_active = self.active
+            # Atomically supersede any active non-fatal sample generation;
+            # pause capture briefly while draining stale sample bytes.
             self.requested = True
-            self.active = True
+            self.active = False
             self.generation += 1
             gen = self.generation
             self.trace_acks.clear()
             peers = dict(self.peers)
+        if was_active:
+            # Give any in-flight non-fatal faulthandler write a brief moment to
+            # land in the kernel socket buffer, then discard it before signaling
+            # the fatal capture so delayed sample bytes cannot contaminate it.
+            time.sleep(0.05)
+            for key in sorted(self.ranks):
+                peer = peers.get(key)
+                if peer is None:
+                    continue
+                for _ in range(64):
+                    try:
+                        chunk = peer[1].recv(4096, socket.MSG_DONTWAIT)
+                        if not chunk:
+                            break
+                    except OSError:
+                        break
+        with self.lock:
+            self.active = True
         for key in sorted(self.ranks):
             peer = peers.get(key)
             if peer is None or known_pids.get(key) != peer[0]:
@@ -237,7 +257,7 @@ class StackSnapshots:
                 peer[1].send(b"N", socket.MSG_DONTWAIT)
             except OSError:
                 pass
-        threading.Thread(target=self._finish, args=(gen, sorted(self.ranks), True), daemon=True).start()
+        threading.Thread(target=self._finish, args=(gen, sorted(self.ranks), True, SNAPSHOT_SECONDS), daemon=True).start()
 
     def _start_sample_capture(self, known_pids, ranks, *, require_peer=False):
         with self.lock:
@@ -320,7 +340,7 @@ class StackSnapshots:
                     gen = self._start_sample_capture(pids_snapshot, ranks, require_peer=require_peer)
                     if gen is None:
                         return
-                    self._finish(gen, ranks, False)
+                    self._finish(gen, ranks, False, capture_seconds=0.4)
                     if i + 1 < samples and self.stop.wait(interval_seconds):
                         return
             finally:
@@ -352,9 +372,9 @@ class StackSnapshots:
             ordered.extend(t_rows)
         return ordered
 
-    def _finish(self, gen, target_ranks=None, expect_nccl=True):
+    def _finish(self, gen, target_ranks=None, expect_nccl=True, capture_seconds=SNAPSHOT_SECONDS):
         # Do not make shutdown depend on a worker or on CUDA/NCCL cleanup.
-        time.sleep(SNAPSHOT_SECONDS)
+        time.sleep(capture_seconds)
         ranks = sorted(self.ranks) if target_ranks is None else target_ranks
         with self.lock:
             superseded = self.generation != gen

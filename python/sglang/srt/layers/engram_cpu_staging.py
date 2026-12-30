@@ -94,7 +94,16 @@ class StagedEngramTable:
         self.prefetched: Optional[tuple[tuple, Future]] = None
 
     def gather_bytes(self, indices):
-        return self.gather_rows(indices.reshape(-1).to(device="cpu", dtype=torch.int64))
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SCHEDULER_STAGE_ENGRAM_GATHER,
+            SCHEDULER_STAGE_ENGRAM_IDS_D2H,
+            record_active_stage,
+        )
+
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_IDS_D2H):
+            ids = indices.reshape(-1).to(device="cpu", dtype=torch.int64)
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_GATHER):
+            return self.gather_rows(ids)
 
     def gather_rows(self, ids):
         # Index uint8 views: CPU index_select need not support FP8 dtypes.
@@ -117,7 +126,6 @@ class StagedEngramTable:
             raise RuntimeError("CPU Engram staging requires breakable CUDA graphs")
         from sglang.srt.observability.scheduler_stage_metrics import (
             SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT,
-            SCHEDULER_STAGE_ENGRAM_GATHER,
             SCHEDULER_STAGE_ENGRAM_H2D,
             record_active_stage,
         )
@@ -125,11 +133,14 @@ class StagedEngramTable:
         with record_active_stage(SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT):
             rows = self._take_prefetched(indices)
         if rows is None:
-            with record_active_stage(SCHEDULER_STAGE_ENGRAM_GATHER):
-                weight, scale = self.gather_bytes(indices)
+            weight, scale = self.gather_bytes(indices)
         else:
             weight, scale = rows
-        with record_active_stage(SCHEDULER_STAGE_ENGRAM_H2D):
+        if not weight.is_cuda:
+            with record_active_stage(SCHEDULER_STAGE_ENGRAM_H2D):
+                weight_out.copy_(weight)
+                scale_out.copy_(scale)
+        else:
             weight_out.copy_(weight)
             scale_out.copy_(scale)
 

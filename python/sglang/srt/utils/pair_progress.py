@@ -189,6 +189,9 @@ class Progress:
         self.last_step_ms = 0
         self.window_max_step_ms = 0
         self.step_seq = 0
+        self.slow_step_count = 0
+        self.slow_step_ms = int(os.environ.get("SGLANG_PAIR_SLOW_STEP_MS", "250") or "250")
+        self.run_batch_depth = 0
         self.run_batch_started = 0.0
         self.publish(force=True)
 
@@ -203,16 +206,12 @@ class Progress:
         if state == "idle":
             self.last_step_ms = 0
             self.window_max_step_ms = 0
-        step_age_ms = (
-            max(0, int((now - self.run_batch_started) * 1000))
-            if self.run_batch_started > 0.0
-            else 0
-        )
         max_step_ms = max(self.last_step_ms, self.window_max_step_ms)
         record = {"pid": os.getpid(), "state": state, "updated": now,
                   "completed": self.completed, "pending_since": pending_since,
-                  "step_seq": self.step_seq, "last_step_ms": self.last_step_ms,
-                  "max_step_ms": max_step_ms, "step_age_ms": step_age_ms}
+                  "step_seq": self.step_seq, "slow_step_count": self.slow_step_count,
+                  "last_step_ms": self.last_step_ms, "max_step_ms": max_step_ms,
+                  "run_batch_started": self.run_batch_started}
         temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         try:
             temporary.write_text(json.dumps(record))
@@ -251,7 +250,9 @@ class Progress:
         if not self.depth:
             self.stage_started = self.clock()
         if name == "run_batch":
-            self.run_batch_started = self.clock()
+            if self.run_batch_depth == 0:
+                self.run_batch_started = self.clock()
+            self.run_batch_depth += 1
         self.depth += 1
         self.stages.append(STAGES.get(name, 0))
         # Publish entry into busy work before it can block. Once busy, the
@@ -271,12 +272,16 @@ class Progress:
             raise
         finally:
             if name == "run_batch":
-                elapsed_ms = max(0, int((self.clock() - self.run_batch_started) * 1000))
-                self.last_step_ms = elapsed_ms
-                if elapsed_ms > self.window_max_step_ms:
-                    self.window_max_step_ms = elapsed_ms
-                self.step_seq += 1
-                self.run_batch_started = 0.0
+                self.run_batch_depth -= 1
+                if self.run_batch_depth == 0:
+                    elapsed_ms = max(0, int((self.clock() - self.run_batch_started) * 1000))
+                    self.last_step_ms = elapsed_ms
+                    if elapsed_ms > self.window_max_step_ms:
+                        self.window_max_step_ms = elapsed_ms
+                    if self.slow_step_ms > 0 and elapsed_ms >= self.slow_step_ms:
+                        self.slow_step_count += 1
+                    self.step_seq += 1
+                    self.run_batch_started = 0.0
             self.depth -= 1
             self.stages.pop()
             self.poll()

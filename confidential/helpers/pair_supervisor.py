@@ -311,7 +311,9 @@ SLOW_SNAPSHOT_BURST_SAMPLES = _env_int("SGLANG_PAIR_SLOW_SNAPSHOT_BURST_SAMPLES"
 SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS", 0.6, minimum=0.1)
 SLOW_SNAPSHOT_COOLDOWN_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_COOLDOWN_SECONDS", 300.0, minimum=5.0)
 PROGRESS_REQUIRED_KEYS = {"pid", "state", "updated", "completed", "pending_since"}
-PROGRESS_OPTIONAL_KEYS = {"step_seq", "last_step_ms", "max_step_ms", "step_age_ms"}
+PROGRESS_OPTIONAL_INT_KEYS = {"step_seq", "slow_step_count", "last_step_ms", "max_step_ms"}
+PROGRESS_OPTIONAL_FLOAT_KEYS = {"run_batch_started"}
+PROGRESS_OPTIONAL_KEYS = PROGRESS_OPTIONAL_INT_KEYS | PROGRESS_OPTIONAL_FLOAT_KEYS
 
 
 def _valid_progress_keys(record: object) -> bool:
@@ -323,7 +325,8 @@ def _valid_progress_keys(record: object) -> bool:
 
 def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None, dict]:
     """Only scheduler-owned progress counts. A live HTTP frontend is insufficient."""
-    empty = {"worker_state": "starting", "step_seq": 0, "last_step_ms": 0, "max_step_ms": 0, "step_age_ms": 0}
+    empty = {"worker_state": "starting", "step_seq": 0, "slow_step_count": 0,
+             "last_step_ms": 0, "max_step_ms": 0, "run_batch_started": 0.0}
     try:
         if path.stat().st_size > 1024:
             return "failed", known_pid, empty
@@ -342,11 +345,15 @@ def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -
         if state not in {"starting", "idle", "busy", "failed"}:
             return "failed", pid, empty
         info = {"worker_state": state}
-        for key in PROGRESS_OPTIONAL_KEYS:
+        for key in PROGRESS_OPTIONAL_INT_KEYS:
             value = record.get(key, 0)
             if type(value) is not int or not 0 <= value < 2**63:
                 return "failed", pid, empty
             info[key] = value
+        started = record.get("run_batch_started", 0.0)
+        if type(started) not in {int, float} or not math.isfinite(started) or started < 0 or started > now + 1:
+            return "failed", pid, empty
+        info["run_batch_started"] = float(started)
         if state == "failed":
             return "failed", pid, info
         if state == "starting":
@@ -421,6 +428,7 @@ class Supervisor:
         self.ready_workers: set[str] = set()
         self.ready_roles: set[str] = set()
         self.last_step_seq: dict[tuple[str, int], int] = {}
+        self.last_slow_count: dict[tuple[str, int], int] = {}
         self.slow_steps: dict[tuple[str, int], list[float]] = {}
 
     def serve(self) -> None:
@@ -592,8 +600,10 @@ class Supervisor:
         if info["worker_state"] != "busy":
             self.slow_steps.pop(rank_key, None)
             self.last_step_seq[rank_key] = info["step_seq"]
+            self.last_slow_count[rank_key] = info["slow_step_count"]
             return False
-        if INFLIGHT_SLOW_STEP_MS > 0 and info["step_age_ms"] >= INFLIGHT_SLOW_STEP_MS:
+        started = info["run_batch_started"]
+        if INFLIGHT_SLOW_STEP_MS > 0 and started > 0.0 and (now - started) * 1000 >= INFLIGHT_SLOW_STEP_MS:
             return True
         seq = info["step_seq"]
         prev_seq = self.last_step_seq.get(rank_key, 0)
@@ -601,7 +611,13 @@ class Supervisor:
             return False
         self.last_step_seq[rank_key] = seq
         window = [ts for ts in self.slow_steps.get(rank_key, ()) if now - ts <= SLOW_STEP_WINDOW_SECONDS]
-        if max(info["last_step_ms"], info["max_step_ms"]) >= SLOW_STEP_MS:
+        slow_count = info["slow_step_count"]
+        prev_slow = self.last_slow_count.get(rank_key, 0)
+        self.last_slow_count[rank_key] = slow_count
+        delta_slow = slow_count - prev_slow
+        if delta_slow > 0:
+            window.extend([now] * min(delta_slow, SLOW_STEP_MIN_COUNT))
+        elif max(info["last_step_ms"], info["max_step_ms"]) >= SLOW_STEP_MS:
             window.append(now)
         self.slow_steps[rank_key] = window
         return len(window) >= SLOW_STEP_MIN_COUNT

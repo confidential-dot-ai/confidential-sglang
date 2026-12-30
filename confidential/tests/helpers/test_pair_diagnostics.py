@@ -239,7 +239,7 @@ class SnapshotPrivacyTests(unittest.TestCase):
             now = time.monotonic()
             path = root / 'decode-0.json'
             base = {'pid': os.getpid(), 'state': 'busy', 'updated': now, 'completed': now, 'pending_since': now}
-            path.write_text(json.dumps({**base, 'step_seq': 1, 'last_step_ms': 420, 'max_step_ms': 420, 'step_age_ms': 0}))
+            path.write_text(json.dumps({**base, 'step_seq': 1, 'slow_step_count': 1, 'last_step_ms': 420, 'max_step_ms': 420, 'run_batch_started': 0.0}))
             state, pid, info = pair.rank_status(path, now, 10, None)
             self.assertEqual((state, pid, info['last_step_ms'], info['step_seq']), ('ready', os.getpid(), 420, 1))
             for bad in (-1, '420', True, 1.5):
@@ -257,20 +257,42 @@ class SnapshotPrivacyTests(unittest.TestCase):
             sup = pair.Supervisor(cfg, root, ['GPU-a', 'GPU-b'])
             rk = ('decode', 0)
             # 1) Unchanged step_seq does not accumulate slow steps.
-            slow_rec = {'worker_state': 'busy', 'step_seq': 10, 'last_step_ms': 400, 'max_step_ms': 400, 'step_age_ms': 0}
+            slow_rec = {'worker_state': 'busy', 'step_seq': 10, 'slow_step_count': 1, 'last_step_ms': 400, 'max_step_ms': 400, 'run_batch_started': 0.0}
             self.assertFalse(sup.should_sample_slow_decode(rk, slow_rec, 100.0))
             self.assertFalse(sup.should_sample_slow_decode(rk, slow_rec, 101.0))
             self.assertFalse(sup.should_sample_slow_decode(rk, slow_rec, 102.0))
             # 2) Idle clears previous slow history.
-            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'idle', 'step_seq': 10, 'last_step_ms': 0, 'max_step_ms': 0, 'step_age_ms': 0}, 103.0))
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'idle', 'step_seq': 10, 'slow_step_count': 1, 'last_step_ms': 0, 'max_step_ms': 0, 'run_batch_started': 0.0}, 103.0))
             # 3) Alternating fast/slow steps still qualify once 3 slow steps occur in window.
-            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 11, 'last_step_ms': 300, 'max_step_ms': 300, 'step_age_ms': 0}, 104.0))
-            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 12, 'last_step_ms': 20, 'max_step_ms': 20, 'step_age_ms': 0}, 105.0))
-            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 13, 'last_step_ms': 350, 'max_step_ms': 350, 'step_age_ms': 0}, 106.0))
-            self.assertTrue(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 14, 'last_step_ms': 20, 'max_step_ms': 310, 'step_age_ms': 0}, 107.0))
-            # 4) In-flight blocked step qualifies immediately.
-            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'idle', 'step_seq': 14, 'last_step_ms': 0, 'max_step_ms': 0, 'step_age_ms': 0}, 108.0))
-            self.assertTrue(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 14, 'last_step_ms': 0, 'max_step_ms': 0, 'step_age_ms': 1200}, 109.0))
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 11, 'slow_step_count': 2, 'last_step_ms': 300, 'max_step_ms': 300, 'run_batch_started': 0.0}, 104.0))
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 12, 'slow_step_count': 2, 'last_step_ms': 20, 'max_step_ms': 20, 'run_batch_started': 0.0}, 105.0))
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 13, 'slow_step_count': 3, 'last_step_ms': 350, 'max_step_ms': 350, 'run_batch_started': 0.0}, 106.0))
+            self.assertTrue(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 14, 'slow_step_count': 4, 'last_step_ms': 20, 'max_step_ms': 310, 'run_batch_started': 0.0}, 107.0))
+            # 4) Multiple slow steps coalesced in one 500ms publish window still trigger via slow_step_count delta.
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'idle', 'step_seq': 14, 'slow_step_count': 4, 'last_step_ms': 0, 'max_step_ms': 0, 'run_batch_started': 0.0}, 108.0))
+            self.assertTrue(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 17, 'slow_step_count': 7, 'last_step_ms': 300, 'max_step_ms': 300, 'run_batch_started': 0.0}, 109.0))
+            # 5) In-flight blocked step qualifies via live age (now - run_batch_started) even with frozen heartbeat.
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'idle', 'step_seq': 17, 'slow_step_count': 7, 'last_step_ms': 0, 'max_step_ms': 0, 'run_batch_started': 0.0}, 110.0))
+            self.assertTrue(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 17, 'slow_step_count': 7, 'last_step_ms': 0, 'max_step_ms': 0, 'run_batch_started': 110.0}, 111.5))
+
+            # 6) Nested run_batch calls in pair_progress.Progress do not corrupt step_seq or last_step_ms.
+            import importlib.util
+            pp_spec = importlib.util.spec_from_file_location('_test_pp', ROOT / 'python/sglang/srt/utils/pair_progress.py')
+            pp = importlib.util.module_from_spec(pp_spec)
+            pp_spec.loader.exec_module(pp)
+            fake_t = [1000.0]
+            class _Evt:
+                def query(self): return True
+            prog = pp.Progress(root, 'decode', 1, event_factory=_Evt, clock=lambda: fake_t[0])
+            prog.ready()
+            with prog.stage('run_batch'):
+                fake_t[0] += 0.1
+                with prog.stage('run_batch'):
+                    fake_t[0] += 0.2
+                fake_t[0] += 0.1
+            self.assertEqual(prog.step_seq, 1)
+            self.assertEqual(prog.last_step_ms, 400)
+            self.assertEqual(prog.run_batch_started, 0.0)
 
     def test_scheduler_stage_metrics_nested_sub_stages_and_thread_isolation(self):
         import contextlib, importlib.util, threading, types
