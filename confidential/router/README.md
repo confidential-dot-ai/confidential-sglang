@@ -16,7 +16,7 @@ DeepSeek-V4.1 launcher runs the router inside the pair pod.
 | `check-image.sh` | Checks a built image: uid 1001, read-only root, launcher present, no CUDA/torch, size |
 | `run_router_tests.sh` | Runs the Rust tests (`cargo test --locked --lib` and `--test reliability_tests`, then `--lib` and `--test wasm_test` with the `wasm` feature) in the pinned build image |
 
-Pins: the Rust 1.90.0 build image and the Python runtime image by digest,
+Pins: the Rust 1.92.0 build image and the Python runtime image by digest,
 Debian packages by `snapshot.debian.org` timestamp (`DEBIAN_SNAPSHOT` for
 the build stage; `RUNTIME_DEBIAN_SNAPSHOT` for the runtime image, whose
 packages are upgraded from it), crates by `sgl-model-gateway/Cargo.lock` (committed; the build uses

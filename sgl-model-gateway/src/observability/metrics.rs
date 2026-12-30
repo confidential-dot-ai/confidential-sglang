@@ -214,6 +214,14 @@ pub(crate) fn init_metrics() {
         "Router request duration by router_type, backend_type, connection_mode, model, endpoint"
     );
     describe_counter!(
+        "smg_input_ids_forwarding_total",
+        "Chats by whether this router sent its rendered prompt ids as input_ids, by outcome"
+    );
+    describe_histogram!(
+        "smg_input_ids_encode_seconds",
+        "Time to render and tokenize a chat whose input_ids were forwarded"
+    );
+    describe_counter!(
         "smg_router_request_errors_total",
         "Router errors by router_type, backend_type, connection_mode, model, endpoint, error_type"
     );
@@ -630,6 +638,16 @@ impl Metrics {
             "streaming" => streaming
         )
         .increment(1);
+    }
+
+    /// Record whether a chat's prompt ids were forwarded as `input_ids`.
+    pub fn record_input_ids_forwarding(outcome: &'static str) {
+        counter!("smg_input_ids_forwarding_total", "outcome" => outcome).increment(1);
+    }
+
+    /// Record the render + tokenize time of a forwarded chat.
+    pub fn record_input_ids_encode(duration: Duration) {
+        histogram!("smg_input_ids_encode_seconds").record(duration.as_secs_f64());
     }
 
     /// Record router request duration.

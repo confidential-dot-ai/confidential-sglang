@@ -45,7 +45,9 @@ def _build_context_sources(text):
             flags = [w for w in words[1:] if w.startswith("--")]
             args = [w for w in words[1:] if not w.startswith("--")]
             if not any(f.startswith("--from=") for f in flags):
-                sources += args[:-1]
+                # A remote ADD source is not in the build context; the
+                # Dockerfile pins it (ADD --checksum).
+                sources += [s for s in args[:-1] if "://" not in s]
         elif keyword == "RUN":
             for word in words[1:]:
                 if not word.startswith("--mount="):
@@ -66,6 +68,11 @@ def test_every_build_context_source_is_an_input(dockerfile):
     assert sources, f"no build-context source parsed from {dockerfile}"
     missing = [s for s in sources if not _covered(s)]
     assert not missing, f"add to confidential/ci/image-inputs.txt: {missing}"
+
+
+def test_the_parser_skips_remote_add_sources():
+    text = "FROM x\nADD --checksum=sha256:00 https://example.com/f /f\nADD local /l\n"
+    assert _build_context_sources(text) == ["local"]
 
 
 def test_the_parser_sees_copies_and_bind_mounts():

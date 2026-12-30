@@ -40,12 +40,12 @@ license = "Apache-2.0"
 repository = "https://github.com/ai-dynamo/frontend-crates.git"
 
 [features]
-baseten = ["dep:basetenkenizer"]
+# Patched: no `baseten` (basetenkenizer, pcre2) and no Ergo (sentencepiece)
+# backend; their dependencies are removed and their code is cfg-ed out.
 default = [
     "parallel",
     "hf",
     "fastokens",
-    "baseten",
 ]
 fastokens = [
     "dep:fastokens",
@@ -66,11 +66,6 @@ version = "1"
 
 [dependencies.base64]
 version = "0.22"
-
-[dependencies.basetenkenizer]
-version = "0.2.8"
-optional = true
-default-features = false
 
 [dependencies.blake3]
 version = "1"
@@ -95,10 +90,6 @@ optional = true
 
 [dependencies.rustc-hash]
 version = "1.1"
-
-[dependencies.sentencepiece]
-version = "0.14.0"
-features = ["static"]
 
 [dependencies.serde]
 version = "1"

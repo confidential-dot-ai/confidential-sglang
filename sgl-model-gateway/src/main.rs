@@ -215,6 +215,24 @@ struct CliArgs {
     #[arg(long, help_heading = "PD Disaggregation")]
     decode_dispatch_limit: Option<usize>,
 
+    /// Model directory (tokenizer.json, tokenizer_config.json, config.json) to
+    /// render and tokenize chats with; PD chats then carry `input_ids` so the
+    /// workers skip their own render and tokenize
+    #[arg(long, help_heading = "PD Disaggregation")]
+    input_ids_tokenizer_dir: Option<String>,
+
+    /// Model id the chat renderer is chosen for (default: the directory)
+    #[arg(long, help_heading = "PD Disaggregation")]
+    input_ids_model_id: Option<String>,
+
+    /// Encode input_ids with fastokens
+    #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
+    input_ids_tokenizer_fast: bool,
+
+    /// Prefix-tokenization cache for input_ids, in MiB (0 disables it)
+    #[arg(long, default_value_t = 1024, help_heading = "PD Disaggregation")]
+    input_ids_l1_cache_mb: usize,
+
     /// Timeout in seconds for worker startup and registration
     #[arg(long, default_value_t = 1800, help_heading = "PD Disaggregation")]
     worker_startup_timeout_secs: u64,
@@ -1121,6 +1139,12 @@ impl CliArgs {
             )
             .maybe_rate_limit_tokens_per_second(self.rate_limit_tokens_per_second)
             .maybe_decode_dispatch_limit(self.decode_dispatch_limit)
+            .input_ids_tokenizer(
+                self.input_ids_tokenizer_dir.clone(),
+                self.input_ids_model_id.clone(),
+                self.input_ids_tokenizer_fast,
+                self.input_ids_l1_cache_mb,
+            )
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())

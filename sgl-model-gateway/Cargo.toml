@@ -38,6 +38,10 @@ name = "amg"
 path = "src/main.rs"
 
 [dependencies]
+# Chat prompt ids as the engine encodes them (adapted from sglang sgl-router
+# src/tokenizer at 60d23a1ef6; see vendor/sgl-prompt-ids), for
+# --input-ids-tokenizer-dir.
+sgl-prompt-ids = { path = "vendor/sgl-prompt-ids" }
 notify = "8.2.0"
 clap = { version = "4", features = ["derive", "env"] }
 axum = { version = "0.8.6", features = ["macros", "ws", "tracing"] }
@@ -221,6 +225,9 @@ inherits = "dev"
 opt-level = 1
 
 [patch.crates-io]
+# Without the sentencepiece and basetenkenizer backends (see
+# vendor/dynamo-tokenizers/PATCHED.md).
+dynamo-tokenizers = { path = "vendor/dynamo-tokenizers" }
 # openai-protocol 1.0.0 plus `forced_text` on ChatCompletionRequest, so the
 # router forwards Oracle-decoding requests (recipes/deepseek-v41/loadtest).
 # The crate's chat request has no catch-all field; unknown fields are dropped.

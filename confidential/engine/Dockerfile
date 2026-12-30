@@ -33,14 +33,15 @@ FROM nvcr.io/nvidia/k8s/dcgm-exporter@sha256:6cb85cec88759cd5c71565db2dc9b77588a
 
 # The router wheel of this checkout's sgl-model-gateway: the same stage as
 # confidential/router/Dockerfile (keep the two identical).
-FROM docker.io/library/rust@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS router-wheel
+FROM docker.io/library/rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS router-wheel
 ARG DEBIAN_SNAPSHOT=20261104T000000Z
 ARG SOURCE_DATE_EPOCH
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     CARGO_NET_RETRY=10
-# Rust 1.90.0 on Debian 12, as sgl-model-gateway/rust-toolchain.toml asks.
+# Rust 1.92.0 on Debian 12, as sgl-model-gateway/rust-toolchain.toml asks
+# (dynamo-tokenizers needs 1.91+).
 RUN test -n "${SOURCE_DATE_EPOCH}" \
     && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
         "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT}" > /etc/apt/sources.list \
@@ -57,6 +58,9 @@ WORKDIR /src
 COPY sgl-model-gateway /src/sgl-model-gateway
 COPY confidential/router/canonicalize_wheel.py /inputs/canonicalize_wheel.py
 ENV RUSTFLAGS="--remap-path-prefix=/src=/usr/src/sglang --remap-path-prefix=/usr/local/cargo/registry=/usr/src/cargo-registry"
+# pcre2-sys (fastokens' regex pre-tokenizer) links a system libpcre2-8 when
+# pkg-config finds one; build its bundled, crate-pinned PCRE2 10.46 instead.
+ENV PCRE2_SYS_STATIC=1
 RUN test -f sgl-model-gateway/Cargo.lock \
     && /opt/build/bin/maturin build --locked --release --features vendored-openssl \
         --manifest-path sgl-model-gateway/bindings/python/Cargo.toml --out /out \

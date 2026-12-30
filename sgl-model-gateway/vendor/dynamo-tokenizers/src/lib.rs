@@ -4,6 +4,7 @@
 #[cfg(feature = "baseten")]
 pub mod basetenkenizer;
 pub mod cache;
+#[cfg(feature = "ergo")]
 pub mod ergo;
 #[cfg(feature = "fastokens")]
 pub mod fastokens;
@@ -29,6 +30,7 @@ pub use cache::{
     CacheTokenUsage, CacheTokenUsageFn, CachedTokenizer, L1CacheStats, OrdinaryChunking,
     SharedTokenizerCache, SharedTokenizerCacheStats,
 };
+#[cfg(feature = "ergo")]
 pub use ergo::{ErgoControlProtocol, ErgoTokenizer};
 #[cfg(feature = "fastokens")]
 pub use fastokens::{FastTikTokenTokenizer, FastTokenizer};
@@ -647,6 +649,7 @@ pub fn create_tokenizer_from_file_with_options(
     use traits::Tokenizer as _;
 
     let path = Path::new(file_path);
+    #[cfg(feature = "ergo")]
     if path
         .file_name()
         .is_some_and(|name| name == "tokenizer.model")
