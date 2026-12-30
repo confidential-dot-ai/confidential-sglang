@@ -14,6 +14,7 @@ import tempfile
 import threading
 import types
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -40,6 +41,8 @@ class FakeHub(http.server.BaseHTTPRequestHandler):
     failures: dict[str, list[int]] = {}
     ranged: list[tuple[str, int, int]] = []
     ranges = True
+    # The next range of a file ends after this many bytes, before its Content-Length.
+    cut: dict[str, int] = {}
 
     def do_GET(self) -> None:  # noqa: N802
         self.requests.append(self.path)
@@ -77,7 +80,9 @@ class FakeHub(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Range", f"bytes {start}-{start + len(part) - 1}/{len(body)}")
                 self.send_header("Content-Length", str(len(part)))
                 self.end_headers()
-                self.wfile.write(part)
+                cut = self.cut.pop(self.path[len(prefix):], None)
+                self.close_connection = cut is not None
+                self.wfile.write(part[:cut])
                 return
         else:
             self.send_error(404)
@@ -98,6 +103,7 @@ class FetchModelTests(unittest.TestCase):
         FakeHub.failures = {}
         FakeHub.ranged = []
         FakeHub.ranges = True
+        FakeHub.cut = {}
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeHub)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -221,6 +227,38 @@ class FetchModelTests(unittest.TestCase):
         self.assertEqual(0, self.fetch().returncode)
         self.assertEqual(body, (self.cache / "model.safetensors").read_bytes())
 
+    def test_a_small_file_is_written_only_once_it_matches(self) -> None:
+        FakeHub.files["config.json"] = b"X" + FILES["config.json"][1:]
+        # Print every path that fetch-model opens.
+        traced = ("import runpy, sys; sys.argv = sys.argv[1:]; "
+                  "sys.addaudithook(lambda event, args: event == 'open' and print('open', args[0], file=sys.stderr)); "
+                  "runpy.run_path(sys.argv[0], run_name='__main__')")
+        result = subprocess.run(["python3", "-c", traced, str(FETCH), "--endpoint", self.endpoint, "fetch",
+                                 "--path", str(self.cache), "--manifest", str(self.manifest),
+                                 "--manifest-sha256", self.digest, "--revision-metadata", METADATA],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(1, result.returncode)
+        self.assertIn("config.json: the download does not match the manifest", result.stderr)
+        self.assertIn(f"open {self.cache}/tokenizer_config.json.partial", result.stderr)
+        self.assertNotIn(f"open {self.cache}/config.json", result.stderr)
+
+    def test_small_files_share_a_bounded_amount_of_memory(self) -> None:
+        # No file matches: a failed file must not stay in memory either.
+        size, count = 1 << 20, 40
+        body = bytes(size)
+        FakeHub.files = {f"cache/{index}.bin": body for index in range(count)}
+        module = self.module(chunk=size)
+        module.MEMORY = 4 * size
+        jobs = [(name, f"/{REPOSITORY}/resolve/{REVISION}/{name}", self.cache / f"{index}.bin", "0" * 64, size)
+                for index, name in enumerate(FakeHub.files)]
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with self.assertRaises(module.FetchError) as caught:
+            module.download_all(module.Endpoints([self.endpoint]), jobs)
+        self.assertEqual("digest_mismatch", caught.exception.error_class)
+        self.assertEqual(count, len(self.downloads()))
+        self.assertLess(tracemalloc.get_traced_memory()[1], count * size // 2)
+        self.assertEqual([], list(self.cache.iterdir()))
 
     def events(self, result: subprocess.CompletedProcess[bytes]) -> list[dict]:
         """fetch's stdout: one fixed event per line, with no URL, path or response text in it."""
@@ -315,7 +353,7 @@ class FetchModelTests(unittest.TestCase):
         with mock.patch.object(module.urllib.request, "urlopen", return_value=Broken()), \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(module.FetchError) as caught:
-                module.fetch_range(endpoints, "config.json", "/x", 0, 0, 9, True)
+                module.fetch_range(endpoints, "config.json", "/x", memoryview(bytearray(10)), 0, 9)
         self.assertEqual("connection", caught.exception.error_class)
         self.assertEqual(["model_fetch_retry"], [json.loads(line)["event"] for line in output.getvalue().splitlines()])
 
@@ -327,6 +365,19 @@ class FetchModelTests(unittest.TestCase):
         spans = sorted((start, end) for name, start, end in FakeHub.ranged if name == "model.safetensors")
         self.assertEqual([(start, min(len(body), start + 1000) - 1) for start in range(0, len(body), 1000)], spans)
         self.assertEqual(["model_fetch_started", "model_fetch_complete"], [event["event"] for event in events])
+
+    def test_a_retry_of_a_range_asks_only_for_the_missing_bytes(self) -> None:
+        FakeHub.cut = {"model.safetensors": 400}
+        code, events = self.fetch_in_process(self.endpoint)
+        self.assertEqual(0, code)
+        self.assertEqual(FILES["model.safetensors"], (self.cache / "model.safetensors").read_bytes())
+        self.assertEqual(["model_fetch_started", "model_fetch_retry", "model_fetch_complete"],
+                         [event["event"] for event in events])
+        (_name, start, end), = [span for span in FakeHub.ranged if span[1] % 1000]
+        self.assertEqual((400, 999), (start % 1000, end % 1000))
+        # Every range starts once.
+        starts = [start for _name, start, _end in FakeHub.ranged]
+        self.assertEqual(sorted(set(starts)), sorted(starts))
 
     def test_a_dead_first_endpoint_falls_back_to_the_next(self) -> None:
         with socket.socket() as closed:
