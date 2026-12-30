@@ -37,6 +37,15 @@ mod half_started_pair_tests {
             }
         };
 
+        // A regular worker (POST /workers defaults to it) is no use to a PD router.
+        context.worker_registry.register(Arc::new(
+            BasicWorkerBuilder::new("http://regular:8000")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        ));
+        assert_eq!(status("/readiness").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status("/health_generate").await, StatusCode::SERVICE_UNAVAILABLE);
+
         for (url, worker_type, expected) in [
             (
                 "http://prefill:8000",

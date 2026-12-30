@@ -125,7 +125,9 @@ fn can_serve(state: &AppState, healthy_workers: &[&Arc<dyn Worker>]) -> bool {
                 prefill_groups.insert(group(w, igw));
             }
             WorkerType::Decode => {}
-            _ => return true,
+            // Only an IGW router has a router for other workers.
+            _ if igw => return true,
+            _ => {}
         }
     }
     healthy_workers.iter().any(|w| {
