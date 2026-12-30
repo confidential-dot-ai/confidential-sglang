@@ -306,6 +306,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn prefill_cost_routing(mut self, enable: bool) -> Self {
+        self.config.prefill_cost_routing = enable;
+        self
+    }
+
     // ==================== Circuit Breaker ====================
 
     pub fn circuit_breaker_config(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {

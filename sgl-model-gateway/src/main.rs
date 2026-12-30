@@ -445,6 +445,10 @@ struct CliArgs {
     #[arg(long, help_heading = "Routing Policy")]
     prefill_load_poll_ms: Option<u64>,
 
+    /// With --prefill-load-poll-ms: route every cache_aware request, cache hits included, to the worker where waiting uncached tokens plus this request's uncached tokens (after its prefix match there) is least
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    prefill_cost_routing: bool,
+
     // ==================== Circuit Breaker ====================
     /// Number of failures before circuit opens
     #[arg(long, default_value_t = 10, help_heading = "Circuit Breaker")]
@@ -1142,6 +1146,7 @@ impl CliArgs {
             .retries(!self.disable_retries)
             .retry_prefill_busy(self.retry_prefill_busy)
             .maybe_prefill_load_poll_ms(self.prefill_load_poll_ms)
+            .prefill_cost_routing(self.prefill_cost_routing)
             .circuit_breaker(!self.disable_circuit_breaker)
             .enable_wasm(self.enable_wasm)
             .igw(self.enable_igw)

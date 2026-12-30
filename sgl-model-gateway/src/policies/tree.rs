@@ -618,6 +618,36 @@ impl Tree {
         }
     }
 
+    /// How many leading characters of `text` each tenant holds, in one walk and
+    /// without touching access times (a read for routing, not a use).
+    pub fn matched_chars_by_tenant(&self, text: &str) -> HashMap<String, usize> {
+        let mut matched = HashMap::new();
+        let mut remaining = text;
+        let mut matched_chars = 0;
+        let mut curr = Arc::clone(&self.root);
+        while !remaining.is_empty() {
+            let first_char = remaining.chars().next().unwrap();
+            let Some(child) = curr.children.get(&first_char).map(|e| e.value().clone()) else {
+                break;
+            };
+            let child_text = child.text.read().unwrap();
+            let shared = shared_prefix_count(remaining, child_text.as_str());
+            let full = shared == child_text.char_count();
+            drop(child_text);
+            matched_chars += shared;
+            remaining = advance_by_chars(remaining, shared);
+            // A tenant on a node holds the whole path down to it.
+            for entry in child.tenant_last_access_time.iter() {
+                matched.insert(entry.key().to_string(), matched_chars);
+            }
+            curr = child;
+            if !full {
+                break;
+            }
+        }
+        matched
+    }
+
     /// Make `tenant` the one a match of `text` resolves to, if `tenant` holds
     /// the node `text` ends in. A request retried on another worker was inserted
     /// for both; its next turn should follow the worker that actually has it.

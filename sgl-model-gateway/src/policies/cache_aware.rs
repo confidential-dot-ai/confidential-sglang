@@ -129,6 +129,8 @@ struct PrefillLoads {
     polled: std::collections::HashMap<String, isize>,
     polled_at: Option<std::time::Instant>,
     sent: std::collections::HashMap<String, Vec<(std::time::Instant, isize)>>,
+    /// `--prefill-cost-routing`: cache hits are routed by cost too.
+    cost_routing: bool,
 }
 
 /// Polled loads older than this are not used (the poller stopped answering).
@@ -137,8 +139,9 @@ const PREFILL_LOAD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs
 const CHARS_PER_TOKEN: f32 = 4.0;
 
 impl PrefillLoads {
-    fn update(&mut self, loads: &std::collections::HashMap<String, isize>) {
+    fn update(&mut self, loads: &std::collections::HashMap<String, isize>, cost_routing: bool) {
         let now = std::time::Instant::now();
+        self.cost_routing = cost_routing;
         self.polled = loads.clone();
         self.polled_at = Some(now);
         // A dispatch before this poll is in its result (or done); keep only later ones.
@@ -148,14 +151,13 @@ impl PrefillLoads {
         });
     }
 
-    /// The healthy candidate with the least waiting plus just-sent uncached
-    /// tokens (random among ties), recording `estimate` against it; None when
-    /// the poll is stale or misses a candidate.
+    /// The candidate with the least waiting plus just-sent plus this request's
+    /// own uncached tokens there (random among ties), recording the latter
+    /// against it; None when the poll is stale or misses a candidate.
     fn pick(
         &mut self,
         workers: &[Arc<dyn Worker>],
-        candidates: &[usize],
-        estimate: isize,
+        candidates: &[(usize, isize)],
     ) -> Option<usize> {
         let fresh = self
             .polled_at
@@ -163,28 +165,27 @@ impl PrefillLoads {
         if !fresh {
             return None;
         }
-        let loads: Vec<(usize, isize)> = candidates
+        let costs: Vec<(usize, isize, isize)> = candidates
             .iter()
-            .map(|&idx| {
+            .map(|&(idx, uncached)| {
                 let url = workers[idx].url();
                 let polled = *self.polled.get(url)?;
                 let sent: isize = self
                     .sent
                     .get(url)
                     .map_or(0, |sent| sent.iter().map(|(_, n)| n).sum());
-                Some((idx, polled + sent))
+                Some((idx, polled + sent + uncached, uncached))
             })
             .collect::<Option<_>>()?;
-        let min = loads.iter().map(|&(_, load)| load).min()?;
-        let idx = loads
-            .iter()
-            .filter(|&&(_, load)| load == min)
-            .map(|&(idx, _)| idx)
+        let min = costs.iter().map(|&(_, cost, _)| cost).min()?;
+        let (idx, _, uncached) = costs
+            .into_iter()
+            .filter(|&(_, cost, _)| cost == min)
             .choose(&mut rand::rng())?;
         self.sent
             .entry(workers[idx].url().to_string())
             .or_default()
-            .push((std::time::Instant::now(), estimate.max(0)));
+            .push((std::time::Instant::now(), uncached.max(0)));
         Some(idx)
     }
 }
@@ -519,8 +520,33 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             let tenant_excluded = info.excluded.iter().any(|url| **url == *result.tenant);
             let cache_hit = match_rate > self.config.cache_threshold && !tenant_excluded;
 
+            // --prefill-cost-routing: the worker where this request would start
+            // soonest, counting what each one already has of it cached.
+            let cost_pick = {
+                let mut loads = self.prefill_loads.lock().unwrap();
+                if loads.cost_routing {
+                    let matched = tree.matched_chars_by_tenant(text);
+                    let candidates: Vec<(usize, isize)> = healthy_indices
+                        .iter()
+                        .map(|&idx| {
+                            let cached = matched.get(workers[idx].url()).copied().unwrap_or(0);
+                            let uncached = result.input_char_count.saturating_sub(cached);
+                            (idx, (uncached as f32 / CHARS_PER_TOKEN) as isize)
+                        })
+                        .collect();
+                    loads.pick(workers, &candidates)
+                } else {
+                    None
+                }
+            };
+            let moved_by_cost =
+                cost_pick.is_some_and(|idx| cache_hit && workers[idx].url() != &*result.tenant);
+
             // Select worker without String allocation
-            let selected_idx = if cache_hit {
+            let selected_idx = if let Some(idx) = cost_pick {
+                Metrics::record_prefill_cost_pick(moved_by_cost);
+                Some(idx)
+            } else if cache_hit {
                 // Cache hit path: find worker by URL (compare &str directly, no allocation)
                 let tenant_url: &str = &result.tenant;
                 workers
@@ -531,12 +557,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 // Low cache match with polled prefill loads: the pair with the least
                 // uncached prompt work waiting, counting what this router just sent.
                 let cached = if tenant_excluded { 0.0 } else { match_rate };
-                let uncached = result.input_char_count as f32 * (1.0 - cached);
-                self.prefill_loads.lock().unwrap().pick(
-                    workers,
-                    &healthy_indices,
-                    (uncached / CHARS_PER_TOKEN) as isize,
-                )
+                let uncached =
+                    (result.input_char_count as f32 * (1.0 - cached) / CHARS_PER_TOKEN) as isize;
+                let candidates: Vec<(usize, isize)> =
+                    healthy_indices.iter().map(|&idx| (idx, uncached)).collect();
+                self.prefill_loads
+                    .lock()
+                    .unwrap()
+                    .pick(workers, &candidates)
             } {
                 Metrics::record_low_match_pick("prefill_tokens");
                 Some(idx)
@@ -562,7 +590,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             if let Some(idx) = selected_idx {
                 // Update the tree with this request (use worker URL directly, no allocation)
                 tree.insert(text, workers[idx].url());
-                if tenant_excluded {
+                if tenant_excluded || moved_by_cost {
                     tree.prefer_tenant(text, workers[idx].url());
                 }
 
@@ -639,7 +667,10 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn is_low_cache_match(&self, workers: &[Arc<dyn Worker>], text: &str) -> Option<bool> {
         let tree_key = tree_key_for_worker(workers.first()?.as_ref());
-        let tree = self.trees.get(&tree_key).map(|entry| entry.value().clone())?;
+        let tree = self
+            .trees
+            .get(&tree_key)
+            .map(|entry| entry.value().clone())?;
         let result = tree.prefix_match_with_counts(text);
         if result.input_char_count == 0 {
             return Some(true);
@@ -648,8 +679,15 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         Some(match_rate <= self.config.cache_threshold)
     }
 
-    fn update_prefill_loads(&self, loads: &std::collections::HashMap<String, isize>) {
-        self.prefill_loads.lock().unwrap().update(loads);
+    fn update_prefill_loads(
+        &self,
+        loads: &std::collections::HashMap<String, isize>,
+        cost_routing: bool,
+    ) {
+        self.prefill_loads
+            .lock()
+            .unwrap()
+            .update(loads, cost_routing);
     }
 
     fn needs_request_text(&self) -> bool {
@@ -672,13 +710,15 @@ mod tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, WorkerType};
 
-
     fn three_workers() -> Vec<Arc<dyn Worker>> {
         ["http://a:1", "http://b:1", "http://c:1"]
             .iter()
             .map(|url| {
-                Arc::new(BasicWorkerBuilder::new(*url).worker_type(WorkerType::Regular).build())
-                    as Arc<dyn Worker>
+                Arc::new(
+                    BasicWorkerBuilder::new(*url)
+                        .worker_type(WorkerType::Regular)
+                        .build(),
+                ) as Arc<dyn Worker>
             })
             .collect()
     }
@@ -708,11 +748,14 @@ mod tests {
         let policy = untested_policy();
         let workers = three_workers();
         policy.init_workers(&workers);
-        policy.update_prefill_loads(&std::collections::HashMap::from([
-            ("http://a:1".to_string(), 500_000),
-            ("http://b:1".to_string(), 0),
-            ("http://c:1".to_string(), 120_000),
-        ]));
+        policy.update_prefill_loads(
+            &std::collections::HashMap::from([
+                ("http://a:1".to_string(), 500_000),
+                ("http://b:1".to_string(), 0),
+                ("http://c:1".to_string(), 120_000),
+            ]),
+            false,
+        );
         // 400K characters, no match: ~100K tokens go to b, then b counts them.
         let big = "x".repeat(400_000);
         assert_eq!(pick(&policy, &workers, &big).await, 1);
@@ -722,11 +765,14 @@ mod tests {
         let third = "z".repeat(4_000);
         assert_eq!(pick(&policy, &workers, &third).await, 2);
         // A fresh poll replaces what was sent before it.
-        policy.update_prefill_loads(&std::collections::HashMap::from([
-            ("http://a:1".to_string(), 0),
-            ("http://b:1".to_string(), 300_000),
-            ("http://c:1".to_string(), 300_000),
-        ]));
+        policy.update_prefill_loads(
+            &std::collections::HashMap::from([
+                ("http://a:1".to_string(), 0),
+                ("http://b:1".to_string(), 300_000),
+                ("http://c:1".to_string(), 300_000),
+            ]),
+            false,
+        );
         assert_eq!(pick(&policy, &workers, "w").await, 0);
     }
 
@@ -739,14 +785,25 @@ mod tests {
         let other = "conversation two ".repeat(50);
         let x = pick(&policy, &workers, &first).await;
         // Pin the second conversation to the same worker.
-        let tree = policy.trees.get(&tree_key_for_worker(workers[0].as_ref())).unwrap().clone();
+        let tree = policy
+            .trees
+            .get(&tree_key_for_worker(workers[0].as_ref()))
+            .unwrap()
+            .clone();
         tree.insert(&other, workers[x].url());
         assert_eq!(policy.is_low_cache_match(&workers, &first), Some(false));
-        assert_eq!(policy.is_low_cache_match(&workers, "a new prompt"), Some(true));
+        assert_eq!(
+            policy.is_low_cache_match(&workers, "a new prompt"),
+            Some(true)
+        );
 
         // Worker x refused `first`: the router retries it among the others.
         let refused = [workers[x].url().to_string()];
-        let rest: Vec<_> = workers.iter().filter(|w| w.url() != refused[0]).cloned().collect();
+        let rest: Vec<_> = workers
+            .iter()
+            .filter(|w| w.url() != refused[0])
+            .cloned()
+            .collect();
         let y_url = {
             let idx = policy
                 .select_worker(
@@ -766,7 +823,56 @@ mod tests {
         assert!(tree.get_tenant_char_count().contains_key(workers[x].url()));
         assert_eq!(pick(&policy, &workers, &other).await, x);
         let next_turn = format!("{first} and its next turn");
-        assert_eq!(workers[pick(&policy, &workers, &next_turn).await].url(), y_url);
+        assert_eq!(
+            workers[pick(&policy, &workers, &next_turn).await].url(),
+            y_url
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_routing_moves_a_cache_hit_only_when_the_queue_outweighs_the_cache() {
+        let policy = untested_policy();
+        let workers = three_workers();
+        policy.init_workers(&workers);
+        // A 400K-char (~100K-token) conversation cached on a.
+        let convo = "c".repeat(400_000);
+        let tree = policy
+            .trees
+            .get(&tree_key_for_worker(workers[0].as_ref()))
+            .unwrap()
+            .clone();
+        tree.insert(&convo, workers[0].url());
+        let turn = format!("{convo} next turn");
+        let loads = |a, b, c| {
+            std::collections::HashMap::from([
+                ("http://a:1".to_string(), a),
+                ("http://b:1".to_string(), b),
+                ("http://c:1".to_string(), c),
+            ])
+        };
+        // Without the flag a queue does not move a cache hit.
+        policy.update_prefill_loads(&loads(150_000, 0, 0), false);
+        assert_eq!(pick(&policy, &workers, &turn).await, 0);
+        // a has 60K tokens more waiting, less than the 100K its cache saves: stay.
+        policy.update_prefill_loads(&loads(60_000, 0, 0), true);
+        assert_eq!(pick(&policy, &workers, &turn).await, 0);
+        // 150K more waiting outweighs the cache: move, and the next turn follows.
+        policy.update_prefill_loads(&loads(150_000, 0, 0), true);
+        let moved = pick(&policy, &workers, &turn).await;
+        assert_ne!(moved, 0);
+        policy.update_prefill_loads(&loads(0, 0, 0), false);
+        let next = format!("{turn} and one more");
+        assert_eq!(pick(&policy, &workers, &next).await, moved);
+    }
+
+    #[test]
+    fn matched_chars_by_tenant_counts_each_tenants_prefix() {
+        let tree = Tree::new();
+        tree.insert("shared prefix then alpha", "a");
+        tree.insert("shared prefix then beta", "b");
+        let matched = tree.matched_chars_by_tenant("shared prefix then alpha and more");
+        assert_eq!(matched.get("a"), Some(&"shared prefix then alpha".len()));
+        assert_eq!(matched.get("b"), Some(&"shared prefix then ".len()));
     }
 
     #[tokio::test]
@@ -774,17 +880,20 @@ mod tests {
         let workers = three_workers();
         let mut loads = PrefillLoads::default();
         // Never polled.
-        assert_eq!(loads.pick(&workers, &[0, 1, 2], 10), None);
+        assert_eq!(loads.pick(&workers, &[(0, 10), (1, 10), (2, 10)]), None);
         // A poll that misses a candidate.
-        loads.update(&std::collections::HashMap::from([
-            ("http://a:1".to_string(), 0),
-            ("http://b:1".to_string(), 0),
-        ]));
-        assert_eq!(loads.pick(&workers, &[0, 1, 2], 10), None);
-        assert!(loads.pick(&workers, &[0, 1], 10).is_some());
+        loads.update(
+            &std::collections::HashMap::from([
+                ("http://a:1".to_string(), 0),
+                ("http://b:1".to_string(), 0),
+            ]),
+            false,
+        );
+        assert_eq!(loads.pick(&workers, &[(0, 10), (1, 10), (2, 10)]), None);
+        assert!(loads.pick(&workers, &[(0, 10), (1, 10)]).is_some());
         // A stale poll.
         loads.polled_at = Some(std::time::Instant::now() - PREFILL_LOAD_MAX_AGE * 2);
-        assert_eq!(loads.pick(&workers, &[0, 1], 10), None);
+        assert_eq!(loads.pick(&workers, &[(0, 10), (1, 10)]), None);
     }
 
     #[tokio::test]

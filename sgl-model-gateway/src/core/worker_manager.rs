@@ -281,7 +281,11 @@ impl WorkerManager {
                 })
                 .collect::<Vec<_>>()
         });
-        let answers: Vec<Option<i64>> = future::join_all(futures).await.into_iter().flatten().collect();
+        let answers: Vec<Option<i64>> = future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         PrefillLoad {
             waiting_uncached_tokens: answers.iter().flatten().sum(),
             prefills,
@@ -292,7 +296,11 @@ impl WorkerManager {
     /// `num_waiting_uncached_tokens` from a `/v1/loads` response: the entry of
     /// `dp_rank`, or the sum over `loads[]` for a non-DP worker.
     fn parse_waiting_uncached(json: &Value, dp_rank: Option<usize>) -> Option<i64> {
-        let tokens = |entry: &Value| entry.get("num_waiting_uncached_tokens").and_then(Value::as_i64);
+        let tokens = |entry: &Value| {
+            entry
+                .get("num_waiting_uncached_tokens")
+                .and_then(Value::as_i64)
+        };
         let entries = json.get("loads").and_then(Value::as_array)?;
         let load = match dp_rank {
             Some(rank) => entries
@@ -386,6 +394,8 @@ pub struct LoadMonitor {
     interval: Duration,
     /// `--prefill-load-poll-ms`: how often to read each worker's prefill work.
     prefill_poll: Option<Duration>,
+    /// `--prefill-cost-routing`: policies route cache hits by prefill work too.
+    prefill_cost_routing: bool,
     tx: watch::Sender<HashMap<String, isize>>,
     rx: watch::Receiver<HashMap<String, isize>>,
     monitor_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -407,6 +417,7 @@ impl LoadMonitor {
             client,
             interval: Duration::from_secs(interval_secs),
             prefill_poll: None,
+            prefill_cost_routing: false,
             tx,
             rx,
             monitor_handle: Arc::new(Mutex::new(None)),
@@ -414,8 +425,9 @@ impl LoadMonitor {
         }
     }
 
-    pub fn with_prefill_poll(mut self, poll_ms: Option<u64>) -> Self {
+    pub fn with_prefill_poll(mut self, poll_ms: Option<u64>, cost_routing: bool) -> Self {
         self.prefill_poll = poll_ms.filter(|ms| *ms > 0).map(Duration::from_millis);
+        self.prefill_cost_routing = cost_routing;
         self
     }
 
@@ -451,8 +463,16 @@ impl LoadMonitor {
                 let worker_registry = Arc::clone(&self.worker_registry);
                 let policy_registry = Arc::clone(&self.policy_registry);
                 let client = self.client.clone();
+                let cost_routing = self.prefill_cost_routing;
                 *prefill_guard = Some(tokio::spawn(async move {
-                    Self::prefill_loop(worker_registry, policy_registry, client, poll).await;
+                    Self::prefill_loop(
+                        worker_registry,
+                        policy_registry,
+                        client,
+                        poll,
+                        cost_routing,
+                    )
+                    .await;
                 }));
             }
         }
@@ -466,6 +486,7 @@ impl LoadMonitor {
         policy_registry: Arc<PolicyRegistry>,
         client: reqwest::Client,
         poll: Duration,
+        cost_routing: bool,
     ) {
         let mut timer = tokio::time::interval(poll);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -493,7 +514,7 @@ impl LoadMonitor {
                 Metrics::set_prefill_waiting_uncached_tokens(url, *tokens);
             }
             for policy in policy_registry.get_all_policies() {
-                policy.update_prefill_loads(&loads);
+                policy.update_prefill_loads(&loads, cost_routing);
             }
         }
     }
@@ -590,9 +611,18 @@ mod tests {
             {"dp_rank": 0, "num_waiting_uncached_tokens": 300},
             {"dp_rank": 1, "num_waiting_uncached_tokens": 20}
         ]});
-        assert_eq!(WorkerManager::parse_waiting_uncached(&json, Some(1)), Some(20));
-        assert_eq!(WorkerManager::parse_waiting_uncached(&json, None), Some(320));
-        assert_eq!(WorkerManager::parse_waiting_uncached(&json!({}), None), None);
+        assert_eq!(
+            WorkerManager::parse_waiting_uncached(&json, Some(1)),
+            Some(20)
+        );
+        assert_eq!(
+            WorkerManager::parse_waiting_uncached(&json, None),
+            Some(320)
+        );
+        assert_eq!(
+            WorkerManager::parse_waiting_uncached(&json!({}), None),
+            None
+        );
 
         let full = json!({"waiting_uncached_tokens": 9000, "prefills": 2, "answered": 2});
         assert_eq!(WorkerManager::parse_prefill_load(&full), Some(9000));

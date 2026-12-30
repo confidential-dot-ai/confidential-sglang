@@ -94,6 +94,11 @@ pub struct RouterConfig {
     /// /v1/prefill_load); cache_aware's low-match picks then go by it.
     #[serde(default)]
     pub prefill_load_poll_ms: Option<u64>,
+    /// With prefill_load_poll_ms: cache_aware sends every request (cache hits
+    /// too) to the worker where polled waiting plus this request's uncached
+    /// tokens is least.
+    #[serde(default)]
+    pub prefill_cost_routing: bool,
     /// When true, overrides circuit_breaker.failure_threshold to u32::MAX
     #[serde(default)]
     pub disable_circuit_breaker: bool,
@@ -582,6 +587,7 @@ impl Default for RouterConfig {
             disable_retries: false,
             retry_prefill_busy: false,
             prefill_load_poll_ms: None,
+            prefill_cost_routing: false,
             disable_circuit_breaker: false,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,

@@ -125,6 +125,7 @@ class RouterArgs:
     disable_retries: bool = False
     retry_prefill_busy: bool = False
     prefill_load_poll_ms: Optional[int] = None
+    prefill_cost_routing: bool = False
     # Health check configuration
     health_failure_threshold: int = 3
     health_success_threshold: int = 2
@@ -691,6 +692,14 @@ class RouterArgs:
             help="Read each worker's waiting uncached prefill tokens (a pd-router's "
             "/v1/prefill_load) every this many ms; cache_aware's low-match requests then "
             "go to the worker with the least",
+        )
+        retry_group.add_argument(
+            f"--{prefix}prefill-cost-routing",
+            action="store_true",
+            default=RouterArgs.prefill_cost_routing,
+            help="With --prefill-load-poll-ms: route every cache_aware request, cache hits "
+            "included, to the worker where waiting uncached tokens plus this request's "
+            "uncached tokens (after its prefix match there) is least",
         )
 
         # Circuit breaker configuration

@@ -86,7 +86,12 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 
     /// Update the uncached prompt tokens each worker's prefills have waiting
     /// (`--prefill-load-poll-ms`; a pd-router's `/v1/prefill_load`).
-    fn update_prefill_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+    /// `cost_routing` (`--prefill-cost-routing`): route cache hits by it too.
+    fn update_prefill_loads(
+        &self,
+        _loads: &std::collections::HashMap<String, isize>,
+        _cost_routing: bool,
+    ) {
         // Default: no-op for policies that do not route by prefill work
     }
 

@@ -318,6 +318,10 @@ pub(crate) fn init_metrics() {
         "cache_aware low-match picks by signal: prefill_tokens (--prefill-load-poll-ms) or requests"
     );
     describe_counter!(
+        "smg_router_prefill_cost_picks_total",
+        "--prefill-cost-routing picks; moved=true when a cache hit went to another worker"
+    );
+    describe_counter!(
         "smg_router_prefill_busy_retries_total",
         "pd-router prefill-admission 429s by outcome (--retry-prefill-busy): retried, \
          rescued, refused_again, no_untried_worker, no_retry_budget"
@@ -1108,6 +1112,15 @@ impl Metrics {
 
     pub fn record_low_match_pick(signal: &'static str) {
         counter!("smg_router_low_match_picks_total", "signal" => signal).increment(1);
+    }
+
+    /// A --prefill-cost-routing pick; `moved` when it left the cache-hit worker.
+    pub fn record_prefill_cost_pick(moved: bool) {
+        counter!(
+            "smg_router_prefill_cost_picks_total",
+            "moved" => if moved { "true" } else { "false" }
+        )
+        .increment(1);
     }
 
     /// Record what happened to a pd-router's prefill-admission 429.
