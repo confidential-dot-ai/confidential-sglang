@@ -37,6 +37,7 @@ def _sampling_info(**overrides):
         is_all_greedy=False,
         need_top_k_sampling=False,
         need_top_p_sampling=False,
+        need_min_p_sampling=False,
         has_custom_logit_processor=False,
         acc_additive_penalties=None,
         acc_scaling_penalties=None,
@@ -80,6 +81,48 @@ def test_routes_only_all_sampled_static_steps():
     assert _eligible(worker, info, sim_bonus=info)
     assert not _eligible(_worker(enabled=False), _sampling_info())
     assert not _eligible(_worker(mode="compact"), _sampling_info())
+
+
+def test_region_sampling_info_carries_what_the_accept_reads(monkeypatch):
+    """The region hands the eager accept a GraphSamplingInfo; every field the accept
+    reads of a SamplingBatchInfo must be on it (need_min_p_sampling was not, and the
+    region crashed at its first warm-up step). Runs the real accept on CPU up to the
+    rejection kernel, which is stubbed."""
+    from sglang.kernels.ops.speculative.dspark import dspark_accept
+
+    reached = []
+    monkeypatch.setattr(
+        dspark_accept,
+        "chain_speculative_sampling_triton",
+        lambda **kwargs: reached.append(sorted(kwargs)),
+    )
+    bs, vocab = 3, 64
+    gen = torch.Generator().manual_seed(0)
+    cand = torch.randint(0, vocab, (bs, STRIDE), generator=gen)
+    temps = torch.full((bs,), 0.7)
+    block = DraftBlockResult(
+        draft_tokens=cand[:, 1:],
+        corrected_logits=torch.randn(bs, GAMMA, vocab, generator=gen),
+        greedy_mask=torch.zeros(bs, dtype=torch.bool),
+        temperatures=temps,
+        greedy_draft=False,
+    )
+    try:
+        dspark_verify.accept_draft_tokens(
+            candidates=cand,
+            target_logits=torch.randn(bs * STRIDE, vocab, generator=gen),
+            draft_block=block,
+            sampling_info=sag.GraphSamplingInfo(temperatures=temps.view(bs, 1)),
+            draft_input=None,
+            gamma=GAMMA,
+            verify_num_draft_tokens=STRIDE,
+            rejection_noise=None,
+        )
+    except AttributeError:
+        raise
+    except Exception:  # past the kernel: the stub leaves its outputs unfilled
+        pass
+    assert reached, "the accept never reached the rejection kernel"
 
 
 # ---------------------------------------------------------------- GPU parity
