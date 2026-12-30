@@ -339,6 +339,11 @@ class SnapshotPrivacyTests(unittest.TestCase):
             self.assertFalse(sup.should_sample_slow_prefill({'worker_state': 'idle', 'run_batch_started': 120.0, 'stage_started': 120.0}, 140.0))
             # Tracked non-run_batch stage force-publishes stage_started when busy with last published stage_started=0.0.
             fake_t[0] += 0.6
+            prog2.publish()
+            rec_before_stage = json.loads((root / 'decode-2.json').read_text())
+            self.assertEqual(rec_before_stage['state'], 'busy')
+            self.assertEqual(rec_before_stage['stage_started'], 0.0)
+            fake_t[0] += 0.005  # within 0.5s throttle window so only force_stage=True can write
             with prog2.stage('get_next_batch_to_run'):
                 rec_stage = json.loads((root / 'decode-2.json').read_text())
                 self.assertAlmostEqual(rec_stage['stage_started'], fake_t[0])

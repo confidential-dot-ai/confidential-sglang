@@ -745,11 +745,12 @@ class SchedulerDisaggregationPrefillMixin:
         candidates = [req for req in self.waiting_queue if not is_aborted(req)]
         if not candidates:
             return
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in candidates],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender for req in candidates],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
         failed = set()
         for req, poll in zip(candidates, polls):
             if poll == KVPoll.Failed:
@@ -1671,11 +1672,12 @@ class SchedulerDisaggregationPrefillMixin:
         Returns True if bootstrap is finished."""
         if not req.pending_bootstrap:
             return True
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
         return self.handle_pending_bootstrap(req, polls[0])
 
     def process_prefill_chunk(
