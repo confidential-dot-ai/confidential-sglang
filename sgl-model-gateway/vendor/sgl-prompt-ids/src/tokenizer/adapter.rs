@@ -4,9 +4,10 @@
 use anyhow::{Context, Result};
 use dynamo_tokenizers::{
     create_tokenizer_from_file, create_tokenizer_from_file_with_options, traits,
-    traits::DecodeResult, CacheTokenUsage, CachedTokenizer, EncodeSegment, Encoding,
-    FastTikTokenTokenizer, FastTokenizer, TokenIdType, Tokenizer, TokenizerOptions,
+    traits::DecodeResult, CacheTokenUsage, CachedTokenizer, Tokenizer, TokenizerOptions,
 };
+#[cfg(feature = "fast")]
+use dynamo_tokenizers::{EncodeSegment, Encoding, FastTikTokenTokenizer, FastTokenizer, TokenIdType};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -220,18 +221,22 @@ fn with_l1(
 /// encodes differently from the engine: U+017F (long s) right after an apostrophe,
 /// which tiktoken's `(?i:'s)` case-folds into the contraction and fastokens' scanner
 /// does not. Every other input encodes on fastokens.
+#[cfg(feature = "fast")]
 struct GuardedFastTiktoken {
     fast: FastTikTokenTokenizer,
     reference: Arc<dyn traits::Tokenizer>,
 }
 
 /// UTF-8 of U+017F.
+#[cfg(feature = "fast")]
 const LONG_S: [u8; 2] = [0xC5, 0xBF];
 
+#[cfg(feature = "fast")]
 fn has_long_s(text: &str) -> bool {
     text.as_bytes().windows(2).any(|w| w == LONG_S)
 }
 
+#[cfg(feature = "fast")]
 impl traits::Encoder for GuardedFastTiktoken {
     fn encode(&self, input: &str) -> Result<Encoding> {
         if has_long_s(input) {
@@ -254,12 +259,14 @@ impl traits::Encoder for GuardedFastTiktoken {
     }
 }
 
+#[cfg(feature = "fast")]
 impl traits::Decoder for GuardedFastTiktoken {
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<DecodeResult> {
         self.fast.decode(token_ids, skip_special_tokens)
     }
 }
 
+#[cfg(feature = "fast")]
 impl traits::Tokenizer for GuardedFastTiktoken {
     fn validate_prefix_cache(&self) -> Result<()> {
         self.fast.validate_prefix_cache()
@@ -279,16 +286,28 @@ impl traits::Tokenizer for GuardedFastTiktoken {
 }
 
 /// Build the encoder for `backend`; `fast` falls back to the default backend for the
-/// file type when fastokens cannot load it.
+/// file type when fastokens cannot load it, and is an error in a build without the
+/// `fast` feature (no fastokens, so no pcre2).
 fn encoder(
     path: &str,
     backend: TokenizerBackend,
 ) -> Result<(Arc<dyn traits::Tokenizer>, EncodeBackend)> {
+    if backend == TokenizerBackend::Fast {
+        #[cfg(feature = "fast")]
+        return fast_encoder(path);
+        #[cfg(not(feature = "fast"))]
+        anyhow::bail!("this build has no fastokens backend (sgl-prompt-ids feature `fast`)");
+    }
+    if !path.ends_with(".json") {
+        return Ok((create_tokenizer_from_file(path)?, EncodeBackend::Tiktoken));
+    }
+    Ok((create_tokenizer_from_file(path)?, EncodeBackend::Hf))
+}
+
+#[cfg(feature = "fast")]
+fn fast_encoder(path: &str) -> Result<(Arc<dyn traits::Tokenizer>, EncodeBackend)> {
     if !path.ends_with(".json") {
         let reference = create_tokenizer_from_file(path)?;
-        if backend != TokenizerBackend::Fast {
-            return Ok((reference, EncodeBackend::Tiktoken));
-        }
         return match FastTikTokenTokenizer::from_file_auto(path) {
             Ok(fast) => Ok((
                 Arc::new(GuardedFastTiktoken { fast, reference }),
@@ -301,18 +320,15 @@ fn encoder(
             }
         };
     }
-    if backend == TokenizerBackend::Fast {
-        match FastTokenizer::from_file(path) {
-            Ok(t) => return Ok((Arc::new(t), EncodeBackend::Fast)),
-            Err(e) => tracing::warn!(path, error = %format!("{e:#}"),
-                "fastokens cannot load this tokenizer; encoding on hf"),
-        }
-        return Ok((
-            create_tokenizer_from_file(path)?,
-            EncodeBackend::FastFallbackHf,
-        ));
+    match FastTokenizer::from_file(path) {
+        Ok(t) => return Ok((Arc::new(t), EncodeBackend::Fast)),
+        Err(e) => tracing::warn!(path, error = %format!("{e:#}"),
+            "fastokens cannot load this tokenizer; encoding on hf"),
     }
-    Ok((create_tokenizer_from_file(path)?, EncodeBackend::Hf))
+    Ok((
+        create_tokenizer_from_file(path)?,
+        EncodeBackend::FastFallbackHf,
+    ))
 }
 
 /// L1 matches literal spellings, so only unconditional, non-overlapping added tokens

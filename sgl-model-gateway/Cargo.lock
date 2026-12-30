@@ -6926,8 +6926,6 @@ dependencies = [
  "async-stream",
  "dynamo-protocols",
  "dynamo-renderer",
- "dynamo-tokenizers",
- "fastokens",
  "futures",
  "hf-hub 0.4.3",
  "jsonschema",
