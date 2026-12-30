@@ -564,6 +564,21 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Render and tokenize chats in this router and forward `input_ids` (PD).
+    pub fn input_ids_tokenizer(
+        mut self,
+        dir: Option<String>,
+        model_id: Option<String>,
+        fast: bool,
+        l1_cache_mb: usize,
+    ) -> Self {
+        self.config.input_ids_tokenizer_dir = dir;
+        self.config.input_ids_model_id = model_id;
+        self.config.input_ids_tokenizer_fast = fast;
+        self.config.input_ids_l1_cache_mb = l1_cache_mb;
+        self
+    }
+
     pub fn maybe_rate_limit_tokens_per_second(mut self, tokens: Option<i32>) -> Self {
         self.config.rate_limit_tokens_per_second = tokens;
         self

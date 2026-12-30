@@ -104,6 +104,11 @@ class RouterArgs:
     # is a pure concurrency limit.
     rate_limit_tokens_per_second: Optional[int] = None
     decode_dispatch_limit: Optional[int] = None
+    # Render and tokenize chats in the router and forward input_ids (PD).
+    input_ids_tokenizer_dir: Optional[str] = None
+    input_ids_model_id: Optional[str] = None
+    input_ids_tokenizer_fast: bool = False
+    input_ids_l1_cache_mb: int = 1024
     # Refuse chat requests carrying video parts with 400.
     reject_video: bool = False
     # Ceiling on images in flight on this gateway; 429 above it. 0 disables.
@@ -420,6 +425,31 @@ class RouterArgs:
             default=RouterArgs.decode_dispatch_limit,
             help="Max requests per prefill worker in flight to decode; the rest pick their "
             "decode worker when sent (PD mode only)",
+        )
+        pd_group.add_argument(
+            f"--{prefix}input-ids-tokenizer-dir",
+            type=str,
+            default=RouterArgs.input_ids_tokenizer_dir,
+            help="Model directory (tokenizer.json, tokenizer_config.json, config.json) to render "
+            "and tokenize chats with; PD chats then carry input_ids (PD mode only)",
+        )
+        pd_group.add_argument(
+            f"--{prefix}input-ids-model-id",
+            type=str,
+            default=RouterArgs.input_ids_model_id,
+            help="Model id the chat renderer is chosen for (default: the directory)",
+        )
+        pd_group.add_argument(
+            f"--{prefix}input-ids-tokenizer-fast",
+            action="store_true",
+            default=RouterArgs.input_ids_tokenizer_fast,
+            help="Encode input_ids with fastokens",
+        )
+        pd_group.add_argument(
+            f"--{prefix}input-ids-l1-cache-mb",
+            type=int,
+            default=RouterArgs.input_ids_l1_cache_mb,
+            help="Prefix-tokenization cache for input_ids in MiB (0 disables it)",
         )
         pd_group.add_argument(
             f"--{prefix}worker-startup-timeout-secs",

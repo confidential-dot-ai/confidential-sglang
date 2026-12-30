@@ -414,6 +414,10 @@ struct Router {
     queue_timeout_secs: u64,
     rate_limit_tokens_per_second: Option<i32>,
     decode_dispatch_limit: Option<usize>,
+    input_ids_tokenizer_dir: Option<String>,
+    input_ids_model_id: Option<String>,
+    input_ids_tokenizer_fast: bool,
+    input_ids_l1_cache_mb: usize,
     reject_video: bool,
     max_inflight_images: i64,
     max_inflight_megapixels: i64,
@@ -650,6 +654,12 @@ impl Router {
             .maybe_request_id_headers(self.request_id_headers.clone())
             .maybe_rate_limit_tokens_per_second(self.rate_limit_tokens_per_second)
             .maybe_decode_dispatch_limit(self.decode_dispatch_limit)
+            .input_ids_tokenizer(
+                self.input_ids_tokenizer_dir.clone(),
+                self.input_ids_model_id.clone(),
+                self.input_ids_tokenizer_fast,
+                self.input_ids_l1_cache_mb,
+            )
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
@@ -748,6 +758,10 @@ impl Router {
         queue_timeout_secs = 60,
         rate_limit_tokens_per_second = None,
         decode_dispatch_limit = None,
+        input_ids_tokenizer_dir = None,
+        input_ids_model_id = None,
+        input_ids_tokenizer_fast = false,
+        input_ids_l1_cache_mb = 1024,
         reject_video = false,
         max_inflight_images = 0,
         max_inflight_megapixels = 0,
@@ -847,6 +861,10 @@ impl Router {
         queue_timeout_secs: u64,
         rate_limit_tokens_per_second: Option<i32>,
         decode_dispatch_limit: Option<usize>,
+    input_ids_tokenizer_dir: Option<String>,
+    input_ids_model_id: Option<String>,
+    input_ids_tokenizer_fast: bool,
+    input_ids_l1_cache_mb: usize,
         reject_video: bool,
         max_inflight_images: i64,
         max_inflight_megapixels: i64,
@@ -959,6 +977,10 @@ impl Router {
             queue_timeout_secs,
             rate_limit_tokens_per_second,
             decode_dispatch_limit,
+            input_ids_tokenizer_dir,
+            input_ids_model_id,
+            input_ids_tokenizer_fast,
+            input_ids_l1_cache_mb,
             reject_video,
             max_inflight_images,
             max_inflight_megapixels,

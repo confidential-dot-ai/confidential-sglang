@@ -28,6 +28,19 @@ pub struct RouterConfig {
     pub dp_aware: bool,
     #[serde(default)]
     pub decode_dispatch_limit: Option<usize>,
+    /// Model directory (tokenizer.json, tokenizer_config.json, config.json) to
+    /// render and tokenize chats with; PD chats then carry `input_ids`.
+    #[serde(default)]
+    pub input_ids_tokenizer_dir: Option<String>,
+    /// Model id the renderer is chosen for (default: the directory).
+    #[serde(default)]
+    pub input_ids_model_id: Option<String>,
+    /// Encode with fastokens instead of Hugging Face tokenizers.
+    #[serde(default)]
+    pub input_ids_tokenizer_fast: bool,
+    /// Prefix-tokenization (L1) cache budget in MiB; 0 disables it.
+    #[serde(default = "default_input_ids_l1_cache_mb")]
+    pub input_ids_l1_cache_mb: usize,
     pub api_key: Option<String>,
     /// Refuse chat requests carrying video parts. Set when the deployment has
     /// declared that it does not accept video traffic.
@@ -548,6 +561,10 @@ impl Default for RouterConfig {
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
             decode_dispatch_limit: None,
+            input_ids_tokenizer_dir: None,
+            input_ids_model_id: None,
+            input_ids_tokenizer_fast: false,
+            input_ids_l1_cache_mb: default_input_ids_l1_cache_mb(),
             api_key: None,
             reject_video: false,
             max_inflight_images: 0,
@@ -1430,4 +1447,8 @@ mod tests {
             _ => panic!("Expected RoundRobin for regular mode"),
         }
     }
+}
+
+fn default_input_ids_l1_cache_mb() -> usize {
+    1024
 }

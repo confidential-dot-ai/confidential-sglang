@@ -42,7 +42,7 @@ def kubeconfig_loader_calls():
 class RouterRecipeTests(unittest.TestCase):
     def test_every_base_image_is_pinned_by_digest(self):
         froms = re.findall(r"^FROM\s+(\S+)", DOCKERFILE, re.M)
-        self.assertEqual(len(froms), 2)
+        self.assertEqual(len(froms), 3)
         for image in froms:
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
