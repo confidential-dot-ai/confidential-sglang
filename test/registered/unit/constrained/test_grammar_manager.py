@@ -15,7 +15,11 @@ Usage:
     python -m pytest test_grammar_manager.py -v
 """
 
+import gc
+import json
 import os
+import threading
+import time
 import unittest
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -34,8 +38,12 @@ from sglang.srt.constrained.reasoner_grammar_backend import (
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
 )
-from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+from sglang.srt.constrained.xgrammar_backend import (
+    XGrammarGrammar,
+    XGrammarGrammarBackend,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_MODEL_END_SAMPLING,
@@ -1057,6 +1065,118 @@ class TestStrictReasoningPaths(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0].grammar, InvalidGrammarObject)
         req.set_finish_with_abort.assert_called_once()
+
+
+def _make_ascii_xgrammar_backend():
+    vocab = [chr(token_id) for token_id in range(128)] + ["</s>"]
+    info = TokenizerInfo(vocab, stop_token_ids=[128])
+    tokenizer = SimpleNamespace(init_xgrammar=lambda: (info, None))
+    return XGrammarGrammarBackend(tokenizer, len(vocab))
+
+
+def _distinct_schema(i: int) -> str:
+    properties = {f"field_{i}_{j}": {"type": "string"} for j in range(8)}
+    return json.dumps({"type": "object", "properties": properties})
+
+
+class TestGrammarCompileOffSchedulerLoop(unittest.TestCase):
+    """New grammars compile on a small pool, never on the scheduler thread."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _make_mgr(self):
+        enter_override(
+            self, get_context().override_server_args(skip_tokenizer_init=True)
+        )
+        mgr = GrammarManager(_make_scheduler())
+        mgr.grammar_backend = _make_ascii_xgrammar_backend()
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.005
+        return mgr
+
+    def test_burst_of_distinct_schemas_does_not_stall_scheduler_steps(self):
+        mgr = self._make_mgr()
+        backend = mgr.grammar_backend
+        compile_one = backend._init_value_dispatch
+        lock = threading.Lock()
+        running, peak, threads = 0, 0, set()
+
+        def slow_compile(key, require_reasoning):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+                threads.add(threading.current_thread().name)
+            try:
+                time.sleep(0.05)  # a large tool set compiles for seconds
+                return compile_one(key, require_reasoning)
+            finally:
+                with lock:
+                    running -= 1
+
+        backend._init_value_dispatch = slow_compile
+        size_threads = []
+        memory_size_bytes = XGrammarGrammar.memory_size_bytes
+
+        def counted_memory_size_bytes(grammar):
+            if grammar._memory_size is None:
+                with lock:
+                    size_threads.append(threading.current_thread().name)
+            return memory_size_bytes(grammar)
+
+        patcher = patch.object(
+            XGrammarGrammar, "memory_size_bytes", counted_memory_size_bytes
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        reqs = [
+            _make_req(json_schema=_distinct_schema(i), rid=f"req-{i}")
+            for i in range(24)
+        ]
+        for req in reqs:
+            self.assertTrue(mgr.process_req_with_grammar(req))
+
+        # A gen-2 collection over the mocks' call records can take 200 ms on its own.
+        gc.disable()
+        self.addCleanup(gc.enable)
+        slowest_step, done = 0.0, []
+        deadline = time.monotonic() + 30
+        while len(done) < len(reqs) and time.monotonic() < deadline:
+            start = time.perf_counter()
+            ready = mgr.get_ready_grammar_requests()
+            slowest_step = max(slowest_step, time.perf_counter() - start)
+            mgr.grammar_queue.leave(ready)
+            done.extend(ready)
+
+        self.assertEqual(len(done), len(reqs))
+        for req in reqs:
+            req.set_finish_with_abort.assert_not_called()
+            self.assertIsNotNone(req.grammar._memory_size)
+            cached = backend.cache[req.grammar_key]
+            self.assertIsNot(cached, req.grammar)
+            self.assertEqual(cached._memory_size, req.grammar._memory_size)
+        # Each grammar is sized once, on a compile thread; copies reuse the size.
+        self.assertEqual(len(size_threads), len(reqs))
+        self.assertNotIn(threading.current_thread().name, size_threads)
+        self.assertEqual(peak, envs.SGLANG_GRAMMAR_COMPILE_WORKERS.get())
+        self.assertNotIn(threading.current_thread().name, threads)
+        # 24 compiles of 50 ms on two workers take 0.6 s; no step waits on them.
+        self.assertLess(slowest_step, 0.1)
+
+    def test_oversized_spec_is_rejected_before_compiling(self):
+        with patch.dict(os.environ, {"SGLANG_GRAMMAR_MAX_SPEC_BYTES": "200"}):
+            mgr = self._make_mgr()
+        mgr.grammar_backend._init_value_dispatch = MagicMock()
+        req = _make_req(json_schema=_distinct_schema(0))
+
+        self.assertFalse(mgr.process_req_with_grammar(req))
+
+        mgr.grammar_backend._init_value_dispatch.assert_not_called()
+        req.set_finish_with_abort.assert_called_once()
+        self.assertIn(
+            "over the 200-byte limit", req.set_finish_with_abort.call_args[0][0]
+        )
 
 
 if __name__ == "__main__":
