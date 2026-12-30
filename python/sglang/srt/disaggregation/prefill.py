@@ -106,8 +106,10 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
+    SCHEDULER_STAGE_KV_TRANSFER_POLL,
     SCHEDULER_STAGE_PROCESS_QUEUE,
     SchedulerStageMetricsRecorder,
+    record_active_stage,
     scheduler_stage_method,
 )
 from sglang.srt.runtime_context import (
@@ -613,22 +615,23 @@ class PrefillBootstrapQueue:
 
         # The polls are reduced across ranks in this order.
         queue = list(self.queue)
-        if self.pp_size > 1:
-            polls = poll_and_all_reduce_prefill_pp(
-                [req.disagg_kv_sender for req in queue],
-                self.scheduler.attn_cp_cpu_group,
-                self.scheduler.attn_tp_cpu_group,
-                self.scheduler.pp_group,
-                self.pp_rank,
-                self.pp_size,
-                self.pp_poll_sync_work_list,
-            )
-        else:
-            polls = poll_and_all_reduce_attn_cp_tp_group(
-                [req.disagg_kv_sender for req in queue],
-                self.scheduler.attn_cp_cpu_group,
-                self.scheduler.attn_tp_cpu_group,
-            )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            if self.pp_size > 1:
+                polls = poll_and_all_reduce_prefill_pp(
+                    [req.disagg_kv_sender for req in queue],
+                    self.scheduler.attn_cp_cpu_group,
+                    self.scheduler.attn_tp_cpu_group,
+                    self.scheduler.pp_group,
+                    self.pp_rank,
+                    self.pp_size,
+                    self.pp_poll_sync_work_list,
+                )
+            else:
+                polls = poll_and_all_reduce_attn_cp_tp_group(
+                    [req.disagg_kv_sender for req in queue],
+                    self.scheduler.attn_cp_cpu_group,
+                    self.scheduler.attn_tp_cpu_group,
+                )
 
         for req, poll in zip(queue, polls):
             if poll == KVPoll.Failed:
@@ -1440,11 +1443,12 @@ class SchedulerDisaggregationPrefillMixin:
 
         # The polls are reduced across ranks in this order.
         transfer_queue = list(self.disagg_prefill_transfer_queue)
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in transfer_queue],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender for req in transfer_queue],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
 
         undone_reqs: List[Req] = []
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue

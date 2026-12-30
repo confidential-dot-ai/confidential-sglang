@@ -307,12 +307,14 @@ SLOW_STEP_MS = _env_int("SGLANG_PAIR_SLOW_STEP_MS", 250, minimum=0)
 SLOW_STEP_WINDOW_SECONDS = _env_float("SGLANG_PAIR_SLOW_STEP_WINDOW_SECONDS", 15.0, minimum=1.0)
 SLOW_STEP_MIN_COUNT = _env_int("SGLANG_PAIR_SLOW_STEP_MIN_COUNT", 3, minimum=1)
 INFLIGHT_SLOW_STEP_MS = _env_int("SGLANG_PAIR_INFLIGHT_SLOW_STEP_MS", 1000, minimum=0)
+DECODE_STAGE_STALL_MS = _env_int("SGLANG_PAIR_DECODE_STAGE_STALL_MS", 5000, minimum=0)
+PREFILL_INFLIGHT_SLOW_STEP_MS = _env_int("SGLANG_PAIR_PREFILL_INFLIGHT_SLOW_MS", 15000, minimum=0)
 SLOW_SNAPSHOT_BURST_SAMPLES = _env_int("SGLANG_PAIR_SLOW_SNAPSHOT_BURST_SAMPLES", 5, minimum=1)
 SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS", 0.6, minimum=0.1)
 SLOW_SNAPSHOT_COOLDOWN_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_COOLDOWN_SECONDS", 300.0, minimum=5.0)
 PROGRESS_REQUIRED_KEYS = {"pid", "state", "updated", "completed", "pending_since"}
 PROGRESS_OPTIONAL_INT_KEYS = {"step_seq", "slow_step_count", "last_step_ms", "max_step_ms"}
-PROGRESS_OPTIONAL_FLOAT_KEYS = {"run_batch_started"}
+PROGRESS_OPTIONAL_FLOAT_KEYS = {"run_batch_started", "stage_started"}
 PROGRESS_OPTIONAL_KEYS = PROGRESS_OPTIONAL_INT_KEYS | PROGRESS_OPTIONAL_FLOAT_KEYS
 
 
@@ -326,7 +328,8 @@ def _valid_progress_keys(record: object) -> bool:
 def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None, dict]:
     """Only scheduler-owned progress counts. A live HTTP frontend is insufficient."""
     empty = {"worker_state": "starting", "step_seq": 0, "slow_step_count": 0,
-             "last_step_ms": 0, "max_step_ms": 0, "run_batch_started": 0.0}
+             "last_step_ms": 0, "max_step_ms": 0, "run_batch_started": 0.0,
+             "stage_started": 0.0}
     try:
         if path.stat().st_size > 1024:
             return "failed", known_pid, empty
@@ -350,10 +353,11 @@ def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -
             if type(value) is not int or not 0 <= value < 2**63:
                 return "failed", pid, empty
             info[key] = value
-        started = record.get("run_batch_started", 0.0)
-        if type(started) not in {int, float} or not math.isfinite(started) or started < 0 or started > now + 1:
-            return "failed", pid, empty
-        info["run_batch_started"] = float(started)
+        for key in PROGRESS_OPTIONAL_FLOAT_KEYS:
+            started = record.get(key, 0.0)
+            if type(started) not in {int, float} or not math.isfinite(started) or started < 0 or started > now + 1:
+                return "failed", pid, empty
+            info[key] = float(started)
         if state == "failed":
             return "failed", pid, info
         if state == "starting":
@@ -606,6 +610,9 @@ class Supervisor:
         started = info["run_batch_started"]
         if INFLIGHT_SLOW_STEP_MS > 0 and started > 0.0 and (now - started) * 1000 >= INFLIGHT_SLOW_STEP_MS:
             return True
+        stage_started = info.get("stage_started", 0.0)
+        if DECODE_STAGE_STALL_MS > 0 and stage_started > 0.0 and (now - stage_started) * 1000 >= DECODE_STAGE_STALL_MS:
+            return True
         seq = info["step_seq"]
         prev_seq = self.last_step_seq.get(rank_key, 0)
         if seq <= prev_seq:
@@ -622,6 +629,16 @@ class Supervisor:
             window.append(now)
         self.slow_steps[rank_key] = window
         return len(window) >= SLOW_STEP_MIN_COUNT
+
+    def should_sample_slow_prefill(self, info: dict, now: float) -> bool:
+        """Return True when a busy prefill rank is stuck in-flight beyond the prefill threshold."""
+        if PREFILL_INFLIGHT_SLOW_STEP_MS <= 0 or info["worker_state"] != "busy":
+            return False
+        for key in ("run_batch_started", "stage_started"):
+            started = info.get(key, 0.0)
+            if started > 0.0 and (now - started) * 1000 >= PREFILL_INFLIGHT_SLOW_STEP_MS:
+                return True
+        return False
 
     def worker_state(self, index: int) -> str:
         """starting, ready, failed, or unresponsive: warm and making progress, but slow to answer HTTP."""
@@ -654,6 +671,14 @@ class Supervisor:
                 elif self.should_sample_slow_decode((role, rank), info, now) and self.diagnostics is not None:
                     self.diagnostics.request_burst(
                         self.rank_pids, target_roles={"decode"},
+                        samples=SLOW_SNAPSHOT_BURST_SAMPLES,
+                        interval_seconds=SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS,
+                        cooldown_seconds=SLOW_SNAPSHOT_COOLDOWN_SECONDS, now=now,
+                    )
+            elif state == "ready" and role == "prefill" and role in self.ready_roles:
+                if self.should_sample_slow_prefill(info, now) and self.diagnostics is not None:
+                    self.diagnostics.request_burst(
+                        self.rank_pids, target_roles={"prefill"},
                         samples=SLOW_SNAPSHOT_BURST_SAMPLES,
                         interval_seconds=SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS,
                         cooldown_seconds=SLOW_SNAPSHOT_COOLDOWN_SECONDS, now=now,

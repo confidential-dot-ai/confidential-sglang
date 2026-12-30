@@ -30,6 +30,7 @@ SAMPLE_SIGNAL = signal.SIGRTMIN + 1 if hasattr(signal, "SIGRTMIN") else None
 SCHEDULER_LOCATION_PREFIXES = (
     "sglang/srt/managers/scheduler.py",
     "sglang/srt/disaggregation/decode.py",
+    "sglang/srt/disaggregation/prefill.py",
     "sglang/srt/speculative/",
     "sglang/srt/layers/engram_cpu_staging.py",
     "sglang/srt/constrained/",
@@ -70,7 +71,7 @@ class StackSnapshots:
         self.fatal_generation = 0
         self.sample_generation = 0
         self.burst_active = False
-        self.last_sample = float("-inf")
+        self.last_sample_by_role = {}
         self.trace_acks = set()
         self.readers = threading.BoundedSemaphore(max(1, len(self.ranks) * 4))
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -307,8 +308,14 @@ class StackSnapshots:
         ranks = [key for key in sorted(self.ranks) if target_roles is None or key[0] in target_roles]
         if not ranks:
             return False
+        roles = sorted({key[0] for key in ranks})
         with self.lock:
-            if self.requested or self.sample_active or self.burst_active or current - self.last_sample < cooldown_seconds:
+            if (
+                self.requested
+                or self.sample_active
+                or self.burst_active
+                or any(current - self.last_sample_by_role.get(role, float("-inf")) < cooldown_seconds for role in roles)
+            ):
                 return False
             sample_peers = dict(self.sample_peers)
             matched = [
@@ -318,7 +325,8 @@ class StackSnapshots:
             if require_peer and not matched:
                 return False
             self.sample_active = True
-            self.last_sample = current
+            for role in roles:
+                self.last_sample_by_role[role] = current
             self.sample_generation += 1
             gen = ("sample", self.sample_generation)
         for _, sample_peer in matched:
@@ -339,15 +347,22 @@ class StackSnapshots:
         ranks = [key for key in sorted(self.ranks) if target_roles is None or key[0] in target_roles]
         if not ranks or samples < 1:
             return False
+        roles = sorted({key[0] for key in ranks})
         with self.lock:
-            if self.requested or self.sample_active or self.burst_active or current - self.last_sample < cooldown_seconds:
+            if (
+                self.requested
+                or self.sample_active
+                or self.burst_active
+                or any(current - self.last_sample_by_role.get(role, float("-inf")) < cooldown_seconds for role in roles)
+            ):
                 return False
             if require_peer and not any(
                 key in self.sample_peers and known_pids.get(key) == self.sample_peers[key][0] for key in ranks
             ):
                 return False
             self.burst_active = True
-            self.last_sample = current
+            for role in roles:
+                self.last_sample_by_role[role] = current
         pids_snapshot = dict(known_pids)
 
         def run_burst():
@@ -434,6 +449,8 @@ def verify_catalog():
     """Fail the image build if critical public code cannot enter a snapshot."""
     required = {
         'sglang/srt/managers/scheduler.py',
+        'sglang/srt/disaggregation/decode.py',
+        'sglang/srt/disaggregation/prefill.py',
         'sglang/srt/layers/engram_staging.py',
         'sglang/srt/layers/engram_cpu_staging.py',
         'sglang/srt/speculative/spec_utils.py',

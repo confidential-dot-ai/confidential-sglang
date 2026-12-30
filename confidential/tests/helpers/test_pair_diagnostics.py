@@ -143,12 +143,15 @@ class SnapshotPrivacyTests(unittest.TestCase):
                 self.assertFalse(snap.request_burst({}, target_roles={'decode'}, samples=2, cooldown_seconds=300.0, now=900.0, require_peer=True))
                 # Non-fatal sample targets decode only and skips NCCL unavailable noise.
                 self.assertTrue(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1000.0, require_peer=False))
-                # Active sample or cooldown rejects a second sample.
+                # Active sample or cooldown rejects a second sample for the same role.
                 self.assertFalse(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1001.0, require_peer=False))
                 time.sleep(SNAPSHOT_SECONDS + 0.3)
                 self.assertFalse(snap.request_sample({}, target_roles={'decode'}, cooldown_seconds=300.0, now=1100.0, require_peer=False))
-                # Sample emitted decode only, no prefill and no nccl_snapshot_unavailable.
-                self.assertEqual([r['role'] for r in emitted], ['decode'])
+                # Independent per-role cooldown: prefill is NOT blocked by decode's cooldown.
+                self.assertTrue(snap.request_sample({}, target_roles={'prefill'}, cooldown_seconds=300.0, now=1100.0, require_peer=False))
+                time.sleep(SNAPSHOT_SECONDS + 0.3)
+                # First sample emitted decode only, second emitted prefill only, no nccl_snapshot_unavailable.
+                self.assertEqual([r['role'] for r in emitted], ['decode', 'prefill'])
                 self.assertFalse(any(r['event'] == 'nccl_snapshot_unavailable' for r in emitted))
                 # After cooldown, a second sample is allowed.
                 emitted.clear()
@@ -327,6 +330,18 @@ class SnapshotPrivacyTests(unittest.TestCase):
                 self.assertAlmostEqual(rec_during_stall['run_batch_started'], fake_t[0])
             # 8) Supervisor passes SGLANG_PAIR_SLOW_STEP_MS through INHERITED_ENV.
             self.assertIn('SGLANG_PAIR_SLOW_STEP_MS', pair.INHERITED_ENV)
+            # 9) Any-stage freeze on decode (>= 5s) and prefill in-flight stall (>= 15s, ignoring normal 3s prefill).
+            self.assertFalse(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 17, 'slow_step_count': 7, 'last_step_ms': 0, 'max_step_ms': 0, 'run_batch_started': 0.0, 'stage_started': 120.0}, 122.0))
+            self.assertTrue(sup.should_sample_slow_decode(rk, {'worker_state': 'busy', 'step_seq': 17, 'slow_step_count': 7, 'last_step_ms': 0, 'max_step_ms': 0, 'run_batch_started': 0.0, 'stage_started': 120.0}, 125.5))
+            self.assertFalse(sup.should_sample_slow_prefill({'worker_state': 'busy', 'run_batch_started': 120.0, 'stage_started': 120.0}, 123.0))
+            self.assertTrue(sup.should_sample_slow_prefill({'worker_state': 'busy', 'run_batch_started': 120.0, 'stage_started': 120.0}, 136.0))
+            self.assertTrue(sup.should_sample_slow_prefill({'worker_state': 'busy', 'run_batch_started': 0.0, 'stage_started': 120.0}, 136.0))
+            self.assertFalse(sup.should_sample_slow_prefill({'worker_state': 'idle', 'run_batch_started': 120.0, 'stage_started': 120.0}, 140.0))
+            # Tracked non-run_batch stage force-publishes stage_started when busy with last published stage_started=0.0.
+            fake_t[0] += 0.6
+            with prog2.stage('get_next_batch_to_run'):
+                rec_stage = json.loads((root / 'decode-2.json').read_text())
+                self.assertAlmostEqual(rec_stage['stage_started'], fake_t[0])
 
     def test_scheduler_stage_metrics_nested_sub_stages_and_thread_isolation(self):
         import contextlib, importlib.util, threading, types
@@ -368,6 +383,8 @@ class SnapshotPrivacyTests(unittest.TestCase):
                 time.sleep(0.01)
             with ssm.record_active_stage(ssm.SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT):
                 time.sleep(0.01)
+            with ssm.record_active_stage(ssm.SCHEDULER_STAGE_KV_TRANSFER_POLL):
+                time.sleep(0.01)
             # A background worker thread must NOT touch the scheduler thread's recorder.
             t = threading.Thread(target=lambda: (
                 ssm.record_active_stage(ssm.SCHEDULER_STAGE_ENGRAM_H2D).__enter__(),
@@ -384,6 +401,7 @@ class SnapshotPrivacyTests(unittest.TestCase):
         self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_ENGRAM_IDS_D2H, 0), 5_000_000)
         self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_ENGRAM_GATHER, 0), 5_000_000)
         self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT, 0), 5_000_000)
+        self.assertGreater(by_stage.get(ssm.SCHEDULER_STAGE_KV_TRANSFER_POLL, 0), 5_000_000)
         self.assertEqual(by_stage.get(ssm.SCHEDULER_STAGE_ENGRAM_H2D, 0), 0)
 
 

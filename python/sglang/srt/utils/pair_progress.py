@@ -22,6 +22,13 @@ STAGES = {"recv_requests": 1, "process_input_requests": 2,
           "get_next_batch_to_run": 3, "run_batch": 4,
           "process_batch_result": 5, "sanity_check_cache": 6,
           "idle": 7, "process_queue": 8}
+STALL_TRACKED_STAGES = {
+    "process_input_requests",
+    "get_next_batch_to_run",
+    "run_batch",
+    "process_batch_result",
+    "process_queue",
+}
 
 
 def _scheduler_snapshot(directory, role, rank):
@@ -201,6 +208,7 @@ class Progress:
         self.run_batch_depth = 0
         self.run_batch_started = 0.0
         self.last_published_run_batch_started = 0.0
+        self.last_published_stage_started = 0.0
         self.publish(force=True)
 
     def publish(self, force=False):
@@ -215,11 +223,13 @@ class Progress:
             self.last_step_ms = 0
             self.window_max_step_ms = 0
         max_step_ms = max(self.last_step_ms, self.window_max_step_ms)
+        stage_started = self.stage_started if self.depth else 0.0
         record = {"pid": os.getpid(), "state": state, "updated": now,
                   "completed": self.completed, "pending_since": pending_since,
                   "step_seq": self.step_seq, "slow_step_count": self.slow_step_count,
                   "last_step_ms": self.last_step_ms, "max_step_ms": max_step_ms,
-                  "run_batch_started": self.run_batch_started}
+                  "run_batch_started": self.run_batch_started,
+                  "stage_started": stage_started}
         temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         try:
             temporary.write_text(json.dumps(record))
@@ -227,6 +237,7 @@ class Progress:
             self.last_write = now
             self.last_published_state = state
             self.last_published_run_batch_started = self.run_batch_started
+            self.last_published_stage_started = stage_started
             self.window_max_step_ms = 0
         except OSError:
             # The external supervisor treats absent/stale progress as failure.
@@ -264,13 +275,18 @@ class Progress:
             self.run_batch_depth += 1
         self.depth += 1
         self.stages.append(STAGES.get(name, 0))
-        # Publish entry into busy work (or a new run_batch when the last
-        # published record had run_batch_started=0.0) before it can block. Once
+        # Publish entry into busy work (or a tracked stage when the last
+        # published start timestamp was 0.0) before it can block. Once
         # published, the regular heartbeat preserves progress without per-step I/O.
-        self.publish(
-            force=name == "run_batch"
-            and (self.last_published_state != "busy" or self.last_published_run_batch_started == 0.0)
+        force_run_batch = name == "run_batch" and (
+            self.last_published_state != "busy" or self.last_published_run_batch_started == 0.0
         )
+        force_stage = (
+            name in STALL_TRACKED_STAGES
+            and self.last_published_state == "busy"
+            and self.last_published_stage_started == 0.0
+        )
+        self.publish(force=force_run_batch or force_stage)
         try:
             yield
             if name == "run_batch":
@@ -295,6 +311,8 @@ class Progress:
                     self.step_seq += 1
                     self.run_batch_started = 0.0
             self.depth -= 1
+            if not self.depth:
+                self.stage_started = 0.0
             self.stages.pop()
             self.poll()
             self.publish(force=self.failed)
