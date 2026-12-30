@@ -24,6 +24,14 @@ ROOTS = (("/opt/sglang/python/sglang", "sglang"),
 FRAME = re.compile(r'  File "([^"\r\n]+)", line ([0-9]+) in [^\r\n]*')
 HEADER = re.compile(r'(Current thread|Thread) 0x[0-9a-fA-F]+.*:')
 SNAPSHOT_SECONDS = 1.5
+MAX_CAPTURE_BYTES = 262144
+SCHEDULER_LOCATION_PREFIXES = (
+    "sglang/srt/managers/scheduler.py",
+    "sglang/srt/disaggregation/decode.py",
+    "sglang/srt/speculative/",
+    "sglang/srt/layers/engram_cpu_staging.py",
+    "sglang/srt/constrained/",
+)
 
 
 def code_catalog():
@@ -52,10 +60,12 @@ class StackSnapshots:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.peers = {}
-        self.frames = defaultdict(list)
-        self.rejected = defaultdict(int)
+        self.frames = defaultdict(list)      # keyed by (generation, (role, rank))
+        self.rejected = defaultdict(int)     # keyed by (generation, (role, rank))
         self.requested = False
         self.active = False
+        self.generation = 0
+        self.burst_active = False
         self.last_sample = float("-inf")
         self.trace_acks = set()
         self.readers = threading.BoundedSemaphore(max(1, len(self.ranks) * 2))
@@ -126,6 +136,7 @@ class StackSnapshots:
             total = 0
             thread = -1
             current = False
+            seen_generation = 0
             while not self.stop.is_set():
                 try:
                     data = connection.recv(4096)
@@ -135,12 +146,23 @@ class StackSnapshots:
                     break
                 with self.lock:
                     active = self.active
+                    gen = self.generation
                 if not active:
+                    buffer.clear()
                     continue
+                if gen != seen_generation:
+                    # Reset per-capture parser state so repeated samples never
+                    # exhaust the 256 KiB cap or carry partial lines across captures.
+                    buffer.clear()
+                    total = 0
+                    thread = -1
+                    current = False
+                    seen_generation = gen
                 total += len(data)
-                if total > 262144:
+                if total > MAX_CAPTURE_BYTES:
                     with self.lock:
-                        self.rejected[key] += 1
+                        if self.generation == gen:
+                            self.rejected[(gen, key)] += 1
                     continue
                 buffer.extend(data)
                 while b"\n" in buffer:
@@ -148,7 +170,8 @@ class StackSnapshots:
                     buffer = bytearray(remainder)
                     if len(raw) > 2048:
                         with self.lock:
-                            self.rejected[key] += 1
+                            if self.generation == gen:
+                                self.rejected[(gen, key)] += 1
                         continue
                     line = raw.decode("utf-8", errors="replace")
                     match = HEADER.fullmatch(line)
@@ -163,17 +186,21 @@ class StackSnapshots:
                     number = int(match[2]) if len(match[2]) <= 7 else 0
                     if location is None or not 1 <= number <= 1000000 or thread < 0:
                         with self.lock:
-                            self.rejected[key] += 1
+                            if self.generation == gen:
+                                self.rejected[(gen, key)] += 1
                         continue
                     with self.lock:
-                        if len(self.frames[key]) < 2048:
-                            self.frames[key].append((current, thread, location, number))
-                        else:
-                            self.rejected[key] += 1
+                        if self.generation == gen:
+                            bucket = self.frames[(gen, key)]
+                            if len(bucket) < 2048:
+                                bucket.append((current, thread, location, number))
+                            else:
+                                self.rejected[(gen, key)] += 1
                 if len(buffer) > 2048:
                     buffer.clear()
                     with self.lock:
-                        self.rejected[key] += 1
+                        if self.generation == gen:
+                            self.rejected[(gen, key)] += 1
         except (OSError, ValueError, TypeError, KeyError):
             pass  # Never format input, peer data or exception text.
         finally:
@@ -194,9 +221,11 @@ class StackSnapshots:
         with self.lock:
             if self.requested:
                 return
-            self.requested = self.active = True
-            self.frames.clear()
-            self.rejected.clear()
+            # Atomically supersede any active non-fatal sample generation.
+            self.requested = True
+            self.active = True
+            self.generation += 1
+            gen = self.generation
             self.trace_acks.clear()
             peers = dict(self.peers)
         for key in sorted(self.ranks):
@@ -208,37 +237,97 @@ class StackSnapshots:
                 peer[1].send(b"N", socket.MSG_DONTWAIT)
             except OSError:
                 pass
-        threading.Thread(target=self._finish, args=(sorted(self.ranks), True), daemon=True).start()
+        threading.Thread(target=self._finish, args=(gen, sorted(self.ranks), True), daemon=True).start()
 
-    def request_sample(self, known_pids, *, target_roles=None, cooldown_seconds=300.0, now=None):
+    def _start_sample_capture(self, known_pids, ranks, *, require_peer=False):
+        with self.lock:
+            if self.requested or self.active:
+                return None
+            peers = dict(self.peers)
+            matched = [
+                (key, peers[key]) for key in ranks
+                if key in peers and known_pids.get(key) == peers[key][0]
+            ]
+            if require_peer and not matched:
+                return None
+            self.active = True
+            self.generation += 1
+            gen = self.generation
+        for _, peer in matched:
+            try:
+                os.kill(peer[0], signal.SIGUSR2)
+                peer[1].send(b"S", socket.MSG_DONTWAIT)
+            except OSError:
+                pass
+        return gen
+
+    def request_sample(self, known_pids, *, target_roles=None, cooldown_seconds=300.0, now=None, require_peer=False):
         """Non-fatal, rate-limited stack + scheduler snapshot for slow-step diagnosis.
 
-        Does not set self.requested so a later fatal request() still runs with
-        full NCCL diagnostics. Uses command b'S' (scheduler snapshot only) to
-        avoid NCCL trace overhead on a live worker.
+        Does not set self.requested so a later fatal request() atomically
+        supersedes any active sample and still runs full NCCL diagnostics.
         """
         current = time.monotonic() if now is None else now
         ranks = [key for key in sorted(self.ranks) if target_roles is None or key[0] in target_roles]
         if not ranks:
             return False
         with self.lock:
-            if self.requested or self.active or current - self.last_sample < cooldown_seconds:
+            if self.requested or self.active or self.burst_active or current - self.last_sample < cooldown_seconds:
+                return False
+            peers = dict(self.peers)
+            matched = [
+                (key, peers[key]) for key in ranks
+                if key in peers and known_pids.get(key) == peers[key][0]
+            ]
+            if require_peer and not matched:
                 return False
             self.active = True
             self.last_sample = current
-            self.frames.clear()
-            self.rejected.clear()
-            peers = dict(self.peers)
-        for key in ranks:
-            peer = peers.get(key)
-            if peer is None or known_pids.get(key) != peer[0]:
-                continue
+            self.generation += 1
+            gen = self.generation
+        for _, peer in matched:
             try:
                 os.kill(peer[0], signal.SIGUSR2)
                 peer[1].send(b"S", socket.MSG_DONTWAIT)
             except OSError:
                 pass
-        threading.Thread(target=self._finish, args=(ranks, False), daemon=True).start()
+        threading.Thread(target=self._finish, args=(gen, ranks, False), daemon=True).start()
+        return True
+
+    def request_burst(self, known_pids, *, target_roles=None, samples=5, interval_seconds=0.6,
+                      cooldown_seconds=300.0, now=None, require_peer=True):
+        """Trigger a bounded burst of non-fatal stack samples on a cooldown."""
+        current = time.monotonic() if now is None else now
+        ranks = [key for key in sorted(self.ranks) if target_roles is None or key[0] in target_roles]
+        if not ranks or samples < 1:
+            return False
+        with self.lock:
+            if self.requested or self.active or self.burst_active or current - self.last_sample < cooldown_seconds:
+                return False
+            if require_peer and not any(
+                key in self.peers and known_pids.get(key) == self.peers[key][0] for key in ranks
+            ):
+                return False
+            self.burst_active = True
+            self.last_sample = current
+        pids_snapshot = dict(known_pids)
+
+        def run_burst():
+            try:
+                for i in range(samples):
+                    if self.stop.is_set() or self.requested:
+                        return
+                    gen = self._start_sample_capture(pids_snapshot, ranks, require_peer=require_peer)
+                    if gen is None:
+                        return
+                    self._finish(gen, ranks, False)
+                    if i + 1 < samples and self.stop.wait(interval_seconds):
+                        return
+            finally:
+                with self.lock:
+                    self.burst_active = False
+
+        threading.Thread(target=run_burst, daemon=True).start()
         return True
 
     def acknowledge(self, role, rank):
@@ -246,19 +335,39 @@ class StackSnapshots:
             with self.lock:
                 self.trace_acks.add((role, rank))
 
-    def _finish(self, target_ranks=None, expect_nccl=True):
+    @staticmethod
+    def _prioritize_frames(rows):
+        by_thread = defaultdict(list)
+        for row in rows:
+            by_thread[row[1]].append(row)
+
+        def thread_priority(item):
+            tid, t_rows = item
+            is_sched = any(loc.startswith(SCHEDULER_LOCATION_PREFIXES) for _, _, loc, _ in t_rows)
+            is_cur = any(cur for cur, _, _, _ in t_rows)
+            return (0 if is_sched else 1, 0 if is_cur else 1, tid)
+
+        ordered = []
+        for _, t_rows in sorted(by_thread.items(), key=thread_priority):
+            ordered.extend(t_rows)
+        return ordered
+
+    def _finish(self, gen, target_ranks=None, expect_nccl=True):
         # Do not make shutdown depend on a worker or on CUDA/NCCL cleanup.
         time.sleep(SNAPSHOT_SECONDS)
-        with self.lock:
-            self.active = False
-            frames = {key: list(value) for key, value in self.frames.items()}
-            rejected = dict(self.rejected)
-            trace_acks = set(self.trace_acks)
-            self.frames.clear()
         ranks = sorted(self.ranks) if target_ranks is None else target_ranks
+        with self.lock:
+            superseded = self.generation != gen
+            if not superseded:
+                self.active = False
+            frames = {key: list(self.frames.pop((gen, key), ())) for key in ranks}
+            rejected = {key: self.rejected.pop((gen, key), 0) for key in ranks}
+            trace_acks = set(self.trace_acks)
+        if superseded and not expect_nccl:
+            # A fatal request superseded this non-fatal sample; drop silently.
+            return
         for role, rank in ranks:
-            rows = frames.get((role, rank), [])
-            rows.sort(key=lambda row: not row[0])  # Current thread first.
+            rows = self._prioritize_frames(frames.get((role, rank), []))
             for index, (_, thread, location, line) in enumerate(rows[:128]):
                 self._emit("stack_frame", role, rank=rank, thread=thread, frame=index,
                           location=location, line=line)
@@ -284,6 +393,9 @@ def verify_catalog():
     required = {
         'sglang/srt/managers/scheduler.py',
         'sglang/srt/layers/engram_staging.py',
+        'sglang/srt/layers/engram_cpu_staging.py',
+        'sglang/srt/speculative/spec_utils.py',
+        'sglang/srt/constrained/xgrammar_backend.py',
         'sglang/srt/distributed/parallel_state.py',
         'sglang/srt/distributed/device_communicators/pynccl_wrapper.py',
         'torch/distributed/distributed_c10d.py',

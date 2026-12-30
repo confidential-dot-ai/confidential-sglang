@@ -840,8 +840,8 @@ def generate_token_bitmask(
             tree_traverse_time = time.perf_counter() - s
             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
                 logger.warning(
-                    f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req.grammar}"
+                    "Bit mask generation took %.3f seconds",
+                    tree_traverse_time,
                 )
 
     return allocate_token_bitmask, grammar
@@ -921,26 +921,29 @@ def build_grammar_vocab_mask(
     """
     from sglang.srt.observability.scheduler_stage_metrics import (
         SCHEDULER_STAGE_GRAMMAR_MASK,
+        SCHEDULER_STAGE_GRAMMAR_WAIT,
         record_active_stage,
     )
 
-    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_MASK):
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_WAIT):
         if barrier is not None:
             barrier()
+        tree_tensors = tree.resolve()
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_MASK):
         vocab_mask, grammar = generate_token_bitmask(
             reqs,
-            *tree.resolve(),
+            *tree_tensors,
             sampling_info.vocab_size,
         )
-        if vocab_mask is None:
-            return None
+    if vocab_mask is None:
+        return None
 
-        # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
-        # order keeps the copy ahead of the sampler's apply_vocab_mask.
-        vocab_mask = vocab_mask.to(device, non_blocking=True)
-        # Otherwise the extend stage's leftover mask is applied instead.
-        sampling_info.grammar_mask = None
-        return GrammarMask(grammar, vocab_mask)
+    # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
+    # order keeps the copy ahead of the sampler's apply_vocab_mask.
+    vocab_mask = vocab_mask.to(device, non_blocking=True)
+    # Otherwise the extend stage's leftover mask is applied instead.
+    sampling_info.grammar_mask = None
+    return GrammarMask(grammar, vocab_mask)
 
 
 def load_token_map(token_map_path: str) -> List[int]:

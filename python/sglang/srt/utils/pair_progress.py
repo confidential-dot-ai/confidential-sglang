@@ -37,6 +37,8 @@ def _scheduler_snapshot(directory, role, rank):
         record["step_age_ms"] = max(0, int((reporter.clock() - reporter.stage_started) * 1000))
     batch = getattr(scheduler, "cur_batch", None)
     if batch is None:
+        batch = getattr(scheduler, "cur_batch_for_debug", None)
+    if batch is None:
         batch = getattr(scheduler, "running_batch", None)
     requests = getattr(batch, "reqs", None)
     if type(requests) is list and len(requests) <= 65536:
@@ -185,6 +187,9 @@ class Progress:
         self.scheduler = None
         self.stages = []
         self.last_step_ms = 0
+        self.window_max_step_ms = 0
+        self.step_seq = 0
+        self.run_batch_started = 0.0
         self.publish(force=True)
 
     def publish(self, force=False):
@@ -195,15 +200,26 @@ class Progress:
                             + ([self.unobserved_since] if self.unobserved_since is not None else [])
                             + ([self.stage_started] if self.depth else []) or [0.0])
         state = "failed" if self.failed else "starting" if self.starting else "busy" if pending_since else "idle"
+        if state == "idle":
+            self.last_step_ms = 0
+            self.window_max_step_ms = 0
+        step_age_ms = (
+            max(0, int((now - self.run_batch_started) * 1000))
+            if self.run_batch_started > 0.0
+            else 0
+        )
+        max_step_ms = max(self.last_step_ms, self.window_max_step_ms)
         record = {"pid": os.getpid(), "state": state, "updated": now,
                   "completed": self.completed, "pending_since": pending_since,
-                  "last_step_ms": self.last_step_ms}
+                  "step_seq": self.step_seq, "last_step_ms": self.last_step_ms,
+                  "max_step_ms": max_step_ms, "step_age_ms": step_age_ms}
         temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         try:
             temporary.write_text(json.dumps(record))
             temporary.replace(self.path)
             self.last_write = now
             self.last_published_state = state
+            self.window_max_step_ms = 0
         except OSError:
             # The external supervisor treats absent/stale progress as failure.
             error_event("diagnostic_failed", rank=self.rank)
@@ -234,6 +250,8 @@ class Progress:
         self.poll()
         if not self.depth:
             self.stage_started = self.clock()
+        if name == "run_batch":
+            self.run_batch_started = self.clock()
         self.depth += 1
         self.stages.append(STAGES.get(name, 0))
         # Publish entry into busy work before it can block. Once busy, the
@@ -253,7 +271,12 @@ class Progress:
             raise
         finally:
             if name == "run_batch":
-                self.last_step_ms = max(0, int((self.clock() - self.stage_started) * 1000))
+                elapsed_ms = max(0, int((self.clock() - self.run_batch_started) * 1000))
+                self.last_step_ms = elapsed_ms
+                if elapsed_ms > self.window_max_step_ms:
+                    self.window_max_step_ms = elapsed_ms
+                self.step_seq += 1
+                self.run_batch_started = 0.0
             self.depth -= 1
             self.stages.pop()
             self.poll()
