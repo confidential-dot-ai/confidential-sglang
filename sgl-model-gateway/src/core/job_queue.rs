@@ -37,6 +37,9 @@ use crate::{
 pub enum Job {
     AddWorker {
         config: Box<WorkerConfigRequest>,
+        /// The router's own configuration names this worker. Nothing else adds it
+        /// again, so its registration must outlast any start of the worker.
+        from_router_config: bool,
     },
     UpdateWorker {
         url: String,
@@ -92,7 +95,7 @@ impl Job {
     /// Get worker URL, MCP server name, WASM module, or tokenizer identifier for logging and status tracking
     pub fn worker_url(&self) -> &str {
         match self {
-            Job::AddWorker { config } => &config.url,
+            Job::AddWorker { config, .. } => &config.url,
             Job::UpdateWorker { url, .. } => url,
             Job::RemoveWorker { url } => url,
             Job::InitializeWorkersFromConfig { .. } => "startup",
@@ -107,6 +110,9 @@ impl Job {
         }
     }
 }
+
+/// Pause before the registration of a configured worker starts over
+const CONFIGURED_WORKER_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Job queue configuration
 #[derive(Clone, Debug)]
@@ -299,77 +305,99 @@ impl JobQueue {
         // Permit automatically released when dropped
     }
 
+    /// Run the registration workflow of one worker to its end or to the timeout
+    async fn add_worker(
+        config: &WorkerConfigRequest,
+        context: &Arc<AppContext>,
+        timeout_duration: Duration,
+    ) -> Result<String, String> {
+        let engines = context
+            .workflow_engines
+            .get()
+            .ok_or_else(|| "Workflow engines not initialized".to_string())?;
+
+        // Select workflow based on runtime field
+        match config.runtime.as_deref() {
+            Some("external") => {
+                let workflow_data =
+                    create_external_worker_workflow_data(config.clone(), Arc::clone(context));
+                let instance_id = engines
+                    .external_worker
+                    .start_workflow(
+                        WorkflowId::new("external_worker_registration"),
+                        workflow_data,
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Failed to start external worker registration workflow: {:?}",
+                            e
+                        )
+                    })?;
+
+                debug!(
+                    "Started external worker registration workflow for {} (instance: {})",
+                    config.url, instance_id
+                );
+
+                engines
+                    .external_worker
+                    .wait_for_completion(instance_id, &config.url, timeout_duration)
+                    .await
+            }
+            _ => {
+                let workflow_data =
+                    create_local_worker_workflow_data(config.clone(), Arc::clone(context));
+                let instance_id = engines
+                    .local_worker
+                    .start_workflow(WorkflowId::new("local_worker_registration"), workflow_data)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Failed to start local worker registration workflow: {:?}",
+                            e
+                        )
+                    })?;
+
+                debug!(
+                    "Started local worker registration workflow for {} (instance: {})",
+                    config.url, instance_id
+                );
+
+                engines
+                    .local_worker
+                    .wait_for_completion(instance_id, &config.url, timeout_duration)
+                    .await
+            }
+        }
+    }
+
     /// Execute a specific job
     async fn execute_job(job: &Job, context: &Arc<AppContext>) -> Result<String, String> {
         match job {
-            Job::AddWorker { config } => {
-                let engines = context
-                    .workflow_engines
-                    .get()
-                    .ok_or_else(|| "Workflow engines not initialized".to_string())?;
-
-                let timeout_duration =
-                    Duration::from_secs(context.router_config.worker_startup_timeout_secs + 30);
-
-                // Select workflow based on runtime field
-                match config.runtime.as_deref() {
-                    Some("external") => {
-                        let workflow_data = create_external_worker_workflow_data(
-                            (**config).clone(),
-                            Arc::clone(context),
-                        );
-                        let instance_id = engines
-                            .external_worker
-                            .start_workflow(
-                                WorkflowId::new("external_worker_registration"),
-                                workflow_data,
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "Failed to start external worker registration workflow: {:?}",
-                                    e
-                                )
-                            })?;
-
-                        debug!(
-                            "Started external worker registration workflow for {} (instance: {})",
-                            config.url, instance_id
-                        );
-
-                        engines
-                            .external_worker
-                            .wait_for_completion(instance_id, &config.url, timeout_duration)
-                            .await
-                    }
-                    _ => {
-                        let workflow_data = create_local_worker_workflow_data(
-                            (**config).clone(),
-                            Arc::clone(context),
-                        );
-                        let instance_id = engines
-                            .local_worker
-                            .start_workflow(
-                                WorkflowId::new("local_worker_registration"),
-                                workflow_data,
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "Failed to start local worker registration workflow: {:?}",
-                                    e
-                                )
-                            })?;
-
-                        debug!(
-                            "Started local worker registration workflow for {} (instance: {})",
-                            config.url, instance_id
-                        );
-
-                        engines
-                            .local_worker
-                            .wait_for_completion(instance_id, &config.url, timeout_duration)
-                            .await
+            Job::AddWorker {
+                config,
+                from_router_config,
+            } => {
+                let timeout_duration = if *from_router_config {
+                    // To the end of the workflow: a second one must not run beside it.
+                    Duration::MAX
+                } else {
+                    Duration::from_secs(context.router_config.worker_startup_timeout_secs + 30)
+                };
+                loop {
+                    match Self::add_worker(config, context, timeout_duration).await {
+                        Err(error)
+                            if *from_router_config
+                                && context.worker_registry.get_by_url(&config.url).is_none() =>
+                        {
+                            warn!(
+                                "Configured worker {} is not registered yet, trying again: {}",
+                                config.url, error
+                            );
+                            tokio::time::sleep(CONFIGURED_WORKER_RETRY_DELAY).await;
+                        }
+                        result => return result,
                     }
                 }
             }
@@ -572,6 +600,7 @@ impl JobQueue {
 
                             let job = Job::AddWorker {
                                 config: Box::new(config),
+                                from_router_config: true,
                             };
 
                             if let Some(queue) = context.worker_job_queue.get() {
@@ -632,6 +661,7 @@ impl JobQueue {
 
                     let job = Job::AddWorker {
                         config: Box::new(config),
+                        from_router_config: true,
                     };
 
                     if let Some(queue) = context.worker_job_queue.get() {

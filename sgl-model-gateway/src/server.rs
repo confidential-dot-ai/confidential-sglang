@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
@@ -30,7 +31,7 @@ use crate::{
     core::{
         job_queue::{JobQueue, JobQueueConfig},
         steps::{TokenizerConfigRequest, WorkflowEngines},
-        worker::WorkerType,
+        worker::{Worker, WorkerType},
         worker_manager::WorkerManager,
         Job,
     },
@@ -63,6 +64,7 @@ use crate::{
         },
         parse,
         router_manager::RouterManager,
+        http::pd_router::pd_pair_of,
         tokenize, RouterTrait,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
@@ -100,29 +102,44 @@ async fn liveness() -> Response {
     (StatusCode::OK, "OK").into_response()
 }
 
+/// Whether the healthy workers can answer a request. A prefill/decode request
+/// needs a prefill and a decode that the PD router would put together: the same
+/// pair (PD_PAIR_LABEL; unpaired with unpaired) and, with IGW, the same model.
+/// Any other healthy worker serves on its own.
+fn can_serve(state: &AppState, healthy_workers: &[&Arc<dyn Worker>]) -> bool {
+    let igw = state.context.router_config.enable_igw;
+    let pd_mode = matches!(
+        state.context.router_config.mode,
+        RoutingMode::PrefillDecode { .. }
+    );
+    if !pd_mode && !igw {
+        return !healthy_workers.is_empty();
+    }
+    fn group(w: &Arc<dyn Worker>, igw: bool) -> (Option<&str>, Option<&str>) {
+        (igw.then(|| w.model_id()), pd_pair_of(w.as_ref()))
+    }
+    let mut prefill_groups = HashSet::new();
+    for w in healthy_workers {
+        match w.worker_type() {
+            WorkerType::Prefill { .. } => {
+                prefill_groups.insert(group(w, igw));
+            }
+            WorkerType::Decode => {}
+            // Only an IGW router has a router for other workers.
+            _ if igw => return true,
+            _ => {}
+        }
+    }
+    healthy_workers.iter().any(|w| {
+        matches!(w.worker_type(), WorkerType::Decode) && prefill_groups.contains(&group(w, igw))
+    })
+}
+
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     let workers = state.context.worker_registry.get_all();
     let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
 
-    let is_ready = if state.context.router_config.enable_igw {
-        !healthy_workers.is_empty()
-    } else {
-        match &state.context.router_config.mode {
-            RoutingMode::PrefillDecode { .. } => {
-                let has_prefill = healthy_workers
-                    .iter()
-                    .any(|w| matches!(w.worker_type(), WorkerType::Prefill { .. }));
-                let has_decode = healthy_workers
-                    .iter()
-                    .any(|w| matches!(w.worker_type(), WorkerType::Decode));
-                has_prefill && has_decode
-            }
-            RoutingMode::Regular { .. } => !healthy_workers.is_empty(),
-            RoutingMode::OpenAI { .. } => !healthy_workers.is_empty(),
-        }
-    };
-
-    if is_ready {
+    if can_serve(&state, &healthy_workers) {
         (
             StatusCode::OK,
             Json(json!({
@@ -149,6 +166,15 @@ async fn health(_state: State<Arc<AppState>>) -> Response {
 }
 
 async fn health_generate(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let workers = state.context.worker_registry.get_all();
+    let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
+    if !can_serve(&state, &healthy_workers) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "insufficient healthy workers",
+        )
+            .into_response();
+    }
     state.router.health_generate(req).await
 }
 
