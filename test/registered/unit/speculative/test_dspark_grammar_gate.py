@@ -251,6 +251,50 @@ class TestGatePlan(CustomTestCase):
         self.assertFalse(plan.needs_mask)
         self.assertEqual(gate.num_free_steps, 1)
 
+    def test_host_dfs_runs_for_the_active_rows_only(self):
+        from sglang.srt.speculative import spec_utils
+
+        gate = self._gate()
+        reqs = [self._req(thinking=False) for _ in range(8)]
+        reqs[5].output_ids = [9]  # the one row in a tool call
+        chains = torch.tensor([[1] * 6] * 8)
+        plan = gate.plan(reqs, chains)
+        rows = gate.mask_rows(reqs, plan)
+        self.assertEqual(plan.active, [5])
+        self.assertEqual([r.grammar is not None for r in rows].count(True), 1)
+        visited = []
+        reqs[5].grammar.grammar = SimpleNamespace(
+            allocate_vocab_mask=lambda vocab_size, batch_size, device: torch.full(
+                (batch_size, (vocab_size + 31) // 32), -1, dtype=torch.int32
+            )
+        )
+        with unittest.mock.patch.object(
+            spec_utils, "traverse_tree", lambda *a, **k: visited.append(a[3])
+        ):
+            spec_utils.generate_token_bitmask(
+                rows,
+                *spec_utils.GrammarTree.from_linear_chain(chains).resolve(),
+                vocab_size=64,
+            )
+        self.assertEqual(visited, [reqs[5].grammar])
+
+    def test_logs_the_mask_free_share_and_rows_per_step(self):
+        from sglang.srt.speculative.dspark_components import grammar_gate
+
+        gate = self._gate()
+        reqs = [self._req(thinking=False), self._req(thinking=False, tag=False)]
+        chains = torch.tensor([[1] * 6, [1] * 6])
+        with (
+            unittest.mock.patch.object(grammar_gate, "LOG_INTERVAL_S", 0.0),
+            self.assertLogs(grammar_gate.logger, "INFO") as logs,
+        ):
+            gate.plan(reqs, chains)  # one row needs the DFS
+            gate.plan(reqs[:1], chains[:1])  # mask-free
+        line = logs.output[-1]
+        self.assertIn("1 steps, 100.0% without a host mask", line)
+        self.assertIn("1.00 grammar rows and 0.00 host-DFS rows", line)
+        self.assertIn("1 steps, 0.0% without", logs.output[0])
+
     def test_device_ban_hits_every_chain_position_of_the_banned_rows(self):
         gate = self._gate()
         logits = torch.zeros(3 * 4, 12)
