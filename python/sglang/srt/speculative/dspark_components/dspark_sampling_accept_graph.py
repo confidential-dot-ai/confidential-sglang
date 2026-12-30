@@ -61,6 +61,8 @@ class GraphSamplingInfo(msgspec.Struct, frozen=True):
     is_any_greedy: bool = False
     need_top_k_sampling: bool = False
     need_top_p_sampling: bool = False
+    # The region runs only steps without min-p (worker._sampling_graph_eligible).
+    need_min_p_sampling: bool = False
 
 
 def sampling_accept_commit_lens(
