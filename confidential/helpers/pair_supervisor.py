@@ -90,7 +90,7 @@ LOG_STDOUT = None
 LOG_LOCK = threading.Lock()
 INHERITED_ENV = {"PATH", "LD_LIBRARY_PATH", "HOME", "LANG", "LC_ALL", "TZ", "VIRTUAL_ENV",
                  "PYTHONDONTWRITEBYTECODE", "NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES",
-                 "NVIDIA_REQUIRE_CUDA"}
+                 "NVIDIA_REQUIRE_CUDA", "SGLANG_PAIR_SLOW_STEP_MS"}
 
 
 def new_generation(directory: Path) -> Path:
@@ -537,6 +537,7 @@ class Supervisor:
                        SGLANG_HOST_IP="127.0.0.1", SGLANG_PAIR_ROLE=role,
                        SGLANG_PAIR_RANK_BASE=str(self.bases[index]),
                        SGLANG_PAIR_RUN_DIR=str(self.directory),
+                       SGLANG_PAIR_SLOW_STEP_MS=str(SLOW_STEP_MS),
                        TORCH_NCCL_TRACE_BUFFER_SIZE="256", TORCH_NCCL_DUMP_ON_TIMEOUT="0",
                        TORCH_NCCL_TRACE_CPP_STACK="0", TORCH_NCCL_ENABLE_TIMING="0")
             offset += worker["gpus"]

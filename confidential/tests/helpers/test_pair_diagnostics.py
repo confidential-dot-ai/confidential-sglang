@@ -166,7 +166,7 @@ class SnapshotPrivacyTests(unittest.TestCase):
 
     def test_persistent_socket_exceeds_256kib_cumulatively_and_fatal_supersedes_sample(self):
         import socket
-        from pair_diagnostics import SNAPSHOT_SECONDS
+        from pair_diagnostics import SAMPLE_SIGNAL, SNAPSHOT_SECONDS
         emitted = []
         catalog = {
             '/opt/sglang/python/sglang/srt/managers/scheduler.py': 'sglang/srt/managers/scheduler.py',
@@ -182,14 +182,19 @@ class SnapshotPrivacyTests(unittest.TestCase):
                                   lambda event, role='pair', **fields: emitted.append({'event': event, 'role': role, **fields}),
                                   catalog=catalog)
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sample_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 sock.connect(str(root / 'stacks.sock'))
                 sock.sendall(json.dumps({'role': 'decode', 'rank': 0}).encode() + b'\n')
                 sock.sendall(b'ready\n')
+                sample_sock.connect(str(root / 'stacks.sock'))
+                sample_sock.sendall(json.dumps({'role': 'decode', 'rank': 0, 'channel': 'sample'}).encode() + b'\n')
+                sample_sock.sendall(b'ready\n')
                 deadline = time.monotonic() + 2
-                while ('decode', 0) not in snap.peers and time.monotonic() < deadline:
+                while (('decode', 0) not in snap.peers or ('decode', 0) not in snap.sample_peers) and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertIn(('decode', 0), snap.peers)
+                self.assertIn(('decode', 0), snap.sample_peers)
 
                 # Build a ~72 KiB dump with 150 background frames before 2 scheduler frames.
                 bg_line = '  File "/usr/lib/python3.12/threading.py", line 100 in run\n'
@@ -201,35 +206,46 @@ class SnapshotPrivacyTests(unittest.TestCase):
                 ).encode()
                 self.assertGreater(len(payload), 70_000)
 
-                # 5 captures = >350 KiB cumulatively over one persistent socket (exceeds 256 KiB).
+                # 5 captures = >350 KiB cumulatively over one persistent sample socket (exceeds 256 KiB).
                 old_sig = signal.signal(signal.SIGUSR2, lambda *_: None)
+                old_sample_sig = signal.signal(SAMPLE_SIGNAL, lambda *_: None) if SAMPLE_SIGNAL is not None else None
                 try:
                     for i in range(5):
                         emitted.clear()
                         self.assertTrue(snap.request_sample({('decode', 0): os.getpid()},
                                                             target_roles={'decode'}, cooldown_seconds=0.0,
                                                             now=1000.0 + i * 10.0, require_peer=True))
-                        sock.sendall(payload)
+                        sample_sock.sendall(payload)
                         time.sleep(SNAPSHOT_SECONDS + 0.25)
                         frames = [r for r in emitted if r['event'] == 'stack_frame']
                         self.assertTrue(any(r['event'] == 'stack_dump_complete' for r in emitted), f'capture {i} failed: {emitted}')
                         # Scheduler frames must be prioritized ahead of the 150 background frames.
                         self.assertEqual(frames[0]['location'], 'sglang/srt/managers/scheduler.py')
 
-                    # Overlapping fatal request must supersede an active non-fatal sample.
+                    # Overlapping fatal request must supersede an active non-fatal sample
+                    # without blocking, and delayed sample bytes must never contaminate fatal frames.
                     emitted.clear()
                     self.assertTrue(snap.request_sample({('decode', 0): os.getpid()},
                                                         target_roles={'decode'}, cooldown_seconds=0.0,
                                                         now=2000.0, require_peer=True))
-                    time.sleep(0.1)
+                    time.sleep(0.05)
+                    t0 = time.monotonic()
                     snap.request({('decode', 0): os.getpid()})
+                    self.assertLess(time.monotonic() - t0, 0.05)
+                    # Delayed sample bytes arrive on sample_sock AFTER fatal request() started.
+                    sample_sock.sendall(('Current thread 0x9:\n' + bg_line).encode())
                     sock.sendall(('Current thread 0x3:\n' + sched_line).encode())
                     time.sleep(SNAPSHOT_SECONDS + 0.4)
+                    frames = [r for r in emitted if r['event'] == 'stack_frame']
                     self.assertTrue(any(r['event'] == 'stack_dump_complete' for r in emitted), emitted)
                     self.assertFalse(any(r['event'] == 'stack_dump_unavailable' for r in emitted), emitted)
+                    self.assertEqual([r['location'] for r in frames], ['sglang/srt/managers/scheduler.py'])
                 finally:
                     signal.signal(signal.SIGUSR2, old_sig)
+                    if SAMPLE_SIGNAL is not None and old_sample_sig is not None:
+                        signal.signal(SAMPLE_SIGNAL, old_sample_sig)
             finally:
+                sample_sock.close()
                 sock.close()
                 snap.close()
 
@@ -293,6 +309,24 @@ class SnapshotPrivacyTests(unittest.TestCase):
             self.assertEqual(prog.step_seq, 1)
             self.assertEqual(prog.last_step_ms, 400)
             self.assertEqual(prog.run_batch_started, 0.0)
+
+            # 7) Starting a new run_batch while already busy with last_published run_batch_started=0.0
+            # must force-publish run_batch_started immediately so in-flight stalls are detected.
+            class _PendingEvt:
+                def query(self): return False
+            prog2 = pp.Progress(root, 'decode', 2, event_factory=_PendingEvt, clock=lambda: fake_t[0])
+            prog2.ready()
+            with prog2.stage('run_batch'):
+                fake_t[0] += 0.6  # > 0.5s so exit publishes state='busy', run_batch_started=0.0
+            rec_after_exit = json.loads((root / 'decode-2.json').read_text())
+            self.assertEqual(rec_after_exit['state'], 'busy')
+            self.assertEqual(rec_after_exit['run_batch_started'], 0.0)
+            fake_t[0] += 0.005  # within 0.5s throttle window
+            with prog2.stage('run_batch'):
+                rec_during_stall = json.loads((root / 'decode-2.json').read_text())
+                self.assertAlmostEqual(rec_during_stall['run_batch_started'], fake_t[0])
+            # 8) Supervisor passes SGLANG_PAIR_SLOW_STEP_MS through INHERITED_ENV.
+            self.assertIn('SGLANG_PAIR_SLOW_STEP_MS', pair.INHERITED_ENV)
 
     def test_scheduler_stage_metrics_nested_sub_stages_and_thread_isolation(self):
         import contextlib, importlib.util, threading, types

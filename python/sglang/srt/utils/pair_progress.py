@@ -17,6 +17,7 @@ import time
 
 _reporter = None
 _stack_stream = None
+_sample_stream = None
 STAGES = {"recv_requests": 1, "process_input_requests": 2,
           "get_next_batch_to_run": 3, "run_batch": 4,
           "process_batch_result": 5, "sanity_check_cache": 6,
@@ -193,6 +194,7 @@ class Progress:
         self.slow_step_ms = int(os.environ.get("SGLANG_PAIR_SLOW_STEP_MS", "250") or "250")
         self.run_batch_depth = 0
         self.run_batch_started = 0.0
+        self.last_published_run_batch_started = 0.0
         self.publish(force=True)
 
     def publish(self, force=False):
@@ -218,6 +220,7 @@ class Progress:
             temporary.replace(self.path)
             self.last_write = now
             self.last_published_state = state
+            self.last_published_run_batch_started = self.run_batch_started
             self.window_max_step_ms = 0
         except OSError:
             # The external supervisor treats absent/stale progress as failure.
@@ -255,10 +258,13 @@ class Progress:
             self.run_batch_depth += 1
         self.depth += 1
         self.stages.append(STAGES.get(name, 0))
-        # Publish entry into busy work before it can block. Once busy, the
-        # regular heartbeat preserves the oldest pending timestamp. Rewriting
-        # the file for every batch adds I/O and GIL handoffs to the hot path.
-        self.publish(force=name == "run_batch" and self.last_published_state != "busy")
+        # Publish entry into busy work (or a new run_batch when the last
+        # published record had run_batch_started=0.0) before it can block. Once
+        # published, the regular heartbeat preserves progress without per-step I/O.
+        self.publish(
+            force=name == "run_batch"
+            and (self.last_published_state != "busy" or self.last_published_run_batch_started == 0.0)
+        )
         try:
             yield
             if name == "run_batch":
@@ -293,7 +299,7 @@ class Progress:
 
 
 def initialize(rank):
-    global _reporter, _stack_stream
+    global _reporter, _stack_stream, _sample_stream
     directory = os.environ.get("SGLANG_PAIR_RUN_DIR")
     role = os.environ.get("SGLANG_PAIR_ROLE")
     if directory and role in {"prefill", "decode"}:
@@ -327,6 +333,30 @@ def initialize(rank):
             if stream is not None:
                 stream.close()
             error_event("diagnostic_failed", rank=rank)
+        # Dedicated non-fatal sample channel so delayed sample bytes can never
+        # share a kernel buffer with or contaminate a fatal SIGUSR2 capture.
+        sample_stream = None
+        sample_registered = False
+        sample_signal = getattr(signal, "SIGRTMIN", None) if "signal" in locals() else None
+        if sample_signal is not None:
+            sample_signal += 1
+            try:
+                sample_stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sample_stream.settimeout(0.2)
+                sample_stream.connect(str(Path(directory) / "stacks.sock"))
+                sample_stream.sendall(
+                    json.dumps({"role": role, "rank": rank, "channel": "sample"}).encode() + b"\n"
+                )
+                faulthandler.register(sample_signal, file=sample_stream.fileno(), all_threads=True)
+                sample_registered = True
+                sample_stream.sendall(b"ready\n")
+                sample_stream.setblocking(False)
+                _sample_stream = sample_stream
+            except (OSError, RuntimeError, ValueError):
+                if sample_registered:
+                    faulthandler.unregister(sample_signal)
+                if sample_stream is not None:
+                    sample_stream.close()
 
 
 def scheduler_ready(scheduler):
