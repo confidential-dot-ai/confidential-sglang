@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
@@ -63,6 +64,7 @@ use crate::{
         },
         parse,
         router_manager::RouterManager,
+        http::pd_router::pd_pair_of,
         tokenize, RouterTrait,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
@@ -100,21 +102,35 @@ async fn liveness() -> Response {
     (StatusCode::OK, "OK").into_response()
 }
 
-/// Whether the healthy workers can answer a request. In prefill/decode mode that
-/// takes a prefill and a decode.
+/// Whether the healthy workers can answer a request. A prefill/decode request
+/// needs a prefill and a decode that the PD router would put together: the same
+/// pair (PD_PAIR_LABEL; unpaired with unpaired) and, with IGW, the same model.
+/// Any other healthy worker serves on its own.
 fn can_serve(state: &AppState, healthy_workers: &[&Arc<dyn Worker>]) -> bool {
-    match &state.context.router_config.mode {
-        RoutingMode::PrefillDecode { .. } if !state.context.router_config.enable_igw => {
-            let has_prefill = healthy_workers
-                .iter()
-                .any(|w| matches!(w.worker_type(), WorkerType::Prefill { .. }));
-            let has_decode = healthy_workers
-                .iter()
-                .any(|w| matches!(w.worker_type(), WorkerType::Decode));
-            has_prefill && has_decode
-        }
-        _ => !healthy_workers.is_empty(),
+    let igw = state.context.router_config.enable_igw;
+    let pd_mode = matches!(
+        state.context.router_config.mode,
+        RoutingMode::PrefillDecode { .. }
+    );
+    if !pd_mode && !igw {
+        return !healthy_workers.is_empty();
     }
+    fn group(w: &Arc<dyn Worker>, igw: bool) -> (Option<&str>, Option<&str>) {
+        (igw.then(|| w.model_id()), pd_pair_of(w.as_ref()))
+    }
+    let mut prefill_groups = HashSet::new();
+    for w in healthy_workers {
+        match w.worker_type() {
+            WorkerType::Prefill { .. } => {
+                prefill_groups.insert(group(w, igw));
+            }
+            WorkerType::Decode => {}
+            _ => return true,
+        }
+    }
+    healthy_workers.iter().any(|w| {
+        matches!(w.worker_type(), WorkerType::Decode) && prefill_groups.contains(&group(w, igw))
+    })
 }
 
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {

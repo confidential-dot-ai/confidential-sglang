@@ -108,7 +108,7 @@ fn is_sse_comment_only(chunk: &[u8]) -> bool {
         && chunk.last().is_none_or(|&c| c == b'\n')
 }
 
-fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
+pub(crate) fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
     worker
         .metadata()
         .labels

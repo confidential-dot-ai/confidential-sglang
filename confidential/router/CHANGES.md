@@ -75,6 +75,8 @@ Upstream's router manager answers 200 once any worker is healthy. A router in
 front of several PD routers checks them with this endpoint, so it counted a pair
 with only a prefill up as healthy and sent it requests, which all failed. It now
 answers 503 until a prefill and a decode are healthy, as `/readiness` does.
+They must be ones the PD router would pair: the same `pd_pair` label (or both
+unlabeled) and, with `--service-discovery` (IGW), the same model.
 Test: `tests/routing/half_started_pair_test.rs`.
 
 ## Launcher: router memory gauges
