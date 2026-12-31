@@ -94,7 +94,16 @@ class StagedEngramTable:
         self.prefetched: Optional[tuple[tuple, Future]] = None
 
     def gather_bytes(self, indices):
-        return self.gather_rows(indices.reshape(-1).to(device="cpu", dtype=torch.int64))
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SCHEDULER_STAGE_ENGRAM_GATHER,
+            SCHEDULER_STAGE_ENGRAM_IDS_D2H,
+            record_active_stage,
+        )
+
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_IDS_D2H):
+            ids = indices.reshape(-1).to(device="cpu", dtype=torch.int64)
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_GATHER):
+            return self.gather_rows(ids)
 
     def gather_rows(self, ids):
         # Index uint8 views: CPU index_select need not support FP8 dtypes.
@@ -115,10 +124,25 @@ class StagedEngramTable:
         # which the captured dequantization reads by address.
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("CPU Engram staging requires breakable CUDA graphs")
-        rows = self._take_prefetched(indices)
-        weight, scale = self.gather_bytes(indices) if rows is None else rows
-        weight_out.copy_(weight)
-        scale_out.copy_(scale)
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT,
+            SCHEDULER_STAGE_ENGRAM_H2D,
+            record_active_stage,
+        )
+
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT):
+            rows = self._take_prefetched(indices)
+        if rows is None:
+            weight, scale = self.gather_bytes(indices)
+        else:
+            weight, scale = rows
+        if not weight.is_cuda:
+            with record_active_stage(SCHEDULER_STAGE_ENGRAM_H2D):
+                weight_out.copy_(weight)
+                scale_out.copy_(scale)
+        else:
+            weight_out.copy_(weight)
+            scale_out.copy_(scale)
 
     def lookup(self, indices):
         from sglang.kernels.ops.embeddings.engram_gather import engram_gather
@@ -191,7 +215,16 @@ class StagedEngramPrefetcher:
             table.prefetched = None
         if not hash_ids.numel():
             return
-        ids = hash_ids.to(device="cpu", dtype=torch.int64)
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT,
+            SCHEDULER_STAGE_ENGRAM_GATHER,
+            SCHEDULER_STAGE_ENGRAM_H2D,
+            SCHEDULER_STAGE_ENGRAM_IDS_D2H,
+            record_active_stage,
+        )
+
+        with record_active_stage(SCHEDULER_STAGE_ENGRAM_IDS_D2H):
+            ids = hash_ids.to(device="cpu", dtype=torch.int64)
         if self.executor is None:
             self.executor = ThreadPoolExecutor(
                 max_workers=1,
@@ -210,12 +243,14 @@ class StagedEngramPrefetcher:
             # The copy to ids above already waited for the GPU, so stage every
             # layer now; the layer breaks then find rows on the GPU and do not sync.
             first, first_table = next(iter(self.tables.items()))
-            futures[first] = _done(first_table.gather_rows(ids[:, first].reshape(-1)))
-            futures = {
-                column: _done(
-                    tuple(rows.to(hash_ids.device) for rows in future.result())
-                )
-                for column, future in futures.items()
-            }
+            with record_active_stage(SCHEDULER_STAGE_ENGRAM_GATHER):
+                futures[first] = _done(first_table.gather_rows(ids[:, first].reshape(-1)))
+            staged = {}
+            for column, future in futures.items():
+                with record_active_stage(SCHEDULER_STAGE_ENGRAM_FUTURE_WAIT):
+                    host_rows = future.result()
+                with record_active_stage(SCHEDULER_STAGE_ENGRAM_H2D):
+                    staged[column] = _done(tuple(rows.to(hash_ids.device) for rows in host_rows))
+            futures = staged
         for column, table in self.tables.items():
             table.prefetched = (_ids_key(hash_ids[:, column]), futures[column])

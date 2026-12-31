@@ -90,7 +90,7 @@ LOG_STDOUT = None
 LOG_LOCK = threading.Lock()
 INHERITED_ENV = {"PATH", "LD_LIBRARY_PATH", "HOME", "LANG", "LC_ALL", "TZ", "VIRTUAL_ENV",
                  "PYTHONDONTWRITEBYTECODE", "NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES",
-                 "NVIDIA_REQUIRE_CUDA"}
+                 "NVIDIA_REQUIRE_CUDA", "SGLANG_PAIR_SLOW_STEP_MS"}
 
 
 def new_generation(directory: Path) -> Path:
@@ -281,38 +281,96 @@ def rank_bases(workers: list[dict]) -> list[int]:
     return bases
 
 
-def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None]:
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= minimum else default
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+SLOW_STEP_MS = _env_int("SGLANG_PAIR_SLOW_STEP_MS", 250, minimum=0)
+SLOW_STEP_WINDOW_SECONDS = _env_float("SGLANG_PAIR_SLOW_STEP_WINDOW_SECONDS", 15.0, minimum=1.0)
+SLOW_STEP_MIN_COUNT = _env_int("SGLANG_PAIR_SLOW_STEP_MIN_COUNT", 3, minimum=1)
+INFLIGHT_SLOW_STEP_MS = _env_int("SGLANG_PAIR_INFLIGHT_SLOW_STEP_MS", 1000, minimum=0)
+DECODE_STAGE_STALL_MS = _env_int("SGLANG_PAIR_DECODE_STAGE_STALL_MS", 5000, minimum=0)
+PREFILL_INFLIGHT_SLOW_STEP_MS = _env_int("SGLANG_PAIR_PREFILL_INFLIGHT_SLOW_MS", 15000, minimum=0)
+SLOW_SNAPSHOT_BURST_SAMPLES = _env_int("SGLANG_PAIR_SLOW_SNAPSHOT_BURST_SAMPLES", 5, minimum=1)
+SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS", 0.6, minimum=0.1)
+SLOW_SNAPSHOT_COOLDOWN_SECONDS = _env_float("SGLANG_PAIR_SLOW_SNAPSHOT_COOLDOWN_SECONDS", 300.0, minimum=5.0)
+PROGRESS_REQUIRED_KEYS = {"pid", "state", "updated", "completed", "pending_since"}
+PROGRESS_OPTIONAL_INT_KEYS = {"step_seq", "slow_step_count", "last_step_ms", "max_step_ms"}
+PROGRESS_OPTIONAL_FLOAT_KEYS = {"run_batch_started", "stage_started"}
+PROGRESS_OPTIONAL_KEYS = PROGRESS_OPTIONAL_INT_KEYS | PROGRESS_OPTIONAL_FLOAT_KEYS
+
+
+def _valid_progress_keys(record: object) -> bool:
+    if type(record) is not dict:
+        return False
+    keys = set(record)
+    return PROGRESS_REQUIRED_KEYS <= keys <= (PROGRESS_REQUIRED_KEYS | PROGRESS_OPTIONAL_KEYS)
+
+
+def rank_status(path: Path, now: float, timeout: float, known_pid: int | None) -> tuple[str, int | None, dict]:
     """Only scheduler-owned progress counts. A live HTTP frontend is insufficient."""
+    empty = {"worker_state": "starting", "step_seq": 0, "slow_step_count": 0,
+             "last_step_ms": 0, "max_step_ms": 0, "run_batch_started": 0.0,
+             "stage_started": 0.0}
     try:
         if path.stat().st_size > 1024:
-            return "failed", known_pid
+            return "failed", known_pid, empty
         record = json.loads(path.read_text())
-        if set(record) != {"pid", "state", "updated", "completed", "pending_since"}:
-            return "failed", known_pid
+        if not _valid_progress_keys(record):
+            return "failed", known_pid, empty
         pid = record["pid"]
         if type(pid) is not int or pid <= 0 or (known_pid is not None and pid != known_pid):
-            return "failed", known_pid
+            return "failed", known_pid, empty
         os.kill(pid, 0)
         for key in ("updated", "completed", "pending_since"):
             value = record[key]
             if type(value) not in {int, float} or not math.isfinite(value) or value < 0 or value > now + 1:
-                return "failed", pid
+                return "failed", pid, empty
         state = record["state"]
         if state not in {"starting", "idle", "busy", "failed"}:
-            return "failed", pid
+            return "failed", pid, empty
+        info = {"worker_state": state}
+        for key in PROGRESS_OPTIONAL_INT_KEYS:
+            value = record.get(key, 0)
+            if type(value) is not int or not 0 <= value < 2**63:
+                return "failed", pid, empty
+            info[key] = value
+        for key in PROGRESS_OPTIONAL_FLOAT_KEYS:
+            started = record.get(key, 0.0)
+            if type(started) not in {int, float} or not math.isfinite(started) or started < 0 or started > now + 1:
+                return "failed", pid, empty
+            info[key] = float(started)
         if state == "failed":
-            return "failed", pid
+            return "failed", pid, info
         if state == "starting":
-            return "starting", pid
+            return "starting", pid, info
         if now - record["updated"] > timeout:
-            return "failed", pid
+            return "failed", pid, info
         if state == "busy" and (not record["pending_since"] or now - record["pending_since"] > timeout):
-            return "failed", pid
-        return "ready", pid
+            return "failed", pid, info
+        return "ready", pid, info
     except (FileNotFoundError, ProcessLookupError):
-        return ("starting" if known_pid is None else "failed"), known_pid
+        return ("starting" if known_pid is None else "failed"), known_pid, empty
     except (OSError, ValueError, TypeError, KeyError):
-        return "failed", known_pid
+        return "failed", known_pid, empty
 
 
 def rank_failure_details(path: Path, now: float, timeout: float) -> dict:
@@ -322,7 +380,7 @@ def rank_failure_details(path: Path, now: float, timeout: float) -> dict:
         if path.stat().st_size > 1024:
             return {"code": 1}
         record = json.loads(path.read_text())
-        if set(record) != {"pid", "state", "updated", "completed", "pending_since"}:
+        if not _valid_progress_keys(record):
             return {"code": 1}
         for key in ("updated", "pending_since"):
             number = record[key]
@@ -373,6 +431,9 @@ class Supervisor:
         # roles all of whose workers did: a role's later compiles are reported.
         self.ready_workers: set[str] = set()
         self.ready_roles: set[str] = set()
+        self.last_step_seq: dict[tuple[str, int], int] = {}
+        self.last_slow_count: dict[tuple[str, int], int] = {}
+        self.slow_steps: dict[tuple[str, int], list[float]] = {}
 
     def serve(self) -> None:
         supervisor = self
@@ -480,6 +541,7 @@ class Supervisor:
                        SGLANG_HOST_IP="127.0.0.1", SGLANG_PAIR_ROLE=role,
                        SGLANG_PAIR_RANK_BASE=str(self.bases[index]),
                        SGLANG_PAIR_RUN_DIR=str(self.directory),
+                       SGLANG_PAIR_SLOW_STEP_MS=str(SLOW_STEP_MS),
                        TORCH_NCCL_TRACE_BUFFER_SIZE="256", TORCH_NCCL_DUMP_ON_TIMEOUT="0",
                        TORCH_NCCL_TRACE_CPP_STACK="0", TORCH_NCCL_ENABLE_TIMING="0")
             offset += worker["gpus"]
@@ -536,6 +598,48 @@ class Supervisor:
         """A role with several workers names the worker by its first rank."""
         return {"rank": self.bases[index]} if self.keys[index] != self.workers[index]["role"] else {}
 
+    def should_sample_slow_decode(self, rank_key: tuple[str, int], info: dict, now: float) -> bool:
+        """Return True when a busy decode rank has sustained slow steps or a blocked in-flight step."""
+        if SLOW_STEP_MS <= 0:
+            return False
+        if info["worker_state"] != "busy":
+            self.slow_steps.pop(rank_key, None)
+            self.last_step_seq[rank_key] = info["step_seq"]
+            self.last_slow_count[rank_key] = info["slow_step_count"]
+            return False
+        started = info["run_batch_started"]
+        if INFLIGHT_SLOW_STEP_MS > 0 and started > 0.0 and (now - started) * 1000 >= INFLIGHT_SLOW_STEP_MS:
+            return True
+        stage_started = info.get("stage_started", 0.0)
+        if DECODE_STAGE_STALL_MS > 0 and stage_started > 0.0 and (now - stage_started) * 1000 >= DECODE_STAGE_STALL_MS:
+            return True
+        seq = info["step_seq"]
+        prev_seq = self.last_step_seq.get(rank_key, 0)
+        if seq <= prev_seq:
+            return False
+        self.last_step_seq[rank_key] = seq
+        window = [ts for ts in self.slow_steps.get(rank_key, ()) if now - ts <= SLOW_STEP_WINDOW_SECONDS]
+        slow_count = info["slow_step_count"]
+        prev_slow = self.last_slow_count.get(rank_key, 0)
+        self.last_slow_count[rank_key] = slow_count
+        delta_slow = slow_count - prev_slow
+        if delta_slow > 0:
+            window.extend([now] * min(delta_slow, SLOW_STEP_MIN_COUNT))
+        elif max(info["last_step_ms"], info["max_step_ms"]) >= SLOW_STEP_MS:
+            window.append(now)
+        self.slow_steps[rank_key] = window
+        return len(window) >= SLOW_STEP_MIN_COUNT
+
+    def should_sample_slow_prefill(self, info: dict, now: float) -> bool:
+        """Return True when a busy prefill rank is stuck in-flight beyond the prefill threshold."""
+        if PREFILL_INFLIGHT_SLOW_STEP_MS <= 0 or info["worker_state"] != "busy":
+            return False
+        for key in ("run_batch_started", "stage_started"):
+            started = info.get(key, 0.0)
+            if started > 0.0 and (now - started) * 1000 >= PREFILL_INFLIGHT_SLOW_STEP_MS:
+                return True
+        return False
+
     def worker_state(self, index: int) -> str:
         """starting, ready, failed, or unresponsive: warm and making progress, but slow to answer HTTP."""
         worker, key = self.workers[index], self.keys[index]
@@ -553,13 +657,32 @@ class Supervisor:
         progress_budget = (self.config["progressTimeoutSeconds"] if answered
                            else self.config["startupTimeoutSeconds"])
         for rank in range(self.bases[index], self.bases[index] + worker["ranks"]):
-            state, pid = rank_status(self.directory / f"{role}-{rank}.json", now,
-                                     progress_budget, self.rank_pids.get((role, rank)))
+            state, pid, info = rank_status(self.directory / f"{role}-{rank}.json", now,
+                                           progress_budget, self.rank_pids.get((role, rank)))
             if pid is not None:
                 self.rank_pids[(role, rank)] = pid
             if state == "failed":
                 details = rank_failure_details(self.directory / f"{role}-{rank}.json", now, progress_budget)
                 emit("rank_progress_failed", role, rank=rank, **details)
+            elif state == "ready" and role == "decode":
+                if role not in self.ready_roles:
+                    self.last_step_seq[(role, rank)] = info["step_seq"]
+                    self.last_slow_count[(role, rank)] = info["slow_step_count"]
+                elif self.should_sample_slow_decode((role, rank), info, now) and self.diagnostics is not None:
+                    self.diagnostics.request_burst(
+                        self.rank_pids, target_roles={"decode"},
+                        samples=SLOW_SNAPSHOT_BURST_SAMPLES,
+                        interval_seconds=SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS,
+                        cooldown_seconds=SLOW_SNAPSHOT_COOLDOWN_SECONDS, now=now,
+                    )
+            elif state == "ready" and role == "prefill" and role in self.ready_roles:
+                if self.should_sample_slow_prefill(info, now) and self.diagnostics is not None:
+                    self.diagnostics.request_burst(
+                        self.rank_pids, target_roles={"prefill"},
+                        samples=SLOW_SNAPSHOT_BURST_SAMPLES,
+                        interval_seconds=SLOW_SNAPSHOT_BURST_INTERVAL_SECONDS,
+                        cooldown_seconds=SLOW_SNAPSHOT_COOLDOWN_SECONDS, now=now,
+                    )
             states.append(state)
         if "failed" in states:
             return "failed"

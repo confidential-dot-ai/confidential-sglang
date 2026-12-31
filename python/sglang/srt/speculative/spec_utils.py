@@ -850,8 +850,8 @@ def generate_token_bitmask(
             tree_traverse_time = time.perf_counter() - s
             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
                 logger.warning(
-                    f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req.grammar}"
+                    "Bit mask generation took %.3f seconds",
+                    tree_traverse_time,
                 )
 
     return allocate_token_bitmask, grammar
@@ -929,13 +929,22 @@ def build_grammar_vocab_mask(
     overlaps that forward. ``barrier`` advances the previous batch's FSM over its
     committed tokens, which the traversal then reads, so it has to run first.
     """
-    if barrier is not None:
-        barrier()
-    vocab_mask, grammar = generate_token_bitmask(
-        reqs,
-        *tree.resolve(),
-        sampling_info.vocab_size,
+    from sglang.srt.observability.scheduler_stage_metrics import (
+        SCHEDULER_STAGE_GRAMMAR_MASK,
+        SCHEDULER_STAGE_GRAMMAR_WAIT,
+        record_active_stage,
     )
+
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_WAIT):
+        if barrier is not None:
+            barrier()
+        tree_tensors = tree.resolve()
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_MASK):
+        vocab_mask, grammar = generate_token_bitmask(
+            reqs,
+            *tree_tensors,
+            sampling_info.vocab_size,
+        )
     if vocab_mask is None:
         return None
 
