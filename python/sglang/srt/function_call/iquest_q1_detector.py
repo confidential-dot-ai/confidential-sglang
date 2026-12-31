@@ -7,7 +7,7 @@ from sglang.srt.function_call.glm47_moe_detector import (
     get_argument_type,
 )
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
-from sglang.srt.function_call.utils import get_json_schema_constraint
+from sglang.srt.function_call.utils import get_json_schema_constraint, grammar_tools
 
 
 class IQuestQ1Detector(Glm47MoeDetector):
@@ -132,7 +132,7 @@ class IQuestQ1JsonToolParser(JsonArrayParser):
         if self.tool_name is not None:
             return next(
                 tool.function.parameters or {}
-                for tool in tools
+                for tool in grammar_tools(tools)
                 if tool.function.name == self.tool_name
             )
         return get_json_schema_constraint(

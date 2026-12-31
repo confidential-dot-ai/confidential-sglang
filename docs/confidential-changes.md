@@ -888,7 +888,8 @@ name; the DSV4.1 launcher watches its marker path):
 
 - Every tool-call grammar takes its tools through `grammar_tools`
   (`function_call/utils.py`): the base `get_structural_tag`, the detectors that build
-  their own tag (Ernie 5.5, Kimi K2), and the JSON-array constraint. Two keep
+  their own tag (Ernie 5.5, Kimi K2), the legacy structural tag that other detectors
+  fall back to, and the JSON-array constraints (including IQuest's named tool). Two keep
   their bounds on purpose: the response-template detectors (Beam) hold `pattern`
   and lengths in raw-text regexes (`test_beam_response_template.py`), and Kimi K3's
   raw-text arguments rely on a `pattern` to stop a value from running into the next
@@ -914,5 +915,5 @@ name; the DSV4.1 launcher watches its marker path):
   usual identifier and enum-like fields.
 - Tests: `test_deepseekv41_detector.py` `test_string_bounds_in_the_grammar` (both
   sides of 128 in the DSV4.1 grammar), `test_tool_grammar_string_bounds.py`
-  (`grammar_tools`, the Ernie 5.5 and Kimi K2 tags, the JSON-array constraint).
-  Not GPU-run.
+  (`grammar_tools`, the Ernie 5.5 and Kimi K2 tags, the legacy tag at strict levels 1
+  and 2, the JSON-array constraint, IQuest's named tool). Not GPU-run.

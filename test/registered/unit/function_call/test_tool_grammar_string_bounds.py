@@ -6,7 +6,10 @@ import json
 import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.function_call.iquest_q1_detector import IQuestQ1JsonToolParser
 from sglang.srt.function_call.kimik2_detector import KimiK2Detector
 from sglang.srt.function_call.utils import (
     XGRAMMAR_UNROLLED_REPEAT_MAX,
@@ -93,6 +96,22 @@ class TestGrammarTools(CustomTestCase):
 
     def test_json_array_constraint(self):
         self._assert_bounds(_string_schemas(get_json_schema_constraint([_tool()], "required")))
+
+    def test_legacy_structural_tag(self):
+        for level in (ToolStrictLevel.FUNCTION, ToolStrictLevel.PARAMETER):
+            for detector in ("qwen25", "deepseekv3"):
+                with self.subTest(level=level, detector=detector):
+                    with envs.SGLANG_TOOL_STRICT_LEVEL.override(level.value):
+                        tag = FunctionCallParser(
+                            [_tool()], detector
+                        ).get_legacy_structural_tag(at_least_one=True)
+                    self._assert_bounds(_string_schemas(tag.model_dump()))
+
+    def test_iquest_named_tool(self):
+        parser = IQuestQ1JsonToolParser(tool_name="write")
+        self._assert_bounds(
+            _string_schemas(parser.get_json_schema_constraint([_tool()], "required"))
+        )
 
 
 if __name__ == "__main__":
