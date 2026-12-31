@@ -22,6 +22,7 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import (
     _find_common_prefix,
+    grammar_tools,
     _is_complete_json,
     _partial_json_loads,
 )
@@ -30,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 # A call takes a few steps; the bound only stops a detector that never idles.
 _MAX_STEPS_PER_CHUNK = 1024
-
 
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
@@ -466,7 +466,7 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tools = [tool.model_dump() for tool in grammar_tools(tools)]
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)

@@ -31,6 +31,7 @@ from xgrammar.structural_tag import (
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+from sglang.srt.function_call.utils import grammar_tools
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
@@ -510,7 +511,7 @@ class Ernie5_5Detector(BaseFormatDetector):
         ``thinking_mode`` is ignored; the think section is left to
         ReasonerGrammarBackend (--reasoning-parser).
         """
-        tools = tools or []
+        tools = grammar_tools(tools)
         if isinstance(tool_choice, ToolChoice):
             tools = [t for t in tools if t.function.name == tool_choice.function.name]
         if not tools:
