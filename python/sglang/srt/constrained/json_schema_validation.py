@@ -139,13 +139,21 @@ def _iter_subschemas(
                 )
 
 
-def drop_string_constraints(schema: Any, keywords: tuple[str, ...]) -> Any:
-    """Copy a schema without the given string keywords. Properties that share a
-    keyword's name (a tool argument called "pattern") are kept."""
+def drop_string_constraints(
+    schema: Any, keywords: tuple[str, ...], max_length_kept: int = 0
+) -> Any:
+    """Copy a schema without the given string keywords, and without maxLength
+    above `max_length_kept`. Properties that share a keyword's name (a tool
+    argument called "pattern") are kept."""
     schema = copy.deepcopy(schema)
     for subschema, _ in _iter_subschemas(schema):
         for keyword in keywords:
             subschema.pop(keyword, None)
+        max_length = subschema.get("maxLength")
+        if max_length is not None and not (
+            type(max_length) is int and max_length <= max_length_kept
+        ):
+            del subschema["maxLength"]
     return schema
 
 

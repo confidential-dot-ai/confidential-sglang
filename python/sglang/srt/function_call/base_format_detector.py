@@ -13,7 +13,6 @@ except ImportError:
     StructuralTag = Any
     get_model_structural_tag = None
 
-from sglang.srt.constrained.json_schema_validation import drop_string_constraints
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import (
@@ -23,6 +22,7 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import (
     _find_common_prefix,
+    grammar_tools,
     _is_complete_json,
     _partial_json_loads,
 )
@@ -31,22 +31,6 @@ logger = logging.getLogger(__name__)
 
 # A call takes a few steps; the bound only stops a detector that never idles.
 _MAX_STEPS_PER_CHUNK = 1024
-
-# xgrammar cannot cache the masks of a raw string with these: each one rescans the
-# vocabulary (20 ms or more), and the whole batch waits for it.
-_COSTLY_STRING_KEYWORDS = ("minLength", "maxLength", "pattern")
-
-
-def _grammar_tool(tool: Tool) -> Dict[str, Any]:
-    """The tool as its grammar enforces it, strict or not: every part of the
-    schema except string lengths and patterns."""
-    converted = tool.model_dump()
-    function = converted["function"]
-    function["parameters"] = drop_string_constraints(
-        function["parameters"], _COSTLY_STRING_KEYWORDS
-    )
-    return converted
-
 
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
@@ -482,7 +466,7 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [_grammar_tool(tool) for tool in tools or []]
+        converted_tools = [tool.model_dump() for tool in grammar_tools(tools)]
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)

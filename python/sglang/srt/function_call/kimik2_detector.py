@@ -9,6 +9,7 @@ from sglang.srt.function_call.base_format_detector import (
     StructuralTag,
     get_model_structural_tag,
 )
+from sglang.srt.function_call.utils import grammar_tools
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     StructureInfo,
@@ -446,7 +447,7 @@ class KimiK2Detector(BaseFormatDetector):
             return None
 
         converted_tools = []
-        for tool in tools:
+        for tool in grammar_tools(tools):
             converted_tool = tool.model_dump()
             function = converted_tool["function"]
             if not function.get("strict", False):

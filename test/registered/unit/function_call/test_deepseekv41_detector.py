@@ -17,6 +17,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.environ import envs
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.function_call.utils import XGRAMMAR_UNROLLED_REPEAT_MAX
 from sglang.srt.parser.deepseek_recipe_renderer import load_deepseek_recipe
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -313,19 +314,22 @@ class TestDeepSeekV41ToolStrictLevel(CustomTestCase):
                     accepted,
                 )
 
-    def test_string_lengths_and_patterns_stay_out_of_the_grammar(self):
-        """They cost a vocabulary scan per mask, so they are not enforced. The
-        tool argument named "pattern" must survive."""
+    def test_string_bounds_in_the_grammar(self):
+        """maxLength up to XGRAMMAR_UNROLLED_REPEAT_MAX holds (xgrammar caches its
+        masks); a longer maxLength, minLength and pattern stay out (each costs a
+        vocabulary scan per mask). The tool argument named "pattern" survives."""
+        limit = XGRAMMAR_UNROLLED_REPEAT_MAX
         for strict in (None, True):
             tools = _tools()
             tools[0].function.strict = strict
             tools[0].function.parameters = {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "minLength": 3, "maxLength": 5},
+                    "pattern": {"type": "string", "minLength": 3, "maxLength": limit},
+                    "note": {"type": "string", "maxLength": limit + 1},
                     "mode": {"type": "string", "pattern": "^(r|w)$"},
                 },
-                "required": ["pattern", "mode"],
+                "required": ["pattern", "note", "mode"],
                 "additionalProperties": False,
             }
             sent = tools[0].model_dump()
@@ -333,18 +337,17 @@ class TestDeepSeekV41ToolStrictLevel(CustomTestCase):
             with self.subTest(strict=strict):
                 self.assertEqual(tools[0].model_dump(), sent)
                 for arguments, accepted in (
-                    ({"pattern": "longer than five", "mode": "r"}, True),
-                    ({"pattern": "ok", "mode": "r"}, True),
-                    ({"pattern": "four", "mode": "x"}, True),
-                    ({"mode": "r"}, False),
-                    ({"pattern": 4, "mode": "r"}, False),
+                    ({"pattern": "x" * limit, "note": "n", "mode": "r"}, True),
+                    ({"pattern": "x" * (limit + 1), "note": "n", "mode": "r"}, False),
+                    ({"pattern": "ok", "note": "n" * (limit + 50), "mode": "x"}, True),
+                    ({"note": "n", "mode": "r"}, False),
+                    ({"pattern": 4, "note": "n", "mode": "r"}, False),
                 ):
                     self.assertEqual(
                         _is_grammar_accept_string(grammar, self._render(arguments)),
                         accepted,
                         arguments,
                     )
-
 
 if __name__ == "__main__":
     import unittest

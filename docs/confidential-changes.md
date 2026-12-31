@@ -886,11 +886,19 @@ name; the DSV4.1 launcher watches its marker path):
 
 ## Tool-call grammars leave out string lengths and patterns (2026-12-30)
 
-- `get_structural_tag` (`base_format_detector.py`) drops `minLength`, `maxLength`
-  and `pattern` from each tool's schema before xgrammar builds the tool-call
-  grammar, whether or not the tool sets `strict`. Names, required and extra
-  arguments, types and enums are still enforced. The tools in the prompt and in the
-  request are unchanged, and so are `response_format` schemas.
+- Every tool-call grammar takes its tools through `grammar_tools`
+  (`function_call/utils.py`): the base `get_structural_tag`, the detectors that build
+  their own tag (Ernie 5.5, Kimi K2), and the JSON-array constraint. Two keep
+  their bounds on purpose: the response-template detectors (Beam) hold `pattern`
+  and lengths in raw-text regexes (`test_beam_response_template.py`), and Kimi K3's
+  raw-text arguments rely on a `pattern` to stop a value from running into the next
+  call (`test_parallel_tool_calls_false_rejects_second_call`). It drops `pattern`, `minLength` and a
+  `maxLength` above `XGRAMMAR_UNROLLED_REPEAT_MAX` (128) from each tool's schema,
+  whether or not the tool sets `strict`. A `maxLength` up to 128 stays: xgrammar
+  unrolls that repetition into states whose masks it caches (`kUnzipThreshold` in its
+  `grammar_functor.cc`). Names, required and extra arguments, types and enums are
+  still enforced. The tools in the prompt and in the request are unchanged, and so
+  are `response_format` schemas.
 - DeepSeek V4.1 writes string arguments as raw text, and xgrammar cannot cache the
   masks of a bounded raw string: past about 130 characters each mask rescans the
   vocabulary, on the scheduler thread, while the whole batch waits. With
@@ -899,7 +907,12 @@ name; the DSV4.1 launcher watches its marker path):
 - CPU, xgrammar 0.2.7, one request, six verify positions per decode step, a string
   argument with `maxLength` 1000: 120 -> 0.04 ms per step. xgrammar 0.2.9 is as slow.
 - In a JSON string, xgrammar's length bounds also forbid escapes, so a nested
-  argument with `maxLength` could not hold a newline or a quote. Tool arguments no
-  longer have that limit; `response_format` schemas still do.
-- Tests: `test_deepseekv41_detector.py`
-  `test_string_lengths_and_patterns_stay_out_of_the_grammar`. Not GPU-run.
+  argument with `maxLength` could not hold a newline or a quote. That still applies
+  to a kept `maxLength` (128 or less); `response_format` schemas keep all bounds.
+- Dropping every bound let about 0.6 % of bounded arguments overshoot their
+  `maxLength` (bed, prod mode, 50 concurrent); keeping the short ones covers the
+  usual identifier and enum-like fields.
+- Tests: `test_deepseekv41_detector.py` `test_string_bounds_in_the_grammar` (both
+  sides of 128 in the DSV4.1 grammar), `test_tool_grammar_string_bounds.py`
+  (`grammar_tools`, the Ernie 5.5 and Kimi K2 tags, the JSON-array constraint).
+  Not GPU-run.
