@@ -140,8 +140,9 @@ class TestCompressPrefillPlanPinLifetime(CustomTestCase):
                     extend_lens=e,
                     req_to_token=_r2t,
                     full_to_state=_f2s,
-                    swa_page_size=_ctx.ring_size,
-                    ring_size=_ctx.ring_size,
+                    # A request's ring: pages_per_req pages of compress_ratio slots.
+                    swa_page_size=_ctx.pages_per_req * _ctx.compress_ratio,
+                    ring_size=_ctx.pages_per_req * _ctx.compress_ratio,
                     num_q_tokens=nq,
                     use_req_ring=_ctx.compress_ratio == 4,
                 )
