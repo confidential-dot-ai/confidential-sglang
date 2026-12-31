@@ -883,3 +883,23 @@ name; the DSV4.1 launcher watches its marker path):
 - Measured on the `dsv41-b300-4x-ced-1214-cp2` layout as it was then (fp8
   prefills, decode on CP2); the 1017 plan
   (`dsv41-b300-4x-ced.env`) is unchanged.
+
+## Tool-call grammars leave out string lengths and patterns (2026-12-30)
+
+- `get_structural_tag` (`base_format_detector.py`) drops `minLength`, `maxLength`
+  and `pattern` from each tool's schema before xgrammar builds the tool-call
+  grammar, whether or not the tool sets `strict`. Names, required and extra
+  arguments, types and enums are still enforced. The tools in the prompt and in the
+  request are unchanged, and so are `response_format` schemas.
+- DeepSeek V4.1 writes string arguments as raw text, and xgrammar cannot cache the
+  masks of a bounded raw string: past about 130 characters each mask rescans the
+  vocabulary, on the scheduler thread, while the whole batch waits. With
+  `SGLANG_TOOL_STRICT_LEVEL=1` (the 1214 plans) that applied to every request whose
+  tools carry such a keyword.
+- CPU, xgrammar 0.2.7, one request, six verify positions per decode step, a string
+  argument with `maxLength` 1000: 120 -> 0.04 ms per step. xgrammar 0.2.9 is as slow.
+- In a JSON string, xgrammar's length bounds also forbid escapes, so a nested
+  argument with `maxLength` could not hold a newline or a quote. Tool arguments no
+  longer have that limit; `response_format` schemas still do.
+- Tests: `test_deepseekv41_detector.py`
+  `test_string_lengths_and_patterns_stay_out_of_the_grammar`. Not GPU-run.

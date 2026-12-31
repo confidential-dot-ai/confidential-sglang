@@ -313,6 +313,38 @@ class TestDeepSeekV41ToolStrictLevel(CustomTestCase):
                     accepted,
                 )
 
+    def test_string_lengths_and_patterns_stay_out_of_the_grammar(self):
+        """They cost a vocabulary scan per mask, so they are not enforced. The
+        tool argument named "pattern" must survive."""
+        for strict in (None, True):
+            tools = _tools()
+            tools[0].function.strict = strict
+            tools[0].function.parameters = {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "minLength": 3, "maxLength": 5},
+                    "mode": {"type": "string", "pattern": "^(r|w)$"},
+                },
+                "required": ["pattern", "mode"],
+                "additionalProperties": False,
+            }
+            sent = tools[0].model_dump()
+            grammar = self._grammar(1, tools)
+            with self.subTest(strict=strict):
+                self.assertEqual(tools[0].model_dump(), sent)
+                for arguments, accepted in (
+                    ({"pattern": "longer than five", "mode": "r"}, True),
+                    ({"pattern": "ok", "mode": "r"}, True),
+                    ({"pattern": "four", "mode": "x"}, True),
+                    ({"mode": "r"}, False),
+                    ({"pattern": 4, "mode": "r"}, False),
+                ):
+                    self.assertEqual(
+                        _is_grammar_accept_string(grammar, self._render(arguments)),
+                        accepted,
+                        arguments,
+                    )
+
 
 if __name__ == "__main__":
     import unittest
