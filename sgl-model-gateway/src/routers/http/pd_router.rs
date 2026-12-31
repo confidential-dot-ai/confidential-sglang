@@ -776,7 +776,7 @@ impl PDRouter {
                 let retry = refused
                     .lock()
                     .map_or(false, |r| self.has_unrefused_prefill(effective_model_id, &r));
-                if retry {
+                if retry && self.prefill_busy_keep_affinity {
                     Metrics::record_pd_prefill_refused("retried");
                 }
                 retry
@@ -794,16 +794,16 @@ impl PDRouter {
         )
         .await;
 
-        // A turn rescued on another prefill has its KV there now: send the next
-        // turn there too.
-        let rescued = response.status().is_success()
-            && refused.lock().map_or(false, |r| !r.is_empty());
-        if self.prefill_busy_keep_affinity && rescued {
+        // The prefill that completed the request holds its KV: the next turn goes
+        // there (after a rescue, that is the other prefill).
+        if self.prefill_busy_keep_affinity && response.status().is_success() {
             if let Some(url) = last_prefill.lock().ok().and_then(|last| last.clone()) {
                 self.policy_registry
                     .get_prefill_policy()
                     .move_affinity(&url, &affinity_info());
-                Metrics::record_pd_prefill_refused("rescued");
+                if refused.lock().map_or(false, |r| !r.is_empty()) {
+                    Metrics::record_pd_prefill_refused("rescued");
+                }
             }
         }
 

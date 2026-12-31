@@ -2468,18 +2468,29 @@ mod upstream_cancel_tests {
             }
         };
 
-        // A conversation that already ran on the busy prefill (its cache is there).
         let policy = ctx.app_context.policy_registry.get_prefill_policy();
         let busy = vec![pin_worker(&ctx, &busy_url)];
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("x-smg-routing-key", "pinned".parse().unwrap());
-        let info = SelectWorkerInfo {
-            headers: Some(&headers),
-            ..Default::default()
+        let assign_to_busy = |key: &str, completed: bool| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-smg-routing-key", key.parse().unwrap());
+            let policy = policy.clone();
+            let busy = busy.clone();
+            let busy_url = busy_url.clone();
+            async move {
+                let info = SelectWorkerInfo {
+                    headers: Some(&headers),
+                    ..Default::default()
+                };
+                policy.select_worker(&busy, &info).await;
+                if completed {
+                    policy.move_affinity(&busy_url, &info);
+                }
+            }
         };
-        for _ in 0..2 {
-            policy.select_worker(&busy, &info).await;
-        }
+        // "pinned" completed a request on the busy prefill (its cache is there);
+        // "fresh" was only routed there (its first request, refused).
+        assign_to_busy("pinned", true).await;
+        assign_to_busy("fresh", false).await;
         take_request_arrivals(busy_port);
         take_request_arrivals(idle_port);
 
@@ -2487,12 +2498,12 @@ mod upstream_cancel_tests {
         assert!(take_request_arrivals(idle_port).is_empty(), "not moved to the cold prefill");
         assert_eq!(take_request_arrivals(busy_port).len(), 1);
 
-        // A new conversation is rescued and then stays on the prefill that ran it.
+        // "fresh" is rescued on the idle prefill and then stays there.
         for _ in 0..3 {
             assert_eq!(status("fresh").await, StatusCode::OK);
         }
+        assert_eq!(take_request_arrivals(busy_port).len(), 1, "refused once, then followed the rescue");
         assert_eq!(take_request_arrivals(idle_port).len(), 3);
-        assert!(take_request_arrivals(busy_port).len() <= 1);
 
         clear_fail_status_code(busy_port);
         ctx.shutdown().await;

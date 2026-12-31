@@ -77,7 +77,7 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
-    /// Point this request's affinity at `worker_url`, which ran it.
+    /// `worker_url` completed this request: point its affinity there.
     fn move_affinity(&self, _worker_url: &str, _info: &SelectWorkerInfo<'_>) {}
 
     /// Update worker load information

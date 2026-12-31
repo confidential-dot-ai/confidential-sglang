@@ -81,8 +81,9 @@ impl Default for ManualConfig {
 struct Node {
     candi_worker_urls: Vec<String>,
     last_access: Instant,
-    /// Requests routed to an existing assignment (OccupiedHit) of this key.
-    hits: u64,
+    /// The first candidate has completed a request of this key (it holds its
+    /// cache); set by `move_affinity` after a success.
+    served: bool,
 }
 
 impl Node {
@@ -176,7 +177,6 @@ impl ManualPolicy {
                 if let Some(idx) =
                     find_healthy_worker(&node.candi_worker_urls, workers, healthy_indices)
                 {
-                    node.hits += 1;
                     (idx, ExecutionBranch::OccupiedHit)
                 } else {
                     let selected_idx = self.select_new_worker(workers, healthy_indices);
@@ -189,7 +189,7 @@ impl ManualPolicy {
                 entry.insert(Node {
                     candi_worker_urls: vec![workers[selected_idx].url().to_string()],
                     last_access: Instant::now(),
-                    hits: 0,
+                    served: false,
                 });
                 (selected_idx, ExecutionBranch::Vacant)
             }
@@ -235,8 +235,8 @@ impl LoadBalancingPolicy for ManualPolicy {
         "manual"
     }
 
-    /// The key's first worker is `worker_url` and an earlier request of the key
-    /// already went there.
+    /// The key's first worker is `worker_url` and has completed a request of
+    /// the key.
     fn holds_affinity(&self, worker_url: &str, info: &SelectWorkerInfo<'_>) -> bool {
         let Some(routing_id) = extract_routing_key(info.headers) else {
             return false;
@@ -244,7 +244,7 @@ impl LoadBalancingPolicy for ManualPolicy {
         self.routing_map
             .get(&RoutingId::new(routing_id))
             .is_some_and(|node| {
-                node.hits > 0 && node.candi_worker_urls.first().map(String::as_str) == Some(worker_url)
+                node.served && node.candi_worker_urls.first().map(String::as_str) == Some(worker_url)
             })
     }
 
@@ -256,6 +256,7 @@ impl LoadBalancingPolicy for ManualPolicy {
             node.candi_worker_urls.retain(|url| url != worker_url);
             node.candi_worker_urls.insert(0, worker_url.to_string());
             node.candi_worker_urls.truncate(MAX_CANDIDATE_WORKERS);
+            node.served = true;
         }
     }
 
@@ -383,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn test_affinity_only_after_a_hit_and_moves_on_rescue() {
+    fn test_affinity_only_after_a_completed_request_and_moves_on_rescue() {
         let policy = ManualPolicy::new();
         let workers = create_workers(&["http://w1:8000", "http://w2:8000"]);
         let headers = headers_with_routing_key("conv-1");
@@ -395,9 +396,10 @@ mod tests {
             .url()
             .to_string();
         let other = workers.iter().find(|w| w.url() != first).unwrap().url().to_string();
-        // A new conversation's first request: nothing cached yet.
-        assert!(!policy.holds_affinity(&first, &info));
+        // Selected again, but nothing completed there yet (e.g. it refused).
         policy.select_worker_impl(&workers, &info);
+        assert!(!policy.holds_affinity(&first, &info));
+        policy.move_affinity(&first, &info);
         assert!(policy.holds_affinity(&first, &info));
         assert!(!policy.holds_affinity(&other, &info));
         // Rescued on the other worker: the next request follows it.
@@ -673,7 +675,7 @@ mod tests {
         let mut info = Node {
             candi_worker_urls: vec!["http://w1:8000".to_string()],
             last_access: Instant::now(),
-            hits: 0,
+            served: false,
         };
 
         info.push_bounded("http://w2:8000".to_string());
