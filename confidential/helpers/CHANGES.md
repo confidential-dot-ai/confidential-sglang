@@ -584,6 +584,18 @@ without a re-pin.
   `e38ec350…52e2`; other files unchanged.
 - `harden_media.py`: no pinned media file changed.
 
+## Upstream merge to 7db4ad38f3 (2026-12-31)
+
+- `harden_http.py`: `http_server.py` renames its HTTPException handler
+  (`http_exception_handler`). No route change. Pin moved for `http`
+  `fc8fd6eb…a403` -> `01a3cd28…6375`; `launch` unchanged.
+- `harden_dist.py`: `decode.py` and `conn.py` carry KV canary labels with the
+  KV pages (off unless `--kv-canary`), and decode aborts the requests of a peer
+  whose state entries can never pair instead of raising. No new listener, bind
+  or network argument. Pins moved for decode `1e0a1d66…6ed1` ->
+  `dfcf227d…200e` and conn `ff1b7aa3…98c0` -> `674be08f…0dba`.
+- `harden_media.py`: no pinned media file changed.
+
 ## fetch_model.py: files up to 64 MiB are verified in memory
 
 - A file of at most 64 MiB (`CHUNK`) is downloaded to memory, checked against

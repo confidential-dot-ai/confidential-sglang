@@ -715,7 +715,12 @@ class TargetVerifyExecutor:
         consume_deferred_seq_lens_cpu(batch)
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
+        # DeepSeek-V4 adds the verify rows when building attention metadata.
+        # Its candidate graph selector also expects committed lengths.
+        if (
+            seq_lens_cpu_backup is not None
+            and not self._verify_backend_self_adds_seq_lens()
+        ):
             verify_lens_cpu = (
                 layout.verify_lens_cpu
                 if layout.verify_lens_cpu is not None
