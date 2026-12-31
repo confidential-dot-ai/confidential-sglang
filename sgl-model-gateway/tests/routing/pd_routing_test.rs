@@ -405,6 +405,7 @@ mod pd_responses_routing_tests {
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
             prompt_encoder: None,
+            prefill_busy_keep_affinity: false,
         }
     }
 

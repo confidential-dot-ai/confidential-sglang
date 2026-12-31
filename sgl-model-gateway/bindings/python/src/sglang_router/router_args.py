@@ -109,6 +109,7 @@ class RouterArgs:
     input_ids_model_id: Optional[str] = None
     input_ids_tokenizer_fast: bool = False
     input_ids_l1_cache_mb: int = 1024
+    prefill_busy_keep_affinity: bool = False
     # Refuse chat requests carrying video parts with 400.
     reject_video: bool = False
     # Ceiling on images in flight on this gateway; 429 above it. 0 disables.
@@ -450,6 +451,14 @@ class RouterArgs:
             type=int,
             default=RouterArgs.input_ids_l1_cache_mb,
             help="Prefix-tokenization cache for input_ids in MiB (0 disables it)",
+        )
+        pd_group.add_argument(
+            f"--{prefix}prefill-busy-keep-affinity",
+            action="store_true",
+            default=RouterArgs.prefill_busy_keep_affinity,
+            help="A prefill's 429 moves a request to another prefill of the pair only "
+            "when the refusing prefill holds no cache affinity for it; a rescued "
+            "request's routing key moves to the prefill that ran it",
         )
         pd_group.add_argument(
             f"--{prefix}worker-startup-timeout-secs",

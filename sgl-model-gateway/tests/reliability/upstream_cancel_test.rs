@@ -2388,6 +2388,127 @@ mod upstream_cancel_tests {
         ctx.shutdown().await;
     }
 
+    /// --prefill-busy-keep-affinity, manual policy: a refusal of a request whose
+    /// routing key is already pinned to the refusing prefill reaches the client
+    /// (the other prefill would start it cold); a new key is retried on the
+    /// other prefill and then stays there.
+    #[tokio::test]
+    async fn test_pd_prefill_429_keeps_a_pinned_conversation() {
+        use smg::{
+            config::{ManualAssignmentMode, PolicyConfig},
+            policies::SelectWorkerInfo,
+        };
+
+        let busy_port = 20470;
+        let idle_port = 20471;
+        let decode_port = 20472;
+        set_fail_status_code(busy_port, 429);
+        let busy_url = format!("http://127.0.0.1:{}", busy_port);
+
+        let config = RouterConfig::builder()
+            .prefill_decode_mode(
+                vec![
+                    (busy_url.clone(), None),
+                    (format!("http://127.0.0.1:{}", idle_port), None),
+                ],
+                vec![format!("http://127.0.0.1:{}", decode_port)],
+            )
+            .policy(PolicyConfig::Manual {
+                eviction_interval_secs: 60,
+                max_idle_secs: 3600,
+                assignment_mode: ManualAssignmentMode::Random,
+            })
+            .prefill_busy_keep_affinity(true)
+            .host("127.0.0.1")
+            .port(4470)
+            .max_payload_size(256 * 1024 * 1024)
+            .request_timeout_secs(600)
+            .worker_startup_timeout_secs(5)
+            .worker_startup_check_interval_secs(1)
+            .max_concurrent_requests(64)
+            .queue_timeout_secs(60)
+            .build_unchecked();
+        let ctx = AppTestContext::new_with_config(
+            config,
+            vec![
+                {
+                    let mut w = TestWorkerConfig::prefill(busy_port);
+                    w.fail_rate = 1.0;
+                    w
+                },
+                TestWorkerConfig::prefill(idle_port),
+                {
+                    let mut w = TestWorkerConfig::decode(decode_port);
+                    w.response_delay_ms = 200;
+                    w
+                },
+            ],
+        )
+        .await;
+        let app = ctx.create_app().await;
+        let send = |key: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/generate")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-smg-routing-key", key)
+                .body(Body::from(json!({ "text": "x" }).to_string()))
+                .unwrap()
+        };
+        let status = |key: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(send(key)))
+                    .await
+                    .expect("timed out")
+                    .unwrap();
+                let status = resp.status();
+                let _ = resp.into_body().collect().await;
+                status
+            }
+        };
+
+        let policy = ctx.app_context.policy_registry.get_prefill_policy();
+        let busy = vec![pin_worker(&ctx, &busy_url)];
+        let assign_to_busy = |key: &str, completed: bool| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-smg-routing-key", key.parse().unwrap());
+            let policy = policy.clone();
+            let busy = busy.clone();
+            let busy_url = busy_url.clone();
+            async move {
+                let info = SelectWorkerInfo {
+                    headers: Some(&headers),
+                    ..Default::default()
+                };
+                policy.select_worker(&busy, &info).await;
+                if completed {
+                    policy.move_affinity(&busy_url, &info);
+                }
+            }
+        };
+        // "pinned" completed a request on the busy prefill (its cache is there);
+        // "fresh" was only routed there (its first request, refused).
+        assign_to_busy("pinned", true).await;
+        assign_to_busy("fresh", false).await;
+        take_request_arrivals(busy_port);
+        take_request_arrivals(idle_port);
+
+        assert_eq!(status("pinned").await, StatusCode::TOO_MANY_REQUESTS);
+        assert!(take_request_arrivals(idle_port).is_empty(), "not moved to the cold prefill");
+        assert_eq!(take_request_arrivals(busy_port).len(), 1);
+
+        // "fresh" is rescued on the idle prefill and then stays there.
+        for _ in 0..3 {
+            assert_eq!(status("fresh").await, StatusCode::OK);
+        }
+        assert_eq!(take_request_arrivals(busy_port).len(), 1, "refused once, then followed the rescue");
+        assert_eq!(take_request_arrivals(idle_port).len(), 3);
+
+        clear_fail_status_code(busy_port);
+        ctx.shutdown().await;
+    }
+
     /// Every prefill refuses: the client gets the 429 with its Retry-After,
     /// after one try on each prefill and no more.
     #[tokio::test]

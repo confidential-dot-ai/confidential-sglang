@@ -70,6 +70,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false // Default: most policies don't need request text
     }
 
+    /// Whether this request already has its cache on `worker_url` from an earlier
+    /// request (so another worker would start it cold). False when the policy
+    /// does not track affinity.
+    fn holds_affinity(&self, _worker_url: &str, _info: &SelectWorkerInfo<'_>) -> bool {
+        false
+    }
+
+    /// `worker_url` completed this request: point its affinity there.
+    fn move_affinity(&self, _worker_url: &str, _info: &SelectWorkerInfo<'_>) {}
+
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.

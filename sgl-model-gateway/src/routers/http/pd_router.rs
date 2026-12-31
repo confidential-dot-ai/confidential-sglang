@@ -158,6 +158,8 @@ pub struct PDRouter {
     pub request_timeout: Duration,
     /// Renders and tokenizes chats as the engine does (`--input-ids-tokenizer-dir`).
     pub prompt_encoder: Option<Arc<sgl_prompt_ids::PromptEncoder>>,
+    /// `--prefill-busy-keep-affinity`.
+    pub prefill_busy_keep_affinity: bool,
 }
 
 struct PreparedWorkerRequest<'a> {
@@ -329,6 +331,7 @@ impl PDRouter {
                 .decode_dispatch_limit
                 .map(|limit| Arc::new(DecodeGate::new(limit))),
             request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
+            prefill_busy_keep_affinity: ctx.router_config.prefill_busy_keep_affinity,
             prompt_encoder: match &ctx.router_config.input_ids_tokenizer_dir {
                 Some(dir) => {
                     let encoder = sgl_prompt_ids::PromptEncoder::load(
@@ -612,16 +615,26 @@ impl PDRouter {
         let shared_request = Arc::new(original_request.clone());
         // Prefills that refused this request with 429; a retry picks another.
         let refused: Arc<Mutex<Vec<String>>> = Arc::default();
+        // The prefill of the latest attempt (it ran the request if that succeeded).
+        let last_prefill: Arc<Mutex<Option<String>>> = Arc::default();
         let effective_model_id = if self.enable_igw { context.model_id } else { None };
+        // Affinity is the routing key's (manual policy): headers are enough.
+        let affinity_headers = context.headers.clone();
+        let affinity_info = || SelectWorkerInfo {
+            headers: affinity_headers.as_ref(),
+            ..Default::default()
+        };
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             {
                 let refused = Arc::clone(&refused);
+                let last_prefill = Arc::clone(&last_prefill);
                 move |attempt: u32| {
                     // Clone Arc (cheap reference count increment) instead of cloning the entire request
                     let shared_request = Arc::clone(&shared_request);
                     let context = context.clone();
                     let refused = Arc::clone(&refused);
+                    let last_prefill = Arc::clone(&last_prefill);
                     async move {
                         let request_text = context.request_text.as_deref();
                         let skip = refused.lock().map(|r| r.clone()).unwrap_or_default();
@@ -653,6 +666,9 @@ impl PDRouter {
                             }
                         };
 
+                        if let Ok(mut last) = last_prefill.lock() {
+                            *last = Some(prefill.url().to_string());
+                        }
                         debug!(
                             "PD retry attempt {} using prefill={} decode={:?}",
                             attempt,
@@ -740,11 +756,30 @@ impl PDRouter {
                 }
             },
             |res, _attempt| {
-                is_retryable_status(res.status())
-                    || (res.extensions().get::<PrefillRefused>().is_some()
-                        && refused.lock().map_or(false, |r| {
-                            self.has_unrefused_prefill(effective_model_id, &r)
-                        }))
+                if is_retryable_status(res.status()) {
+                    return true;
+                }
+                let Some(PrefillRefused(url)) = res.extensions().get::<PrefillRefused>() else {
+                    return false;
+                };
+                // A request whose cache is on the refusing prefill would start cold
+                // on the other one, and its next turn would come back here.
+                if self.prefill_busy_keep_affinity
+                    && self
+                        .policy_registry
+                        .get_prefill_policy()
+                        .holds_affinity(url, &affinity_info())
+                {
+                    Metrics::record_pd_prefill_refused("kept_affinity");
+                    return false;
+                }
+                let retry = refused
+                    .lock()
+                    .map_or(false, |r| self.has_unrefused_prefill(effective_model_id, &r));
+                if retry && self.prefill_busy_keep_affinity {
+                    Metrics::record_pd_prefill_refused("retried");
+                }
+                retry
             },
             |delay, attempt| {
                 // Layer 3 worker metrics (PD mode uses both prefill and decode workers)
@@ -758,6 +793,19 @@ impl PDRouter {
             },
         )
         .await;
+
+        // The prefill that completed the request holds its KV: the next turn goes
+        // there (after a rescue, that is the other prefill).
+        if self.prefill_busy_keep_affinity && response.status().is_success() {
+            if let Some(url) = last_prefill.lock().ok().and_then(|last| last.clone()) {
+                self.policy_registry
+                    .get_prefill_policy()
+                    .move_affinity(&url, &affinity_info());
+                if refused.lock().map_or(false, |r| !r.is_empty()) {
+                    Metrics::record_pd_prefill_refused("rescued");
+                }
+            }
+        }
 
         // Record Layer 2 metrics
         let duration = start_time.elapsed();
@@ -2535,6 +2583,7 @@ mod tests {
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
             prompt_encoder: None,
+            prefill_busy_keep_affinity: false,
         }
     }
 
@@ -2995,6 +3044,7 @@ mod pair_selection_tests {
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
             prompt_encoder: None,
+            prefill_busy_keep_affinity: false,
         };
         for _ in 0..8 {
             let (p, d) = router

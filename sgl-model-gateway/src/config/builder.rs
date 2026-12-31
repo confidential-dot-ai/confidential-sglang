@@ -579,6 +579,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn prefill_busy_keep_affinity(mut self, enable: bool) -> Self {
+        self.config.prefill_busy_keep_affinity = enable;
+        self
+    }
+
     pub fn maybe_rate_limit_tokens_per_second(mut self, tokens: Option<i32>) -> Self {
         self.config.rate_limit_tokens_per_second = tokens;
         self
