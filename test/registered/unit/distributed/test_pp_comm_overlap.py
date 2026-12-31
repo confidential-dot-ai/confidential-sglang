@@ -345,6 +345,7 @@ class TestPPCommOverlap(CustomTestCase):
             ced_boundary=boundary,
             fpm_timing=None,
             forward_launch=None,
+            prefix_observation=None,
             unified_forward_done=None,
             forward_done=forward_done,
         )
