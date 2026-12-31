@@ -41,6 +41,16 @@ impl ConfigValidator {
 
         Self::validate_tokenizer_cache(&config.tokenizer_cache)?;
 
+        // One encoder serves every chat, and IGW routes several models (and
+        // only warns when a router fails to build), so the two do not mix.
+        if config.input_ids_tokenizer_dir.is_some() && config.enable_igw {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--input-ids-tokenizer-dir needs a single-model PD router; \
+                         it is not supported with IGW or service discovery"
+                    .to_string(),
+            });
+        }
+
         Ok(())
     }
 
@@ -675,6 +685,23 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn test_input_ids_tokenizer_dir_rejects_igw() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        config.input_ids_tokenizer_dir = Some("/tok".to_string());
+        assert!(ConfigValidator::validate(&config).is_ok());
+        config.enable_igw = true;
+        assert!(matches!(
+            ConfigValidator::validate(&config),
+            Err(ConfigError::IncompatibleConfig { .. })
+        ));
     }
 
     #[test]

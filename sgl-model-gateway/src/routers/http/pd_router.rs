@@ -22,7 +22,7 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
     decode_gate::{DecodeGate, DecodeSlot},
@@ -108,7 +108,7 @@ fn is_sse_comment_only(chunk: &[u8]) -> bool {
         && chunk.last().is_none_or(|&c| c == b'\n')
 }
 
-fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
+pub(crate) fn pd_pair_of(worker: &dyn Worker) -> Option<&str> {
     worker
         .metadata()
         .labels
@@ -156,6 +156,8 @@ pub struct PDRouter {
     pub enable_igw: bool,
     pub decode_gate: Option<Arc<DecodeGate>>,
     pub request_timeout: Duration,
+    /// Renders and tokenizes chats as the engine does (`--input-ids-tokenizer-dir`).
+    pub prompt_encoder: Option<Arc<sgl_prompt_ids::PromptEncoder>>,
 }
 
 struct PreparedWorkerRequest<'a> {
@@ -172,6 +174,9 @@ struct PDRequestContext<'a> {
     request_text: Option<String>,
     model_id: Option<&'a str>,
     headers: Option<HeaderMap>,
+    /// Prompt ids rendered here, sent to both workers as `input_ids` so neither
+    /// renders nor tokenizes the chat again.
+    input_ids: Option<Arc<Vec<u32>>>,
 }
 
 /// Marker placed on a `Response` by paths inside
@@ -324,6 +329,30 @@ impl PDRouter {
                 .decode_dispatch_limit
                 .map(|limit| Arc::new(DecodeGate::new(limit))),
             request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
+            prompt_encoder: match &ctx.router_config.input_ids_tokenizer_dir {
+                Some(dir) => {
+                    let encoder = sgl_prompt_ids::PromptEncoder::load(
+                        dir,
+                        ctx.router_config.input_ids_model_id.as_deref().unwrap_or(dir),
+                        ctx.router_config.input_ids_tokenizer_fast,
+                        ctx.router_config.input_ids_l1_cache_mb,
+                    )
+                    .map_err(|e| format!("input_ids tokenizer {dir}: {e:#}"))?;
+                    // The renderer reads these from this process's environment;
+                    // they must match the workers' or the ids differ.
+                    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "<unset>".to_string());
+                    info!(
+                        dir = %dir,
+                        default_thinking = %env("SGLANG_DEFAULT_THINKING"),
+                        dsv41_reasoning_effort = %env("SGLANG_DSV41_REASONING_EFFORT"),
+                        dsv4_reasoning_effort = %env("SGLANG_DSV4_REASONING_EFFORT"),
+                        "forwarding chat input_ids rendered by this router; these render \
+                         defaults must match the workers'"
+                    );
+                    Some(Arc::new(encoder))
+                }
+                None => None,
+            },
         })
     }
 
@@ -363,6 +392,55 @@ impl PDRouter {
             }
         }
         None
+    }
+
+    /// The chat's prompt ids, rendered and encoded as the engine would, or None
+    /// when the engine must render it: media or other non-text parts, or a
+    /// request the renderer refuses (for example an integer reasoning budget).
+    /// The workers receive this same typed request re-serialized, so the router
+    /// renders exactly the body they would.
+    async fn chat_input_ids(
+        encoder: &Arc<sgl_prompt_ids::PromptEncoder>,
+        body: &ChatCompletionRequest,
+    ) -> Option<Arc<Vec<u32>>> {
+        let value = serde_json::to_value(body).ok()?;
+        if Self::has_non_text_parts(&value) {
+            Metrics::record_input_ids_forwarding("media_or_parts");
+            return None;
+        }
+        // The L1 prefix cache is shared by all requests; a chat that sets a
+        // cache_salt asks not to share caches, so it encodes without it.
+        let cacheable = body.cache_salt.is_none();
+        let encoder = Arc::clone(encoder);
+        let started = Instant::now();
+        let encoded =
+            tokio::task::spawn_blocking(move || encoder.encode(&value, cacheable)).await;
+        match encoded {
+            Ok(Ok(ids)) => {
+                Metrics::record_input_ids_forwarding("forwarded");
+                Metrics::record_input_ids_encode(started.elapsed());
+                Some(Arc::new(ids))
+            }
+            Ok(Err(e)) => {
+                debug!(error = %format!("{e:#}"), "chat render for input_ids failed; the engine renders it");
+                Metrics::record_input_ids_forwarding("render_failed");
+                None
+            }
+            Err(_) => {
+                Metrics::record_input_ids_forwarding("render_failed");
+                None
+            }
+        }
+    }
+
+    fn has_non_text_parts(value: &Value) -> bool {
+        value["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] != "text"))
+            })
+        })
     }
 
     fn get_completion_batch_size(req: &CompletionRequest) -> Option<usize> {
@@ -599,6 +677,11 @@ impl PDRouter {
                             Ok(v) => v,
                             Err(e) => return Self::handle_serialization_error(e),
                         };
+                        if let (Some(ids), Some(obj)) =
+                            (&context.input_ids, json_request.as_object_mut())
+                        {
+                            obj.insert("input_ids".to_string(), json!(ids.as_slice()));
+                        }
 
                         let ctx_is_stream = context.is_stream;
                         let (response, decode) = self
@@ -2161,6 +2244,7 @@ impl RouterTrait for PDRouter {
             request_text,
             model_id,
             headers: headers.cloned(),
+            input_ids: None,
         };
 
         self.execute_dual_dispatch(headers, body, context).await
@@ -2183,6 +2267,14 @@ impl RouterTrait for PDRouter {
 
         // Calculate batch size
         let batch_size = Self::get_chat_batch_size(body);
+        let input_ids = match (&self.prompt_encoder, batch_size) {
+            (Some(encoder), None) => Self::chat_input_ids(encoder, body).await,
+            (Some(_), Some(_)) => {
+                Metrics::record_input_ids_forwarding("batch");
+                None
+            }
+            (None, _) => None,
+        };
 
         let context = PDRequestContext {
             route: "/v1/chat/completions",
@@ -2192,6 +2284,7 @@ impl RouterTrait for PDRouter {
             request_text,
             model_id,
             headers: headers.cloned(),
+            input_ids,
         };
 
         self.execute_dual_dispatch(headers, body, context).await
@@ -2226,6 +2319,7 @@ impl RouterTrait for PDRouter {
             request_text,
             model_id,
             headers: headers.cloned(),
+            input_ids: None,
         };
 
         self.execute_dual_dispatch(headers, body, context).await
@@ -2251,6 +2345,7 @@ impl RouterTrait for PDRouter {
             request_text,
             model_id,
             headers: headers.cloned(),
+            input_ids: None,
         };
 
         self.execute_dual_dispatch(headers, body, context).await
@@ -2295,6 +2390,7 @@ impl RouterTrait for PDRouter {
             request_text,
             model_id,
             headers: headers.cloned(),
+            input_ids: None,
         };
 
         self.execute_dual_dispatch(headers, body, context).await
@@ -2321,6 +2417,7 @@ impl RouterTrait for PDRouter {
             request_text: req_text,
             model_id,
             headers: headers.cloned(),
+            input_ids: None,
         };
 
         self.execute_dual_dispatch(headers, body, context).await
@@ -2363,6 +2460,34 @@ impl RouterTrait for PDRouter {
 mod tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType};
+
+
+    #[test]
+    fn input_ids_skip_non_text_parts() {
+        let ok = json!({"messages": [{"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "a", "reasoning_content": "r"},
+            {"role": "user", "content": [{"type": "text", "text": "x"}]}]});
+        assert!(!PDRouter::has_non_text_parts(&ok));
+        let media = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "x"}, {"type": "image_url", "image_url": {"url": "https://a/b.png"}}]}]});
+        assert!(PDRouter::has_non_text_parts(&media));
+    }
+
+    #[test]
+    fn typed_chat_request_drops_caller_ids_and_reasoning_alias() {
+        // The router renders the typed request that the workers also receive,
+        // so caller input_ids and an assistant `reasoning` alias reach neither.
+        let body: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "a", "reasoning": "r"}],
+            "input_ids": [1, 2]
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&body).unwrap();
+        assert!(value.get("input_ids").is_none());
+        assert!(value["messages"][1].get("reasoning").is_none());
+    }
 
     #[test]
     fn test_sse_comment_only() {
@@ -2409,6 +2534,7 @@ mod tests {
             enable_igw: false,
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
+            prompt_encoder: None,
         }
     }
 
@@ -2868,6 +2994,7 @@ mod pair_selection_tests {
             enable_igw: false,
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
+            prompt_encoder: None,
         };
         for _ in 0..8 {
             let (p, d) = router

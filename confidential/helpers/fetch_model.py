@@ -13,11 +13,12 @@ wait-for-model checks every file once more before the server starts.
 
 fetch uses CONNECTIONS parallel HTTP/1.1 connections in total. A file larger
 than CHUNK is split into byte ranges, so one very large file uses many
-connections. A range is tried up to ATTEMPTS times; with more than one
---endpoint (for example an in-site mirror first, then the main model server),
-each retry goes to a server not yet tried for it, and a server that does not
-answer moves to the back for every later range. The SHA-256 of the whole file,
-not the transport, is the check (confidential-inference #363).
+connections. A smaller file is downloaded to memory and written to disk only
+once it matches the manifest. A range is tried up to ATTEMPTS times; with more
+than one --endpoint (for example an in-site mirror first, then the main model
+server), each retry goes to a server not yet tried for it, and a server that
+does not answer moves to the back for every later range. The SHA-256 of the
+whole file, not the transport, is the check (confidential-inference #363).
 
 fetch writes fixed JSON events to stdout, one per line, and nothing else
 there (EVENT_KEYS). They name only manifest files, the model server's host
@@ -51,7 +52,11 @@ BLOCK = 8 * 1024 * 1024
 # (confidential-inference-model-server docs/download-throughput.md;
 # confidential-inference #363).
 CONNECTIONS = 64
+# A file of at most CHUNK bytes is one request and stays in memory until it is
+# verified: configuration, tokenizer, templates, Python files and compiled kernels.
 CHUNK = 64 * 1024 * 1024
+# The most bytes of such files held in memory at once. At least CHUNK.
+MEMORY = 1024 * 1024 * 1024
 HASHERS = 8
 SCHEMA = "confidential-benchmark/local-model-byte-manifest/v1"
 # Each byte range is tried at most this often; retry n waits RETRY_SECONDS x 2^(n-1), at most 8 s.
@@ -191,9 +196,13 @@ def classify(error: BaseException) -> tuple[str, int | None]:
     return "io", None
 
 
-def fetch_range(endpoints: Endpoints, name: str, path: str, fd: int, start: int, end: int, whole: bool,
+def fetch_range(endpoints: Endpoints, name: str, path: str, target: int | memoryview, start: int, end: int,
                 attempts: int | None = None, wait: float | None = None) -> None:
-    """Write bytes start..end of file `name` at the same offset of fd, from the first server that gives them.
+    """Write bytes start..end of file `name` at the same offset of target, from the first server that gives them.
+
+    target is a memoryview of the whole file, requested without a range, or a
+    file descriptor. On disk, a retry asks only for the bytes still missing, so
+    no attempt overwrites the bytes of another.
 
     A failed attempt is one model_fetch_retry, and the next attempt goes to a
     server not yet tried for this range. A 4xx other than 408 and 429 ends the
@@ -201,23 +210,27 @@ def fetch_range(endpoints: Endpoints, name: str, path: str, fd: int, start: int,
     """
     attempts = ATTEMPTS if attempts is None else attempts
     wait = RETRY_SECONDS if wait is None else wait
+    whole = isinstance(target, memoryview)
+    buffer = target if whole else memoryview(bytearray(BLOCK))
+    offset = start
     tried: set[str] = set()
     for attempt in range(1, attempts + 1):
         endpoint = endpoints.pick(tried)
         tried.add(endpoint)
-        request = urllib.request.Request(endpoint + path, headers={} if whole else {"Range": f"bytes={start}-{end}"})
+        if whole:
+            offset = start
+        request = urllib.request.Request(endpoint + path, headers={} if whole else {"Range": f"bytes={offset}-{end}"})
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 if not whole and response.status != 206:
                     raise FetchError(f"{name}: the server ignored the byte range", "range_unsupported",
                                      http_status=response.status)
-                buffer = memoryview(bytearray(BLOCK))
-                offset = start
                 while offset <= end:
-                    count = response.readinto(buffer[:min(BLOCK, end + 1 - offset)])
+                    count = response.readinto(buffer[offset:] if whole else buffer[:min(BLOCK, end + 1 - offset)])
                     if not count:
                         raise ConnectionError("the response ended early")
-                    os.pwrite(fd, buffer[:count], offset)
+                    if not whole:
+                        os.pwrite(target, buffer[:count], offset)
                     offset += count
             return
         except (OSError, FetchError, http.client.HTTPException) as error:
@@ -238,25 +251,67 @@ def fetch_range(endpoints: Endpoints, name: str, path: str, fd: int, start: int,
 def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int]]) -> None:
     """Download every (name, url path, target, digest, size) over CONNECTIONS ranged connections in total.
 
-    Each file is written to <target>.partial, checked against its SHA-256 once
-    all its ranges are written, and only then renamed into place. The first
-    failure (by file name) is raised with its details.
+    A file of at most CHUNK bytes is checked against its SHA-256 in memory and
+    only then written. At most MEMORY bytes are held at once.
 
-    A file is opened when its first range starts and closed when its last range
-    ends. Ranges start in file order, so at most CONNECTIONS + 1 files are open
-    at once, whatever the number of files (a kernel cache has thousands, more
-    than the usual limit of 1024 open files).
+    A larger file is written to <target>.partial, read back and checked against
+    its SHA-256 once all its ranges are written, and only then renamed into
+    place. That check covers the whole file as it was read back, whichever
+    attempts and servers its ranges came from. It does not cover later reads:
+    storage without integrity protection can return other bytes then. A C8s
+    model volume checks every read.
+
+    The first failure (by file name) is raised with its details.
+
+    A larger file is opened when its first range starts and closed when its
+    last range ends. Ranges start in file order, so at most CONNECTIONS + 1
+    files are open at once, whatever the number of files (a kernel cache has
+    thousands, more than the usual limit of 1024 open files).
     """
     lock = threading.Lock()
     left: dict[str, int] = {}
     fds: dict[str, int] = {}
     failed: dict[str, FetchError] = {}
+    memory = threading.Condition()
+    held = 0
     chunks = []
     for name, path, target, digest, size in jobs:
         starts = list(range(0, size, CHUNK)) or [0]
         left[name] = len(starts)
-        chunks += [(name, path, start, min(size, start + CHUNK) - 1, len(starts) == 1) for start in starts]
+        chunks += [(name, path, start, min(size, start + CHUNK) - 1) for start in starts]
     info = {name: (target, digest, size) for name, _, target, digest, size in jobs}
+
+    def mismatch(name: str, got_size: int, got: str) -> FetchError:
+        _target, digest, size = info[name]
+        return FetchError(f"{name}: the download does not match the manifest",
+                          "size_mismatch" if got_size != size else "digest_mismatch", file=name, expected_size=size,
+                          got_size=got_size, expected_sha256=digest, got_sha256=got)
+
+    def fetch_in_memory(name: str, path: str) -> None:
+        nonlocal held
+        target, digest, size = info[name]
+        with memory:
+            memory.wait_for(lambda: held + size <= MEMORY)
+            held += size
+        try:
+            body = bytearray(size)
+            if size:
+                fetch_range(endpoints, name, path, memoryview(body), 0, size - 1)
+            got = hashlib.sha256(body).hexdigest()
+            if got != digest:
+                raise mismatch(name, size, got)
+            partial = target.with_name(target.name + ".partial")
+            try:
+                partial.write_bytes(body)
+                partial.chmod(0o444)
+                partial.replace(target)
+            except OSError:
+                partial.unlink(missing_ok=True)
+                raise
+        finally:
+            with memory:
+                held -= size
+                memory.notify_all()
 
     def verify(name: str) -> None:
         target, digest, size = info[name]
@@ -267,10 +322,7 @@ def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int
         got_size, got = partial.stat().st_size, sha256_file(partial)
         if got_size != size or got != digest:
             partial.unlink()
-            failed.setdefault(name, FetchError(
-                f"{name}: the download does not match the manifest",
-                "size_mismatch" if got_size != size else "digest_mismatch", file=name, expected_size=size,
-                got_size=got_size, expected_sha256=digest, got_sha256=got))
+            failed.setdefault(name, mismatch(name, got_size, got))
             return
         partial.chmod(0o444)
         partial.replace(target)
@@ -287,17 +339,21 @@ def download_all(endpoints: Endpoints, jobs: list[tuple[str, str, Path, str, int
                     os.ftruncate(fds[name], size)
                 return fds[name]
 
-        def run(chunk: tuple[str, str, int, int, bool]) -> None:
-            name, path, start, end, whole = chunk
+        def run(chunk: tuple[str, str, int, int]) -> None:
+            name, path, start, end = chunk
+            in_memory = info[name][2] <= CHUNK
             try:
-                if name not in failed:
-                    fd = open_partial(name)
-                    if end >= start:
-                        fetch_range(endpoints, name, path, fd, start, end, whole)
+                if in_memory:
+                    fetch_in_memory(name, path)
+                elif name not in failed:
+                    fetch_range(endpoints, name, path, open_partial(name), start, end)
             except FetchError as error:
-                failed.setdefault(name, error)
+                # A copy: the traceback of the raised error keeps the file's bytes in memory.
+                failed.setdefault(name, FetchError(str(error), error.error_class, **error.details))
             except OSError as error:
                 failed.setdefault(name, FetchError(f"{name}: {error.strerror or 'io error'}", "io", file=name))
+            if in_memory:
+                return
             with lock:
                 left[name] -= 1
                 finished = left[name] == 0

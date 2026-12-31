@@ -19,14 +19,15 @@
 # (confidential/engine/Dockerfile copies it verbatim): the DeepSeek-V4.1
 # launcher runs the router inside the pair pod.
 
-FROM docker.io/library/rust@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f AS router-wheel
+FROM docker.io/library/rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS router-wheel
 ARG DEBIAN_SNAPSHOT=20261104T000000Z
 ARG SOURCE_DATE_EPOCH
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     CARGO_NET_RETRY=10
-# Rust 1.90.0 on Debian 12, as sgl-model-gateway/rust-toolchain.toml asks.
+# Rust 1.92.0 on Debian 12, as sgl-model-gateway/rust-toolchain.toml asks
+# (dynamo-tokenizers needs 1.91+).
 RUN test -n "${SOURCE_DATE_EPOCH}" \
     && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
         "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT}" > /etc/apt/sources.list \
@@ -43,11 +44,30 @@ WORKDIR /src
 COPY sgl-model-gateway /src/sgl-model-gateway
 COPY confidential/router/canonicalize_wheel.py /inputs/canonicalize_wheel.py
 ENV RUSTFLAGS="--remap-path-prefix=/src=/usr/src/sglang --remap-path-prefix=/usr/local/cargo/registry=/usr/src/cargo-registry"
+# pcre2-sys (fastokens' regex pre-tokenizer) links a system libpcre2-8 when
+# pkg-config finds one; build its bundled, crate-pinned PCRE2 10.46 instead.
+ENV PCRE2_SYS_STATIC=1
 RUN test -f sgl-model-gateway/Cargo.lock \
     && /opt/build/bin/maturin build --locked --release --features vendored-openssl \
         --manifest-path sgl-model-gateway/bindings/python/Cargo.toml --out /out \
     && /opt/build/bin/python3 /inputs/canonicalize_wheel.py /out/*.whl \
     && ls /out/sglang_router-*.whl
+
+# DeepSeek-V4.1-Flash-1214's chat tokenizer files, for the router's
+# --input-ids-tokenizer-dir. Pinned by sha256 to the 1214 model at revision
+# 8108c1f477ea07125394e8be834696f6f9b13cfe: config.json and tokenizer_config.json
+# are the files the production pair's model gate pins (--expected-file), and
+# tokenizer.json is the volume's copy (.model-lock-local-manifest.json). ADD
+# fails the build when a download does not match its checksum.
+FROM docker.io/library/python@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS dsv41-1214-tokenizer
+ADD --checksum=sha256:c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b \
+    https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/8108c1f477ea07125394e8be834696f6f9b13cfe/tokenizer.json /tok/tokenizer.json
+ADD --checksum=sha256:6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547 \
+    https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/8108c1f477ea07125394e8be834696f6f9b13cfe/tokenizer_config.json /tok/tokenizer_config.json
+ADD --checksum=sha256:8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879 \
+    https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/8108c1f477ea07125394e8be834696f6f9b13cfe/config.json /tok/config.json
+# ADD writes downloads 0600; COPY --chmod would also apply to the directory.
+RUN chmod 0755 /tok && chmod 0444 /tok/*
 
 FROM docker.io/library/python@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337
 ARG SOURCE_REVISION
@@ -92,7 +112,11 @@ RUN --mount=type=bind,source=confidential/router/requirements.lock,target=/input
         /router-wheels/sglang_router-*.whl \
     && python3 -B -c 'import sglang_router.sglang_router_rs, sglang_router.launch_router'
 COPY --chmod=0555 confidential/router/private_router.py /usr/local/bin/ci-sglang-router
+# Files 0444 root in a 0755 directory: readable by the router's uid.
+COPY --from=dsv41-1214-tokenizer /tok/ /opt/tokenizer/deepseek-v4.1-flash-1214/
 USER 1001:1001
+# The router's uid can read them (an unreadable file fails the build here).
+RUN python3 -c 'import pathlib; [p.read_bytes() for p in sorted(pathlib.Path("/opt/tokenizer/deepseek-v4.1-flash-1214").iterdir())]'
 EXPOSE 30000 29000
 # The chart runs `python3 /usr/local/bin/ci-sglang-router ARGS`; the launcher
 # runs `python3 -m sglang_router.launch_router ARGS --log-level warn` and

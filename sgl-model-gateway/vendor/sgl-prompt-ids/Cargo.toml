@@ -1,0 +1,23 @@
+[package]
+name = "sgl-prompt-ids"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Chat prompt ids as the SGLang engine encodes them (adapted from sglang sgl-router src/tokenizer at 60d23a1ef6)"
+
+[features]
+# fastokens encoding (--input-ids-tokenizer-fast). It brings pcre2 (C); without
+# it the router encodes with the Hugging Face tokenizers crate only.
+fast = ["dynamo-tokenizers/fastokens"]
+
+[dependencies]
+anyhow = "1"
+dynamo-tokenizers = { version = "=5.0.0", default-features = false, features = ["parallel", "hf"] }
+dynamo-renderer = "=12.0.2"
+minijinja = "2.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sglang-processor = { git = "https://github.com/sgl-project/sglang", rev = "60d23a1ef6c6791cfe9a70d26666fe45c3f03a03", default-features = false, features = ["render"] }
+sha2 = "0.10"
+tracing = "0.1"

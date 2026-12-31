@@ -583,3 +583,13 @@ without a re-pin.
   still apply once. Pins moved for decode `38a3af8f…32e8` and conn
   `e38ec350…52e2`; other files unchanged.
 - `harden_media.py`: no pinned media file changed.
+
+## fetch_model.py: files up to 64 MiB are verified in memory
+
+- A file of at most 64 MiB (`CHUNK`) is downloaded to memory, checked against
+  the manifest there, and only then written to disk. All such files together
+  hold at most 1 GiB (`MEMORY`) at once.
+- A larger file is still written range by range and checked once it is
+  complete. A retry of a range asks only for the bytes that are missing, so no
+  attempt overwrites the bytes of another.
+- The command line, the events and the manifest format do not change.
