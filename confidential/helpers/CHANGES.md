@@ -592,7 +592,9 @@ without a re-pin.
 - `harden_dist.py`: `decode.py` and `conn.py` carry KV canary labels with the
   KV pages (off unless `--kv-canary`), and decode aborts the requests of a peer
   whose state entries can never pair instead of raising. No new listener, bind
-  or network argument. Pins moved for decode `1e0a1d66…6ed1` ->
+  or network argument. `bootstrap.py` only names the CPU shared-memory segment
+  per PP stage and turns off oneCCL's Arc all-reduce with attention DP. Pins
+  moved for bootstrap `e28be8e8…7319` -> `48f053c8…6bd3`, decode `1e0a1d66…6ed1` ->
   `dfcf227d…200e` and conn `ff1b7aa3…98c0` -> `674be08f…0dba`.
 - `harden_media.py`: no pinned media file changed.
 
