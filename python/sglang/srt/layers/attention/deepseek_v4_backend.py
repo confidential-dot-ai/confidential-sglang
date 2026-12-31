@@ -3898,20 +3898,31 @@ class DeepseekV4AttnBackend(
         )
         assert kv_cache is not None
 
+        # A prefill graph break passes only live rows, while the KV and
+        # index-K locations in the shared metadata still span the bucket.
+        raw_out_loc = core.raw_out_loc
+        c1_out_loc, c2_out_loc = core.c1_out_loc, core.c2_out_loc
+        if extend_offsets is not None and raw_out_loc.shape[0] > pos.shape[0]:
+            raw_out_loc = raw_out_loc[: pos.shape[0]]
+            if c1_out_loc is not None:
+                c1_out_loc = c1_out_loc[: pos.shape[0]]
+            if c2_out_loc is not None:
+                c2_out_loc = c2_out_loc[: pos.shape[0]]
+
         if layer.compress_ratio == 1:
             # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.
             latent = c1_decode_norm_rope_store(
                 compressor.wkv(x) if projected is None else projected,
                 compressor.norm.weight.data,
                 pos,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
                 page_size=page_size,
                 layout=kv_layout,
             )
-            out_loc = core.c1_out_loc
+            out_loc = c1_out_loc
         else:
             # CompressStatePool stores each request's pending pairs in a position ring.
             # KVAndScore rows use | kv | score |, addressed as req * ring_size + pos % ring_size.
@@ -3922,7 +3933,7 @@ class DeepseekV4AttnBackend(
                 compressor.norm.weight.data,
                 pos,
                 req,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -3943,7 +3954,7 @@ class DeepseekV4AttnBackend(
                     ring_size=state.ring_size,
                     layout=kv_layout,
                 )
-            out_loc = core.c2_out_loc
+            out_loc = c2_out_loc
 
         indexer = layer.indexer
         if indexer is not None and indexer.owns_k:
