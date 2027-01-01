@@ -75,6 +75,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -290,6 +291,20 @@ def _is_cuda_oom(err: BaseException) -> bool:
     return isinstance(err, getattr(torch, "OutOfMemoryError", ())) or (
         "out of memory" in str(err).lower()
     )
+
+
+def _disable_decode_graph_buffers(attn_backend) -> None:
+    """Mark child Triton backends as non-decode before graph buffer allocation.
+
+    TARGET_VERIFY and DLLM_EXTEND graphs only execute forward_extend, so their
+    CUDA-graph state never reads split-KV or lean decode scratch buffers.
+    """
+    from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+    from sglang.srt.mem_cache.kv.alloc.runner_ids import _window_metadata_builders
+
+    for backend, _ in _window_metadata_builders(attn_backend):
+        if isinstance(backend, TritonAttnBackend):
+            backend.runs_decode = False
 
 
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
@@ -541,6 +556,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
+        if self.capture_forward_mode != ForwardMode.DECODE:
+            _disable_decode_graph_buffers(self.attn_backend)
         # This one allocation is sized by context length, not by the tier
         # ladder: flashinfer's cuda_graph_kv_indices is
         # max_num_tokens * max_context_len * 4B with no page_size divisor, then
@@ -1477,6 +1494,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.global_num_tokens_for_logprob_cpu = [num_tokens] * num_ranks
         return forward_batch, pp_proxy_tensors
 
+    @mark_stage(Stage.GRAPHS)
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (

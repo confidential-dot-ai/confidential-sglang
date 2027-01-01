@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 
 if _is_cuda:
@@ -1515,32 +1516,72 @@ def relayed_commit_state_slots(
     )
 
 
+def make_decode_prep_spec_input(
+    spec_algo: SpeculativeAlgorithm, device: torch.device | str
+) -> Optional[SpecInput]:
+    if spec_algo.is_clover():
+        from sglang.srt.speculative.clover_info import CloverDraftInput
+
+        return CloverDraftInput.create_idle_input(device=device)
+    if spec_algo.uses_block_verify():
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        return DFlashDraftInputV2.create_idle_input(device=device)
+    if spec_algo.is_uno():
+        from sglang.srt.speculative.uno_info import (
+            UnoDraftInput,
+            resolve_uno_forward_width,
+        )
+
+        return UnoDraftInput.create_idle_input(
+            device=device,
+            forward_width=resolve_uno_forward_width(),
+        )
+    return None
+
+
+def make_decode_spec_input(
+    spec_algo: SpeculativeAlgorithm,
+    device: torch.device | str,
+    seq_lens: torch.Tensor,
+) -> SpecInput:
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
+    if spec_algo.is_ngram():
+        from sglang.srt.speculative.ngram_info import NgramVerifyInput
+
+        return NgramVerifyInput(
+            draft_token_num=get_spec().speculative_num_draft_tokens,
+            new_seq_lens=seq_lens,
+        )
+    prep_input = make_decode_prep_spec_input(spec_algo, device)
+    if prep_input is not None:
+        return prep_input
+    capture_hidden_mode = (
+        CaptureHiddenMode.NULL if spec_algo.is_standalone() else CaptureHiddenMode.LAST
+    )
+    if spec_algo.is_frozen_kv_mtp():
+        from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPDraftInput
+
+        return FrozenKVMTPDraftInput(
+            capture_hidden_mode=capture_hidden_mode,
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+        )
+    from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+    return EagleDraftInput(
+        capture_hidden_mode=capture_hidden_mode,
+        num_tokens_per_req=1,
+        num_tokens_for_logprob_per_req=1,
+    )
+
+
 def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
-    """eagle/ngram share a stateless free function; dflash keeps stateful
-    prep on its draft input -- the dispatcher routes.
-    """
-    if batch.spec_algorithm.uses_block_verify() or batch.spec_algorithm.is_clover():
-        if batch.spec_info is None and batch.spec_algorithm.is_dflash_family():
-            # A batch can reach decode-side prepare_for_decode() with
-            # spec_info still unset the first time it becomes the running
-            # batch straight from a freshly-built prebuilt batch (PD-handoff
-            # decode.get_next_disagg_decode_batch_to_run: running_batch was
-            # empty, so the new prebuilt batch becomes running_batch directly
-            # with no merge step to inherit spec_info from). Matches the same
-            # idle-input default DFlashWorkerV2 already applies in its own
-            # decode/verify path.
-            from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-
-            batch.spec_info = DFlashDraftInputV2.create_idle_input(
-                device=batch.device
-            )
-        batch.spec_info.prepare_for_decode(batch)
-    elif batch.spec_algorithm.is_uno():
-        from sglang.srt.speculative.uno_info import UnoDraftInput
-
-        if not isinstance(batch.spec_info, UnoDraftInput):
-            raise RuntimeError("UNO decode preparation requires UnoDraftInput")
-        batch.spec_info.prepare_for_decode(batch)
+    prep_input = make_decode_prep_spec_input(batch.spec_algorithm, batch.device)
+    if prep_input is not None:
+        batch.spec_info = prep_input
+        prep_input.prepare_for_decode(batch)
     else:
         from sglang.srt.speculative.eagle_utils import eagle_prepare_for_decode
 

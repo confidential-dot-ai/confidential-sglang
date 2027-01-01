@@ -598,6 +598,22 @@ without a re-pin.
   `dfcf227d…200e` and conn `ff1b7aa3…98c0` -> `674be08f…0dba`.
 - `harden_media.py`: no pinned media file changed.
 
+## Upstream merge to 5cbb67d2e5 (2027-01-01)
+
+- `harden_http.py`: the CORS middleware no longer allows credentials with a
+  wildcard origin (#62827), and the tensor-dump exit passes its exit code. No
+  route change. Pin moved for `http` `01a3cd28…6375` -> `3e65909a…b717`; `launch`
+  unchanged.
+- `harden_dist.py`: `decode.py` gains the KV-poll stage timers (fork #135), a
+  non-blocking metadata readback (#62908), a commit fast path that reads only
+  the needed scalars (#63330, kept off with a CED split) and admission that
+  holds back full windows without a retraction backup (#62898). No new
+  listener, bind or network argument. Pin moved for decode `dfcf227d…200e` ->
+  `b57ae6bc…70af`; other files unchanged.
+- `harden_media.py`: `multimodal/cache/identity.py` snapshots videos as well
+  (#62831). It reads them through `get_video_bytes`, which is inline-only here.
+  Pin moved for it `8b4dab42…b899` -> `872d3450…942d`.
+
 ## fetch_model.py: files up to 64 MiB are verified in memory
 
 - A file of at most 64 MiB (`CHUNK`) is downloaded to memory, checked against

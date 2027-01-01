@@ -18,7 +18,7 @@ IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 SOURCE_HASHES = {
     "srt/multimodal/media_io.py": "4bb10c28acaa26eafed24ad5118f1fd588747e46b795b8605c8b1863f9ef85b2",
     "srt/utils/video_decoder.py": "93f805f0e34501cfd2f29e1b8a7a2213adb35ca3358794ef84c661df65876519",
-    "srt/multimodal/cache/identity.py": "8b4dab42a99f4bc0aeab554277029051d62075239734f5755e70bb23c1fcb899",
+    "srt/multimodal/cache/identity.py": "872d3450ad34017e403b9eabe77148163248068c3448021c8b6c85b9451d942d",
     "srt/multimodal/processors/mimo_v2.py":
         "b95623d44500a7f0050091c2d0a8ce63f20e94b34d91fb6d53b549bd248ad75a",
     "srt/multimodal/processors/mimo_audio.py":

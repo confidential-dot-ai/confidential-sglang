@@ -312,7 +312,7 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
     receiver = object.__new__(Scheduler)
     receiver.pp_group = SimpleNamespace(is_first_rank=False)
     receiver.future_map = SimpleNamespace(stash=Mock())
-    Scheduler._pp_prep_batch_result(
+    output_result = Scheduler._pp_prep_batch_result(
         receiver,
         batch,
         PPBatchMetadata(can_run_cuda_graph=True),
@@ -320,9 +320,11 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
     )
 
     if dsa_topk_indices is None:
-        assert batch.spec_info.dsa_topk_indices is None
+        assert output_result.next_draft_input.dsa_topk_indices is None
     else:
-        assert torch.equal(batch.spec_info.dsa_topk_indices, dsa_topk_indices)
+        assert torch.equal(
+            output_result.next_draft_input.dsa_topk_indices, dsa_topk_indices
+        )
 
 
 def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():
