@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+from sglang.srt.function_call.utils import grammar_tools
 
 if TYPE_CHECKING:
     from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
@@ -47,7 +48,9 @@ class ErgoDetector(BaseFormatDetector):
 
         sel = tool_choice.function.name if isinstance(tool_choice, ToolChoice) else None
         tags = [
-            self._call_tag(st, t) for t in tools or [] if sel in (None, t.function.name)
+            self._call_tag(st, t)
+            for t in grammar_tools(tools)
+            if sel in (None, t.function.name)
         ]
         if not tags:
             return None

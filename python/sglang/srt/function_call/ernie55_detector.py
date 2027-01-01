@@ -39,6 +39,7 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import (
     extract_types_from_schema,
     get_schema_properties,
+    grammar_tools,
 )
 
 logger = logging.getLogger(__name__)
@@ -435,7 +436,7 @@ class Ernie5_5Detector(InvokeFormatDetector):
         ``thinking_mode`` is ignored; the think section is left to
         ReasonerGrammarBackend (--reasoning-parser).
         """
-        tools = tools or []
+        tools = grammar_tools(tools)
         if isinstance(tool_choice, ToolChoice):
             tools = [t for t in tools if t.function.name == tool_choice.function.name]
         if not tools:

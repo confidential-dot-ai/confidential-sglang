@@ -37,6 +37,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Ty
 import msgspec
 import torch
 
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SCHEDULER_STAGE_GRAMMAR_WAIT,
+    record_active_stage,
+)
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_batch_indices,
@@ -224,7 +228,8 @@ class VerifyStep(msgspec.Struct, frozen=True):
         facts = batch.sampling_info.facts
         grammar_mask = uncommitted_output_ids = None
         if host_tree is not None:
-            pending_output_ids = barrier() if barrier is not None else {}
+            with record_active_stage(SCHEDULER_STAGE_GRAMMAR_WAIT):
+                pending_output_ids = barrier() if barrier is not None else {}
             if facts.grammar:
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,

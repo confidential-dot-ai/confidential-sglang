@@ -185,7 +185,9 @@ from sglang.srt.observability.req_time_stats import (
 )
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
+    SCHEDULER_STAGE_KV_TRANSFER_POLL,
     SCHEDULER_STAGE_PROCESS_QUEUE,
+    record_active_stage,
     scheduler_stage_method,
 )
 from sglang.srt.runtime_context import (
@@ -1488,18 +1490,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
-        if self.pp_size > 1:
-            polls = poll_and_all_reduce_pp(
-                (req.rid for req in self.queue),
-                KVPoll.WaitingForInput,
-                pp_good_rids,
-                pp_bad_rids,
-            )
-        else:
-            polls = poll_and_all_reduce(
-                [decode_req.kv_receiver for decode_req in self.queue.items()],
-                self.gloo_group,
-            )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            if self.pp_size > 1:
+                polls = poll_and_all_reduce_pp(
+                    (req.rid for req in self.queue),
+                    KVPoll.WaitingForInput,
+                    pp_good_rids,
+                    pp_bad_rids,
+                )
+            else:
+                polls = poll_and_all_reduce(
+                    [decode_req.kv_receiver for decode_req in self.queue.items()],
+                    self.gloo_group,
+                )
 
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
@@ -3056,21 +3059,23 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         return [dr.kv_receiver for dr in self.queue.items()]
 
     def _poll_with_metadata_gate(self) -> List[int]:
-        return poll_and_all_reduce(
-            self._pollers(),
-            self.gloo_group,
-            decode_reqs=list(self.queue.items()),
-            metadata_buffers=self.metadata_buffers,
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            return poll_and_all_reduce(
+                self._pollers(),
+                self.gloo_group,
+                decode_reqs=list(self.queue.items()),
+                metadata_buffers=self.metadata_buffers,
+            )
 
     def _poll_with_staging(self) -> list:
-        return poll_and_all_reduce_with_staging(
-            list(self.queue.items()),
-            self.staging_handler,
-            self.gloo_group,
-            metadata_buffers=self.metadata_buffers,
-            pollers=self._pollers(),
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            return poll_and_all_reduce_with_staging(
+                list(self.queue.items()),
+                self.staging_handler,
+                self.gloo_group,
+                metadata_buffers=self.metadata_buffers,
+                pollers=self._pollers(),
+            )
 
     def _init_staging_handler(self, kv_manager):
         """Create staging handler from kv_manager. Must be called exactly once."""

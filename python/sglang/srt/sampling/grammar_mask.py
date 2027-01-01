@@ -28,6 +28,11 @@ from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
     GrammarRow,
 )
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SCHEDULER_STAGE_GRAMMAR_MASK,
+    SCHEDULER_STAGE_GRAMMAR_WAIT,
+    record_active_stage,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -265,8 +270,7 @@ def _generate_token_bitmask(
             tree_traverse_time = time.perf_counter() - s
             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
                 logger.warning(
-                    f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req_grammar}"
+                    "Bit mask generation took %.3f seconds", tree_traverse_time
                 )
 
     return allocate_token_bitmask, grammar
@@ -282,11 +286,14 @@ def build_verify_grammar_mask(
     """Call after the target verify launch: the host work overlaps that forward.
     Under overlap, call it after the sampling barrier, which advances the FSM.
     """
-    vocab_mask, grammar = _generate_token_bitmask(
-        grammars,
-        *tree.resolve(),
-        vocab_size,
-    )
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_WAIT):
+        tree_tensors = tree.resolve()
+    with record_active_stage(SCHEDULER_STAGE_GRAMMAR_MASK):
+        vocab_mask, grammar = _generate_token_bitmask(
+            grammars,
+            *tree_tensors,
+            vocab_size,
+        )
     if vocab_mask is None:
         return None
 

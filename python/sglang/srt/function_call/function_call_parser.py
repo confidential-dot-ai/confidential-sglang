@@ -76,6 +76,7 @@ from sglang.srt.function_call.trinity_detector import TrinityDetector
 from sglang.srt.function_call.utils import (
     _get_tool_schema_defs,
     get_json_schema_constraint,
+    grammar_tools,
 )
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
 from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
@@ -544,7 +545,7 @@ class FunctionCallParser:
         tool_trigger_set: Set[str] = set()
 
         get_structure_info = self.detector.structure_info()
-        for tool in self.tools:
+        for tool in grammar_tools(self.tools):
             function = tool.function
             name = function.name
             assert name is not None

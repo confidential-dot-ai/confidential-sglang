@@ -17,10 +17,18 @@ import time
 
 _reporter = None
 _stack_stream = None
+_sample_stream = None
 STAGES = {"recv_requests": 1, "process_input_requests": 2,
           "get_next_batch_to_run": 3, "run_batch": 4,
           "process_batch_result": 5, "sanity_check_cache": 6,
           "idle": 7, "process_queue": 8}
+STALL_TRACKED_STAGES = {
+    "process_input_requests",
+    "get_next_batch_to_run",
+    "run_batch",
+    "process_batch_result",
+    "process_queue",
+}
 
 
 def _scheduler_snapshot(directory, role, rank):
@@ -37,6 +45,8 @@ def _scheduler_snapshot(directory, role, rank):
         record["step_age_ms"] = max(0, int((reporter.clock() - reporter.stage_started) * 1000))
     batch = getattr(scheduler, "cur_batch", None)
     if batch is None:
+        batch = getattr(scheduler, "cur_batch_for_debug", None)
+    if batch is None:
         batch = getattr(scheduler, "running_batch", None)
     requests = getattr(batch, "reqs", None)
     if type(requests) is list and len(requests) <= 65536:
@@ -49,45 +59,53 @@ def _scheduler_snapshot(directory, role, rank):
     _send_diagnostic(directory, record)
 
 
-def _diagnostic_requests(stream, directory, role, rank):
+def _diagnostic_requests(streams, directory, role, rank):
     import select
 
-    while True:
+    active = [s for s in streams if s is not None]
+    while active:
         try:
-            readable, _, _ = select.select([stream], [], [], 1)
+            readable, _, _ = select.select(active, [], [], 1)
             if not readable:
                 continue
-            command = stream.recv(1)
-            if not command:
-                return
         except (OSError, ValueError):
             return
-        if command != b"N":
-            continue
-        try:
-            _scheduler_snapshot(directory, role, rank)
-        except Exception:
-            _send_diagnostic(directory, {"event": "scheduler_snapshot_unavailable", "role": role,
-                                         "rank": rank, "code": 2})
-        try:
-            import torch
-            from sglang.srt.utils.pair_nccl_diagnostics import project_trace
+        for sock in readable:
+            try:
+                command = sock.recv(1)
+            except (OSError, ValueError):
+                command = b""
+            if not command:
+                active.remove(sock)
+                continue
+            if command not in (b"N", b"S"):
+                continue
+            try:
+                _scheduler_snapshot(directory, role, rank)
+            except Exception:
+                _send_diagnostic(directory, {"event": "scheduler_snapshot_unavailable", "role": role,
+                                             "rank": rank, "code": 2})
+            if command == b"S":
+                continue
+            try:
+                import torch
+                from sglang.srt.utils.pair_nccl_diagnostics import project_trace
 
-            raw = torch._C._distributed_c10d._dump_nccl_trace_json(True, False)
-            records, rejected = project_trace(raw)
-            del raw
-            sent = 0
-            for record in reversed(records):
-                # Preserve the newest operation first if a damaged receiver
-                # cannot accept the complete bounded snapshot.
-                sent += bool(_send_diagnostic(directory, {"event": "nccl_collective", "role": role,
-                                                          "rank": rank, **record}))
-            _send_diagnostic(directory, {"event": "nccl_snapshot", "role": role,
-                                         "rank": rank, "count": sent,
-                                         "rejected": rejected + len(records) - sent})
-        except Exception:
-            _send_diagnostic(directory, {"event": "nccl_snapshot_unavailable", "role": role,
-                                         "rank": rank, "code": 2})
+                raw = torch._C._distributed_c10d._dump_nccl_trace_json(True, False)
+                records, rejected = project_trace(raw)
+                del raw
+                sent = 0
+                for record in reversed(records):
+                    # Preserve the newest operation first if a damaged receiver
+                    # cannot accept the complete bounded snapshot.
+                    sent += bool(_send_diagnostic(directory, {"event": "nccl_collective", "role": role,
+                                                              "rank": rank, **record}))
+                _send_diagnostic(directory, {"event": "nccl_snapshot", "role": role,
+                                             "rank": rank, "count": sent,
+                                             "rejected": rejected + len(records) - sent})
+            except Exception:
+                _send_diagnostic(directory, {"event": "nccl_snapshot_unavailable", "role": role,
+                                             "rank": rank, "code": 2})
 
 
 def _send_diagnostic(directory, record):
@@ -183,6 +201,14 @@ class Progress:
         self.scheduler = None
         self.stages = []
         self.last_step_ms = 0
+        self.window_max_step_ms = 0
+        self.step_seq = 0
+        self.slow_step_count = 0
+        self.slow_step_ms = int(os.environ.get("SGLANG_PAIR_SLOW_STEP_MS", "250") or "250")
+        self.run_batch_depth = 0
+        self.run_batch_started = 0.0
+        self.last_published_run_batch_started = 0.0
+        self.last_published_stage_started = 0.0
         self.publish(force=True)
 
     def publish(self, force=False):
@@ -193,14 +219,26 @@ class Progress:
                             + ([self.unobserved_since] if self.unobserved_since is not None else [])
                             + ([self.stage_started] if self.depth else []) or [0.0])
         state = "failed" if self.failed else "starting" if self.starting else "busy" if pending_since else "idle"
+        if state == "idle":
+            self.last_step_ms = 0
+            self.window_max_step_ms = 0
+        max_step_ms = max(self.last_step_ms, self.window_max_step_ms)
+        stage_started = self.stage_started if self.depth else 0.0
         record = {"pid": os.getpid(), "state": state, "updated": now,
-                  "completed": self.completed, "pending_since": pending_since}
+                  "completed": self.completed, "pending_since": pending_since,
+                  "step_seq": self.step_seq, "slow_step_count": self.slow_step_count,
+                  "last_step_ms": self.last_step_ms, "max_step_ms": max_step_ms,
+                  "run_batch_started": self.run_batch_started,
+                  "stage_started": stage_started}
         temporary = self.path.with_suffix(f".{os.getpid()}.tmp")
         try:
             temporary.write_text(json.dumps(record))
             temporary.replace(self.path)
             self.last_write = now
             self.last_published_state = state
+            self.last_published_run_batch_started = self.run_batch_started
+            self.last_published_stage_started = stage_started
+            self.window_max_step_ms = 0
         except OSError:
             # The external supervisor treats absent/stale progress as failure.
             error_event("diagnostic_failed", rank=self.rank)
@@ -231,12 +269,24 @@ class Progress:
         self.poll()
         if not self.depth:
             self.stage_started = self.clock()
+        if name == "run_batch":
+            if self.run_batch_depth == 0:
+                self.run_batch_started = self.clock()
+            self.run_batch_depth += 1
         self.depth += 1
         self.stages.append(STAGES.get(name, 0))
-        # Publish entry into busy work before it can block. Once busy, the
-        # regular heartbeat preserves the oldest pending timestamp. Rewriting
-        # the file for every batch adds I/O and GIL handoffs to the hot path.
-        self.publish(force=name == "run_batch" and self.last_published_state != "busy")
+        # Publish entry into busy work (or a tracked stage when the last
+        # published start timestamp was 0.0) before it can block. Once
+        # published, the regular heartbeat preserves progress without per-step I/O.
+        force_run_batch = name == "run_batch" and (
+            self.last_published_state != "busy" or self.last_published_run_batch_started == 0.0
+        )
+        force_stage = (
+            name in STALL_TRACKED_STAGES
+            and self.last_published_state == "busy"
+            and self.last_published_stage_started == 0.0
+        )
+        self.publish(force=force_run_batch or force_stage)
         try:
             yield
             if name == "run_batch":
@@ -250,8 +300,19 @@ class Progress:
             raise
         finally:
             if name == "run_batch":
-                self.last_step_ms = max(0, int((self.clock() - self.stage_started) * 1000))
+                self.run_batch_depth -= 1
+                if self.run_batch_depth == 0:
+                    elapsed_ms = max(0, int((self.clock() - self.run_batch_started) * 1000))
+                    self.last_step_ms = elapsed_ms
+                    if elapsed_ms > self.window_max_step_ms:
+                        self.window_max_step_ms = elapsed_ms
+                    if self.slow_step_ms > 0 and elapsed_ms >= self.slow_step_ms:
+                        self.slow_step_count += 1
+                    self.step_seq += 1
+                    self.run_batch_started = 0.0
             self.depth -= 1
+            if not self.depth:
+                self.stage_started = 0.0
             self.stages.pop()
             self.poll()
             self.publish(force=self.failed)
@@ -262,7 +323,7 @@ class Progress:
 
 
 def initialize(rank):
-    global _reporter, _stack_stream
+    global _reporter, _stack_stream, _sample_stream
     directory = os.environ.get("SGLANG_PAIR_RUN_DIR")
     role = os.environ.get("SGLANG_PAIR_ROLE")
     if directory and role in {"prefill", "decode"}:
@@ -287,15 +348,42 @@ def initialize(rank):
             stream.sendall(b"ready\n")
             stream.setblocking(False)
             _stack_stream = stream
-            import threading
-            threading.Thread(target=_diagnostic_requests,
-                             args=(stream, directory, role, rank), daemon=True).start()
         except (OSError, RuntimeError, ValueError):
             if registered:
                 faulthandler.unregister(signal.SIGUSR2)
             if stream is not None:
                 stream.close()
+                stream = None
             error_event("diagnostic_failed", rank=rank)
+        # Dedicated non-fatal sample channel so delayed sample bytes and sample
+        # commands can never share a kernel buffer with fatal SIGUSR2 captures.
+        sample_stream = None
+        sample_registered = False
+        sample_signal = getattr(signal, "SIGRTMIN", None) if "signal" in locals() else None
+        if sample_signal is not None:
+            sample_signal += 1
+            try:
+                sample_stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sample_stream.settimeout(0.2)
+                sample_stream.connect(str(Path(directory) / "stacks.sock"))
+                sample_stream.sendall(
+                    json.dumps({"role": role, "rank": rank, "channel": "sample"}).encode() + b"\n"
+                )
+                faulthandler.register(sample_signal, file=sample_stream.fileno(), all_threads=True)
+                sample_registered = True
+                sample_stream.sendall(b"ready\n")
+                sample_stream.setblocking(False)
+                _sample_stream = sample_stream
+            except (OSError, RuntimeError, ValueError):
+                if sample_registered:
+                    faulthandler.unregister(sample_signal)
+                if sample_stream is not None:
+                    sample_stream.close()
+                    sample_stream = None
+        if stream is not None or sample_stream is not None:
+            import threading
+            threading.Thread(target=_diagnostic_requests,
+                             args=([stream, sample_stream], directory, role, rank), daemon=True).start()
 
 
 def scheduler_ready(scheduler):

@@ -128,8 +128,10 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_GET_NEXT_BATCH,
+    SCHEDULER_STAGE_KV_TRANSFER_POLL,
     SCHEDULER_STAGE_PROCESS_QUEUE,
     SchedulerStageMetricsRecorder,
+    record_active_stage,
     scheduler_stage_method,
 )
 from sglang.srt.runtime_context import (
@@ -1101,25 +1103,25 @@ class PrefillBootstrapQueue:
 
         # The polls are reduced across ranks in this order.
         queue = list(self.queue)
-        if polls is not None:
-            pass
-        elif self.pp_size > 1:
-            polls = poll_and_all_reduce_prefill_pp(
-                [req.disagg_kv_sender for req in queue],
-                self.scheduler.attn_cp_cpu_group,
-                self.scheduler.attn_tp_cpu_group,
-                self.scheduler.pp_group,
-                self.pp_rank,
-                self.pp_size,
-                self.pp_poll_send_window,
-                P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
-            )
-        else:
-            polls = poll_and_all_reduce_attn_cp_tp_group(
-                [req.disagg_kv_sender for req in queue],
-                self.scheduler.attn_cp_cpu_group,
-                self.scheduler.attn_tp_cpu_group,
-            )
+        if polls is None:
+            with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+                if self.pp_size > 1:
+                    polls = poll_and_all_reduce_prefill_pp(
+                        [req.disagg_kv_sender for req in queue],
+                        self.scheduler.attn_cp_cpu_group,
+                        self.scheduler.attn_tp_cpu_group,
+                        self.scheduler.pp_group,
+                        self.pp_rank,
+                        self.pp_size,
+                        self.pp_poll_send_window,
+                        P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+                    )
+                else:
+                    polls = poll_and_all_reduce_attn_cp_tp_group(
+                        [req.disagg_kv_sender for req in queue],
+                        self.scheduler.attn_cp_cpu_group,
+                        self.scheduler.attn_tp_cpu_group,
+                    )
 
         for req, poll in zip(queue, polls):
             if poll == KVPoll.Failed:
@@ -1310,11 +1312,12 @@ class SchedulerDisaggregationPrefillMixin:
         candidates = [req for req in self.waiting_queue if not is_aborted(req)]
         if not candidates:
             return
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in candidates],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender for req in candidates],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
         for req, poll in zip(candidates, polls):
             if poll == KVPoll.Failed:
                 self.handle_bootstrap_failure(req)
@@ -2191,31 +2194,32 @@ class SchedulerDisaggregationPrefillMixin:
             if not transfer_queue:
                 return []
         senders = [req.disagg_kv_sender for req in transfer_queue]
-        if parallel.pp_size > 1:
-            # PP0 decides from every stage's status; each stage applies the
-            # decision so all stages release the same requests the same way.
-            polls, requested_aborts = poll_and_all_reduce_transfer_release_pp(
-                senders,
-                self.attn_cp_cpu_group,
-                self.attn_tp_cpu_group,
-                self.pp_group,
-                parallel.pp_rank,
-                parallel.pp_size,
-                self.pp_transfer_poll_send_window,
-                P2PTag.DISAGG_TRANSFER_PP_SYNC,
-            )
-            if parallel.pp_rank > 0:
-                for sender, poll in zip(senders, polls):
-                    if poll in (KVPoll.Success, KVPoll.Failed):
-                        # Only for the sender's conclusion side effects (trace
-                        # end, transfer latency); PP0 made the decision.
-                        sender.poll()
-        else:
-            polls, requested_aborts = poll_and_all_reduce_transfer_release(
-                senders,
-                self.attn_cp_cpu_group,
-                self.attn_tp_cpu_group,
-            )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            if parallel.pp_size > 1:
+                # PP0 decides from every stage's status; each stage applies the
+                # decision so all stages release the same requests the same way.
+                polls, requested_aborts = poll_and_all_reduce_transfer_release_pp(
+                    senders,
+                    self.attn_cp_cpu_group,
+                    self.attn_tp_cpu_group,
+                    self.pp_group,
+                    parallel.pp_rank,
+                    parallel.pp_size,
+                    self.pp_transfer_poll_send_window,
+                    P2PTag.DISAGG_TRANSFER_PP_SYNC,
+                )
+                if parallel.pp_rank > 0:
+                    for sender, poll in zip(senders, polls):
+                        if poll in (KVPoll.Success, KVPoll.Failed):
+                            # Only for the sender's conclusion side effects (trace
+                            # end, transfer latency); PP0 made the decision.
+                            sender.poll()
+            else:
+                polls, requested_aborts = poll_and_all_reduce_transfer_release(
+                    senders,
+                    self.attn_cp_cpu_group,
+                    self.attn_tp_cpu_group,
+                )
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
@@ -2506,11 +2510,12 @@ class SchedulerDisaggregationPrefillMixin:
             # A stage-local poll would let PP stages diverge on this request;
             # it resolves after prefill in move_bootstrapped_and_resolve_parked_pp.
             return False
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender],
-            self.attn_cp_cpu_group,
-            self.attn_tp_cpu_group,
-        )
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
         return self.handle_pending_bootstrap(req, polls[0])
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
@@ -2552,22 +2557,23 @@ class SchedulerDisaggregationPrefillMixin:
                     )
                     for req in queued
                 ]
-        queued_polls, waiting_polls, parked_polls = (
-            poll_and_all_reduce_prefill_pp_sections(
-                [
-                    [req.disagg_kv_sender for req in reqs]
-                    for reqs in (queued, waiting, parked)
-                ],
-                self.attn_cp_cpu_group,
-                self.attn_tp_cpu_group,
-                self.pp_group,
-                bootstrap_queue.pp_rank,
-                bootstrap_queue.pp_size,
-                bootstrap_queue.pp_poll_send_window,
-                P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
-                local_result=local_result,
+        with record_active_stage(SCHEDULER_STAGE_KV_TRANSFER_POLL):
+            queued_polls, waiting_polls, parked_polls = (
+                poll_and_all_reduce_prefill_pp_sections(
+                    [
+                        [req.disagg_kv_sender for req in reqs]
+                        for reqs in (queued, waiting, parked)
+                    ],
+                    self.attn_cp_cpu_group,
+                    self.attn_tp_cpu_group,
+                    self.pp_group,
+                    bootstrap_queue.pp_rank,
+                    bootstrap_queue.pp_size,
+                    bootstrap_queue.pp_poll_send_window,
+                    P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+                    local_result=local_result,
+                )
             )
-        )
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
         bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
         if local_result is not None:

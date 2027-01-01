@@ -16,10 +16,44 @@ from partial_json_parser.core.options import Allow
 from pydantic import BaseModel
 from referencing import Registry
 
+from sglang.srt.constrained.json_schema_validation import drop_string_constraints
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
+
+# xgrammar unrolls a repetition of at most this many items into states whose
+# masks it caches (kUnzipThreshold in its grammar_functor.cc, 0.2.7); a longer
+# one is a counted repeat that rescans the vocabulary for every mask, 20 ms or
+# more, while the whole batch waits.
+XGRAMMAR_UNROLLED_REPEAT_MAX = 128
+
+# String keywords tool-call grammars leave out: a pattern compiles to a
+# counted or uncached matcher, and minLength (unrolled or not) has not held in
+# raw-string tool formats anyway.
+_DROPPED_STRING_KEYWORDS = ("minLength", "pattern")
+
+
+def grammar_tools(tools: Optional[List[Tool]]) -> List[Tool]:
+    """The tools as their grammar enforces them, strict or not: every part of
+    each schema except patterns, minLength and a maxLength above
+    XGRAMMAR_UNROLLED_REPEAT_MAX. Every tool-call grammar starts from these."""
+    return [
+        tool.model_copy(
+            update={
+                "function": tool.function.model_copy(
+                    update={
+                        "parameters": drop_string_constraints(
+                            tool.function.parameters,
+                            _DROPPED_STRING_KEYWORDS,
+                            max_length_kept=XGRAMMAR_UNROLLED_REPEAT_MAX,
+                        )
+                    }
+                )
+            }
+        )
+        for tool in tools or []
+    ]
 
 _STANDARD_JSON_SCHEMA_TYPES = {
     "null",
@@ -767,7 +801,7 @@ def get_json_schema_constraint(
     Returns:
         JSON schema dict, or None if no valid tools found
     """
-
+    tools = grammar_tools(tools)
     if isinstance(tool_choice, ToolChoice):
         # For specific function choice, return the user's parameters schema directly
         fn_name = tool_choice.function.name

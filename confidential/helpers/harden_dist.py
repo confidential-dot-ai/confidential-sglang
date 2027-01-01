@@ -21,7 +21,7 @@ FORK_HASHES = {
     "engine": "ec9a1c980579126fdf67e44dc1a907d640f0aa2600a9bb5c033051fac59bc7bb",
     "network": "806bd271701198f1d636871e958a16228fdd037ae4aad64d65eb81cc34923e5e",
     "disagg_service": "4f6fd14d8c45b3d6e79d73771e6b75ef761bc593f5e6131ee4708ba157f8c275",
-    "decode": "dfcf227d99efa1c4d9bf9c22f962cbcc80b65a414d559647a6f20fb98820200e",
+    "decode": "041a36c19ebc5fb42b5050e6d44b2fe2d8df048a4088ed84c50cf3ac811db3ef",
     "conn": "674be08fbd28634ef88cc7c923eed2a8274ead744706d5f716c7d0f23bdd0dba",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}
