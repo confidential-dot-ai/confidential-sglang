@@ -29,7 +29,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties, grammar_tools
+from sglang.srt.function_call.utils import get_schema_properties
 from sglang.srt.parser.chat_parsing.response_parser import _schema_types
 
 logger = logging.getLogger(__name__)
@@ -839,12 +839,11 @@ class HunyuanDetector(BaseFormatDetector):
         thinking_mode: bool = False,
         parallel_tool_calls: bool = True,
     ) -> Optional[StructuralTag]:
-        tools = grammar_tools(tools)
         is_named = isinstance(tool_choice, ToolChoice)
         if is_named:
             tools = [
                 tool
-                for tool in tools
+                for tool in tools or []
                 if tool.function.name == tool_choice.function.name
             ]
         if not tools:

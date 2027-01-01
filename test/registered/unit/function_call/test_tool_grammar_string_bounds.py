@@ -9,7 +9,6 @@ from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.function_call.hunyuan_detector import HunyuanDetector
 from sglang.srt.function_call.iquest_q1_detector import IQuestQ1JsonToolParser
 from sglang.srt.function_call.kimik2_detector import KimiK2Detector
 from sglang.srt.function_call.utils import (
@@ -87,7 +86,7 @@ class TestGrammarTools(CustomTestCase):
         self.assertFalse(any("minLength" in s or "pattern" in s for s in schemas))
 
     def test_detectors_with_their_own_tags(self):
-        for detector in (Ernie5_5Detector(), HunyuanDetector(), KimiK2Detector()):
+        for detector in (Ernie5_5Detector(), KimiK2Detector()):
             with self.subTest(detector=type(detector).__name__):
                 tag = detector.get_structural_tag(
                     tools=[_tool()], tool_choice="required"
