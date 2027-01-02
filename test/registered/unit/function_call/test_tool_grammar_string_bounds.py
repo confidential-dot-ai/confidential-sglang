@@ -1,6 +1,5 @@
 """Every tool-call grammar takes its tools through grammar_tools: string patterns,
-minLength and a maxLength above XGRAMMAR_UNROLLED_REPEAT_MAX stay out, smaller
-maxLength stays in."""
+minLength and maxLength stay out."""
 
 import json
 import unittest
@@ -12,7 +11,6 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.iquest_q1_detector import IQuestQ1JsonToolParser
 from sglang.srt.function_call.kimik2_detector import KimiK2Detector
 from sglang.srt.function_call.utils import (
-    XGRAMMAR_UNROLLED_REPEAT_MAX,
     get_json_schema_constraint,
     grammar_tools,
 )
@@ -21,8 +19,8 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
-KEPT = XGRAMMAR_UNROLLED_REPEAT_MAX
-DROPPED = XGRAMMAR_UNROLLED_REPEAT_MAX + 1
+SHORT = 64
+LONG = 1000
 PATTERN = "^zz[0-9]{3}$"
 
 
@@ -35,8 +33,8 @@ def _tool():
             parameters={
                 "type": "object",
                 "properties": {
-                    "short": {"type": "string", "maxLength": KEPT},
-                    "long": {"type": "string", "maxLength": DROPPED, "minLength": 2},
+                    "short": {"type": "string", "maxLength": SHORT},
+                    "long": {"type": "string", "maxLength": LONG, "minLength": 2},
                     "code": {"type": "string", "pattern": PATTERN},
                     "pattern": {"type": "string"},
                 },
@@ -66,12 +64,12 @@ def _string_schemas(tag) -> list:
 
 
 class TestGrammarTools(CustomTestCase):
-    def test_bounds_on_each_side_of_the_threshold(self):
+    def test_string_bounds_dropped(self):
         tool = _tool()
         sent = tool.model_dump()
         (converted,) = grammar_tools([tool])
         properties = converted.function.parameters["properties"]
-        self.assertEqual(properties["short"], {"type": "string", "maxLength": KEPT})
+        self.assertEqual(properties["short"], {"type": "string"})
         self.assertEqual(properties["long"], {"type": "string"})
         self.assertEqual(properties["code"], {"type": "string"})
         # A property named after a keyword is a property, not a keyword.
@@ -80,10 +78,9 @@ class TestGrammarTools(CustomTestCase):
 
     def _assert_bounds(self, schemas):
         self.assertTrue(schemas)
-        lengths = {s.get("maxLength") for s in schemas}
-        self.assertIn(KEPT, lengths)
-        self.assertNotIn(DROPPED, lengths)
-        self.assertFalse(any("minLength" in s or "pattern" in s for s in schemas))
+        self.assertFalse(
+            any(k in s for s in schemas for k in ("maxLength", "minLength", "pattern"))
+        )
 
     def test_detectors_with_their_own_tags(self):
         for detector in (Ernie5_5Detector(), KimiK2Detector()):

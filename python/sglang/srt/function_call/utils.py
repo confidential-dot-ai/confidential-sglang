@@ -22,22 +22,22 @@ from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
 
-# xgrammar unrolls a repetition of at most this many items into states whose
-# masks it caches (kUnzipThreshold in its grammar_functor.cc, 0.2.7); a longer
-# one is a counted repeat that rescans the vocabulary for every mask, 20 ms or
-# more, while the whole batch waits.
-XGRAMMAR_UNROLLED_REPEAT_MAX = 128
+# Longest string maxLength tool-call grammars keep. xgrammar 0.2.7 caches the
+# masks of a repetition of at most 128 items (kUnzipThreshold), but keeping
+# those cost ~25 % decode time on the bed and came with malformed calls (cause
+# not yet known), so for now no maxLength is kept.
+TOOL_GRAMMAR_MAX_LENGTH_KEPT = 0
 
 # String keywords tool-call grammars leave out: a pattern compiles to a
-# counted or uncached matcher, and minLength (unrolled or not) has not held in
-# raw-string tool formats anyway.
+# counted or uncached matcher, and minLength has not held in raw-string tool
+# formats anyway.
 _DROPPED_STRING_KEYWORDS = ("minLength", "pattern")
 
 
 def grammar_tools(tools: Optional[List[Tool]]) -> List[Tool]:
     """The tools as their grammar enforces them, strict or not: every part of
     each schema except patterns, minLength and a maxLength above
-    XGRAMMAR_UNROLLED_REPEAT_MAX. Every tool-call grammar starts from these."""
+    TOOL_GRAMMAR_MAX_LENGTH_KEPT."""
     return [
         tool.model_copy(
             update={
@@ -46,7 +46,7 @@ def grammar_tools(tools: Optional[List[Tool]]) -> List[Tool]:
                         "parameters": drop_string_constraints(
                             tool.function.parameters,
                             _DROPPED_STRING_KEYWORDS,
-                            max_length_kept=XGRAMMAR_UNROLLED_REPEAT_MAX,
+                            max_length_kept=TOOL_GRAMMAR_MAX_LENGTH_KEPT,
                         )
                     }
                 )
