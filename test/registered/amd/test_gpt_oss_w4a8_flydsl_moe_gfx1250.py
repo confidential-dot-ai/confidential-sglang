@@ -31,7 +31,7 @@ from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 _HIDDEN = 2880
 _NUM_EXPERTS = 8
@@ -258,7 +258,11 @@ class TestGptOssW4A8FlydslMoEGfx1250(CustomTestCase):
         self._check_switch(inter=2880)
 
     def test_switch_tp2_intermediate(self):
-        self._check_switch(inter=1440)
+        # A server runs one TP size. This process runs two, and aiter caches the
+        # a8w4 GEMM without N in its key: GEMM 1 here (N = 3072) would get the TP1
+        # kernel (N = 6144). The expert count is in the key, so use another one.
+        with mock.patch.dict(globals(), _NUM_EXPERTS=2 * _NUM_EXPERTS):
+            self._check_switch(inter=1440)
 
     def test_switch_off_keeps_the_stock_path(self):
         loaded = self._random_loaded_weights(1440)

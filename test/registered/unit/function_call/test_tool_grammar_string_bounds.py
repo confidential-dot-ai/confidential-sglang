@@ -96,7 +96,7 @@ class TestGrammarTools(CustomTestCase):
 
     def test_legacy_structural_tag(self):
         for level in (ToolStrictLevel.FUNCTION, ToolStrictLevel.PARAMETER):
-            for detector in ("qwen25", "deepseekv3"):
+            for detector in ("qwen", "deepseekv3"):
                 with self.subTest(level=level, detector=detector):
                     with envs.SGLANG_TOOL_STRICT_LEVEL.override(level.value):
                         tag = FunctionCallParser(

@@ -28,8 +28,8 @@ SGLANG = ROOT / "python/sglang"
 # Routes declared in http_server.py that stay after hardening. Outside this
 # file, /v1/loads (v1_loads_router) and /metrics (--enable-metrics) also stay.
 SERVING_ROUTES = {
-    "/", "/health", "/health_generate", "/model_info", "/get_model_info", "/server_info",
-    "/get_server_info", "/generate", "/encode", "/classify",
+    "/", "/health", "/health_generate", "/model_info", "/server_info",
+    "/generate", "/encode", "/classify",
     "/parse_function_call", "/separate_reasoning", "/v1/completions", "/v1/chat/completions",
     "/v1/embeddings", "/v1/classify", "/v1/tokenize", "/tokenize", "/v1/detokenize", "/detokenize",
     "/v1/audio/transcriptions", "/v1/realtime", "/v1/models", "/v1/models/{model:path}", "/v1/score",
@@ -108,6 +108,8 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
                 self.assertEqual(RETAINED[variant], {route_path(d) for _, d in declarations(hardened)})
                 self.assertNotIn("app.include_router(elastic_ep_router)", hardened)
                 self.assertIn("app.include_router(v1_loads_router)", hardened)
+                self.assertIn("add_api_route(", sources["http"])
+                self.assertNotIn("add_api_route(", hardened)
                 self.assertEqual({"openapi_url": None, "docs_url": None, "redoc_url": None},
                                  app_doc_kwargs(hardened))
 
@@ -139,7 +141,7 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
                     response = client.post(path, content=payload)
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.content, payload + b"\n[DONE]")
-                for path in ("/health", "/health_generate", "/model_info", "/server_info", "/get_server_info"):
+                for path in ("/health", "/health_generate", "/model_info", "/server_info"):
                     self.assertEqual(client.get(path).status_code, 200)
                 if variant == "pd":
                     self.assertEqual(client.get("/ready").status_code, 200)
@@ -156,10 +158,13 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
             namespace = {
                 "_global_state": SimpleNamespace(tokenizer_manager=SimpleNamespace(server_args=object()), scheduler_info={}),
                 "__version__": "test", "build_server_info": lambda *args: info,
-                "dataclasses": SimpleNamespace(asdict=lambda _: info),
+                "dataclasses": SimpleNamespace(asdict=lambda _: info), "Request": object,
             }
             exec(compile(ast.Module(body=[node], type_ignores=[]), "server_info", "exec"), namespace)
-            result = asyncio.run(namespace["server_info"]())
+            # Upstream's handler takes the request (route auth levels); the
+            # hardened body ignores it.
+            args = [None] * len(node.args.args)
+            result = asyncio.run(namespace["server_info"](*args))
             self.assertEqual(set(result), set(policy.SERVER_INFO_FIELDS))
 
     def test_request_export_startup_settings_are_refused(self):
@@ -183,7 +188,8 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
                                 ("debug_tensor_dump_output_folder", "/tmp/tensors"),
                                 ("debug_tensor_dump_input_file", "/tmp/input"),
                                 ("msprobe_dump_config", "/tmp/msprobe.json"),
-                                ("forward_hooks", [{"name": "synthetic"}]), ("spec_trace_dir", "/tmp/spec")):
+                                ("forward_hooks", [{"name": "synthetic"}]), ("spec_trace_dir", "/tmp/spec"),
+                               ("speculative_token_map_record", True)):
                 with self.subTest(variant=variant, name=name):
                     with self.assertRaisesRegex(RuntimeError, f"request data: remove {name}$"):
                         namespace["check"](SimpleNamespace(**{**defaults, name: value}))
@@ -209,11 +215,15 @@ class WorkerHTTPPolicyTests(unittest.TestCase):
             run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_server")
             namespace = {}
             exec(compile(ast.Module(body=[run], type_ignores=[]), "launcher", "exec"), namespace)
-            fields = dict.fromkeys(("encoder_only", "smg_grpc_mode", "grpc_mode", "grpc_port", "use_ray"), False)
-            for field in (*fields, "SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT", "DUMPER_SERVER_PORT"):
+            # Only fields ServerArgs still has (upstream dropped smg_grpc_mode): a
+            # missing one would raise AttributeError at every boot.
+            fields = dict.fromkeys(("encoder_only", "grpc_mode", "grpc_port", "use_ray"), False)
+            for field in (*fields, "metrics_server_port", "SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT",
+                          "DUMPER_SERVER_PORT"):
                 envs = SimpleNamespace(**{name: SimpleNamespace(get=lambda n=name: n == field)
                                          for name in ("SGLANG_RUST_SERVER", "SGLANG_GRPC_PORT")})
-                args = SimpleNamespace(**{k: k == field for k in fields})
+                args = SimpleNamespace(**{k: k == field for k in fields},
+                                       metrics_server_port=9100 if field == "metrics_server_port" else None)
                 environ = {"DUMPER_SERVER_PORT": "reuse"} if field == "DUMPER_SERVER_PORT" else {}
                 with patch.dict(sys.modules, {"sglang.srt.environ": SimpleNamespace(envs=envs)}), \
                         patch.dict(os.environ, environ):

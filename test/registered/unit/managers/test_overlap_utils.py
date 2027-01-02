@@ -9,6 +9,7 @@ from sglang.srt.managers.overlap_utils import (
     FutureMap,
     resolve_forward_inputs,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -58,6 +59,9 @@ class TestPinnedPrefillInputLease(unittest.TestCase):
             def __init__(self):
                 self.waited = None
 
+            def takes_deferred_relay(self, batch):
+                return True
+
             def _wait_payload_rows(self, rows):
                 self.waited = rows
 
@@ -70,7 +74,7 @@ class TestPinnedPrefillInputLease(unittest.TestCase):
             mix_running_indices=None,
             device=torch.device("cuda"),
             input_ids=None,
-            enable_overlap=False,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
         )
         future_map = _FutureMap()
 
@@ -102,9 +106,9 @@ class TestFutureMapMultiProducer(CustomTestCase):
         self.assertEqual(len(fm.publish_ready), 1)
         self.assertIsNone(fm.publish_ready[0])
 
-        future_indices = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+        req_pool_indices = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
         new_seq_lens = torch.tensor([5, 7], dtype=torch.int64, device="cuda")
-        fm.publish(future_indices, new_seq_lens)
+        fm.publish(req_pool_indices, new_seq_lens)
         self.assertIsNotNone(fm.publish_ready[0])
 
     def test_producers_own_independent_event_slots(self):
@@ -113,25 +117,21 @@ class TestFutureMapMultiProducer(CustomTestCase):
         fm = _make_future_map(num_producers=2)
         self.assertEqual(len(fm.publish_ready), 2)
 
-        future_indices = torch.tensor([0], dtype=torch.int64, device="cuda")
+        req_pool_indices = torch.tensor([0], dtype=torch.int64, device="cuda")
         new_seq_lens = torch.tensor([3], dtype=torch.int64, device="cuda")
-
-        future_indices_cpu = future_indices.cpu()
         fm.publish(
-            future_indices,
+            req_pool_indices,
             new_seq_lens,
             producer=0,
-            future_indices_cpu=future_indices_cpu,
         )
         self.assertIsNotNone(fm.publish_ready[0])
         self.assertIsNone(fm.publish_ready[1])
         producer0_event = fm.publish_ready[0]
 
         fm.publish(
-            future_indices,
+            req_pool_indices,
             new_seq_lens,
             producer=1,
-            future_indices_cpu=future_indices_cpu,
         )
         self.assertIsNotNone(fm.publish_ready[1])
         # Producer 0's own event object is untouched by producer 1's publish.
@@ -146,23 +146,22 @@ class TestFutureMapMultiProducer(CustomTestCase):
         # exists and skips ones that have never published, rather than
         # assuming a single shared slot always means "this tick is ready."
         fm = _make_future_map(num_producers=2)
-        future_indices = torch.tensor([0], dtype=torch.int64, device="cuda")
+        req_pool_indices = torch.tensor([0], dtype=torch.int64, device="cuda")
         new_seq_lens = torch.tensor([9], dtype=torch.int64, device="cuda")
 
         # Only producer 1 (the concurrently-dispatched decode slot) has
         # published; producer 0 never has for this FutureMap instance.
         fm.publish(
-            future_indices,
+            req_pool_indices,
             new_seq_lens,
             producer=1,
-            future_indices_cpu=future_indices.cpu(),
         )
         self.assertIsNone(fm.publish_ready[0])
         self.assertIsNotNone(fm.publish_ready[1])
 
-        draft_input = SimpleNamespace(future_indices=future_indices)
         batch = SimpleNamespace(
-            spec_info=draft_input,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=req_pool_indices,
             seq_lens=None,
             req_pool_indices_cpu=torch.tensor([0], dtype=torch.int64),
         )
@@ -194,17 +193,16 @@ class TestDeferredSeqLensResolve(CustomTestCase):
 
     def _resolve_batch(self, fm):
 
-        future_indices = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+        req_pool_indices = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
         new_seq_lens = torch.tensor([11, 23], dtype=torch.int64, device="cuda")
         fm.publish(
-            future_indices,
+            req_pool_indices,
             new_seq_lens,
-            future_indices_cpu=future_indices.cpu(),
         )
-        spec_info = SimpleNamespace(future_indices=future_indices)
         batch = SimpleNamespace(
-            spec_info=spec_info,
-            req_pool_indices_cpu=future_indices.cpu(),
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=req_pool_indices,
+            req_pool_indices_cpu=req_pool_indices.cpu(),
             seq_lens=None,
             seq_lens_cpu=torch.tensor([9, 20], dtype=torch.int64),  # stale seed
             seq_lens_sum=29,

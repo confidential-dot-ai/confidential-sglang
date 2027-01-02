@@ -224,8 +224,9 @@ class TestStreamValidatedBeforeOk(unittest.IsolatedAsyncioTestCase):
         serving._encoding_adapter = None
         serving.tokenizer_manager = SimpleNamespace(create_abort_task=lambda _: None)
         serving._generate_chat_stream = lambda adapted, request, raw, wire: stream(adapted)
+        request = SimpleNamespace(_web_tools=None)
         with mock.patch.dict(os.environ, {"SGLANG_STREAM_KEEPALIVE_AFTER_S": "0.02"}):
-            response = await serving._handle_streaming_request(SimpleNamespace(), SimpleNamespace(), None)
+            response = await serving._handle_streaming_request(SimpleNamespace(), request, None)
         self.assertEqual(response.status_code, 400)
 
     async def test_the_wait_for_validation_is_bounded(self):

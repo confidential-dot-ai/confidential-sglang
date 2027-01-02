@@ -13,6 +13,7 @@ from sglang.srt.entrypoints.openai.kimi_k3_wire import (
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     ChatCompletionRequest,
+    ToolChoice,
 )
 
 if TYPE_CHECKING:
@@ -20,6 +21,10 @@ if TYPE_CHECKING:
 
 KIMI_K3_IMAGE_PLACEHOLDER = "<|kimi_image_placeholder|>"
 KIMI_K3_IMAGE_PLACEHOLDER_ESCAPED = "<| kimi_image_placeholder |>"
+
+KIMI_K3_IMAGE_SLOT = "<|media_pad|>"
+# Kimi has no dedicated video padding token, so we use "<|media_content|>" instead.
+KIMI_K3_VIDEO_SLOT = "<|media_content|>"
 
 
 # OpenAI effort tiers mapped onto the nearest K3 level; K3.1 adds "medium".
@@ -108,6 +113,7 @@ class KimiK3ChatEncodingAdapter:
     renders_response_format = True
     uncounted_prompt_tokens = GENERATION_STUB_TOKENS
     output = None
+    native_encoder = None
 
     def __init__(self, *, tokenizer: Any, hf_config: Any, chat_hooks: ChatOutputHooks):
         self._tokenizer = tokenizer
@@ -147,7 +153,7 @@ class KimiK3ChatEncodingAdapter:
     ) -> list[int]:
         # The encoder renders tools from the request and thinking from the
         # template kwargs; the handler collects the media.
-        messages, image_count, assistant_prefix = self._prepare_messages(
+        messages, image_prompts, assistant_prefix = self._prepare_messages(
             messages, request
         )
         template_kwargs = dict(request.chat_template_kwargs or {})
@@ -162,8 +168,8 @@ class KimiK3ChatEncodingAdapter:
                     f"chat_template_kwargs cannot set {key!r}; "
                     "use the request fields instead."
                 )
-        if image_count:
-            template_kwargs["image_prompts"] = ["<|media_pad|>"] * image_count
+        if image_prompts:
+            template_kwargs["image_prompts"] = image_prompts
 
         ctk_effort = template_kwargs.get("thinking_effort")
         if ctk_effort is not None and ctk_effort not in self._level_by_tier.values():
@@ -179,32 +185,52 @@ class KimiK3ChatEncodingAdapter:
             if effort is not None:
                 template_kwargs["thinking_effort"] = effort
 
+        is_named_tool_choice = isinstance(request.tool_choice, ToolChoice)
         effective_tools = self._hooks.effective_tools(request)
         # The encoder renders tool_choice="none" with or without tools, so a
         # client's explicit "none" reaches it either way; the default "none"
-        # of a request without tools does not.
-        passes_tool_choice = (
-            request.tool_choice == "required" and effective_tools
-        ) or (
-            request.tool_choice == "none"
-            and (effective_tools or request._tool_choice_explicit)
-        )
-        if passes_tool_choice:
-            template_kwargs.setdefault("tool_choice", request.tool_choice)
+        # of a request without tools does not. A named tool_choice forwards
+        # "required" and narrows top-level declarations to the target tool.
+        if (
+            request.tool_choice == "required" or is_named_tool_choice
+        ) and effective_tools:
+            template_kwargs.setdefault("tool_choice", "required")
+        elif request.tool_choice == "none" and (
+            effective_tools or request._tool_choice_explicit
+        ):
+            template_kwargs.setdefault("tool_choice", "none")
         if request.response_format is not None:
             template_kwargs.setdefault(
                 "response_format",
                 request.response_format.model_dump(exclude_unset=True, by_alias=True),
             )
 
-        request_tools = (
-            [
-                tool.model_dump(exclude_unset=True, by_alias=True)
-                for tool in request.tools
-            ]
-            if request.tools
+        # ``_template_tools`` names the subset the prompt renders while the
+        # rest of ``request.tools`` only drives parsing, as a web-search
+        # wrap-up turn does for the built-in tools it has to swallow.
+        rendered_names = (
+            {tool["function"]["name"] for tool in request._template_tools}
+            if request._template_tools is not None
             else None
         )
+        selected_tools = [
+            tool
+            for tool in request.tools or []
+            if rendered_names is None or tool.function.name in rendered_names
+        ]
+        if selected_tools and is_named_tool_choice:
+            target_name = request.tool_choice.function.name
+            narrowed = [
+                tool for tool in selected_tools if tool.function.name == target_name
+            ]
+            if narrowed:
+                selected_tools = narrowed
+            elif any(tool.function.name == target_name for tool in effective_tools):
+                selected_tools = []
+        request_tools = [
+            tool.model_dump(exclude_unset=True, by_alias=True)
+            for tool in selected_tools
+        ] or None
         prompt_ids = self._tokenizer.apply_chat_template(
             messages,
             tokenize=True,
@@ -223,8 +249,8 @@ class KimiK3ChatEncodingAdapter:
         self,
         messages: list[dict[str, Any]],
         request: ChatCompletionRequest,
-    ) -> tuple[list[dict[str, Any]], int, str | None]:
-        image_count = 0
+    ) -> tuple[list[dict[str, Any]], list[str], str | None]:
+        image_prompts = []
         for index, message in enumerate(messages):
             content = message.get("content")
             if isinstance(content, list):
@@ -247,7 +273,11 @@ class KimiK3ChatEncodingAdapter:
                         if isinstance(image, str):
                             image = {"url": image, "detail": part.get("detail")}
                         parts.append({"type": "image_url", "image_url": image})
-                        image_count += 1
+                        image_prompts.append(KIMI_K3_IMAGE_SLOT)
+                    elif part_type == "video_url":
+                        # The encoder renders each media part as an image slot.
+                        parts.append({"type": "image_url", "image_url": {"url": ""}})
+                        image_prompts.append(KIMI_K3_VIDEO_SLOT)
                 message["content"] = parts
             elif isinstance(content, str):
                 message["content"] = neutralize_kimi_k3_image_placeholder(content)
@@ -291,4 +321,4 @@ class KimiK3ChatEncodingAdapter:
             messages, assistant_prefix = self._hooks.split_assistant_prefix(
                 messages, request
             )
-        return messages, image_count, assistant_prefix
+        return messages, image_prompts, assistant_prefix

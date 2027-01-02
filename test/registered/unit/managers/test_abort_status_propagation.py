@@ -34,7 +34,9 @@ def _abort_output(status_code):
 class TestAbortStatusPropagation(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.state = SimpleNamespace(
-            obj=SimpleNamespace(rid="r0", lora_path=None), lora_released=False
+            obj=SimpleNamespace(rid="r0", lora_path=None),
+            lora_released=False,
+            release_shm_feature_lease=lambda: None,
         )
         self.manager = SimpleNamespace(
             rid_to_state={}, enable_lora=False, lora_registry=None

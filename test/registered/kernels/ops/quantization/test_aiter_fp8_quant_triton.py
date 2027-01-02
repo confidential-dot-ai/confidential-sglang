@@ -6,8 +6,9 @@ import torch
 
 from sglang.srt.utils import is_gfx95_supported
 
-if not is_gfx95_supported():
-    pytest.skip("the aiter fp8 quant epilogues are gfx95-only", allow_module_level=True)
+pytestmark = pytest.mark.skipif(
+    not is_gfx95_supported(), reason="the aiter fp8 quant epilogues are gfx95-only"
+)
 
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import (  # noqa: E402
     silu_and_mul_fp8_per_tensor,
@@ -18,7 +19,7 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (  # noqa: E
 )
 from sglang.test.ci.ci_register import register_amd_ci  # noqa: E402
 
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 def _gate_up(num_tokens: int) -> torch.Tensor:

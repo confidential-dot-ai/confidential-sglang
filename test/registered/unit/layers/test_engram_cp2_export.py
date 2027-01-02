@@ -259,6 +259,9 @@ class TestEngramCp2Checkpoint(unittest.TestCase):
             patch.object(
                 engram, "get_model", return_value=SimpleNamespace(model_path="/ckpt")
             ),
+            patch.object(
+                engram, "resolve_engram_config", return_value=engram.EngramConfig()
+            ),
             patch.object(engram, "Cp2Table", side_effect=table),
             patch.object(
                 engram, "cp2_table_dir", side_effect=lambda d: Path(d or "/env")

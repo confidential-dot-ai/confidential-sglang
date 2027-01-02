@@ -191,6 +191,7 @@ def test_prefill_never_takes_the_last_window_from_the_prefix_cache():
         return_logprob=False,
         logprob_start_len=-1,
         is_dllm=lambda: False,
+        bidir_prefix_len=-1,
     )
     try:
         assert Req._compute_max_prefix_len(plain, 1000) == 999
@@ -200,3 +201,60 @@ def test_prefill_never_takes_the_last_window_from_the_prefix_cache():
         assert Req._compute_max_prefix_len(plain, 100) == 0
     finally:
         set_ced_prefill_recompute_rows(0)
+
+
+def test_decode_commit_leaves_the_first_token_to_the_tail_replay():
+    """The scalar-only commit path must not run under a CED split: prefill's
+    handoff token means nothing there, and the slot also holds the window state."""
+    from sglang.srt.disaggregation.decode import DecodeTransferQueue
+    from sglang.srt.disaggregation.utils import MetadataBuffers
+
+    def commit(*, split):
+        committed = []
+        with envs.SGLANG_OPT_DSV41_CED_SPLIT.override(split):
+            buffers = MetadataBuffers(
+                2,
+                hidden_size=LAYOUT.hidden_size,
+                hidden_states_dtype=torch.float32,
+                max_sampling_mask_tokens=0,
+            )
+            buffers.bootstrap_room[0, 0] = 7
+            buffers.output_ids[0, 0] = 99
+            request = SimpleNamespace(
+                rid="r",
+                bootstrap_room=7,
+                bootstrap_host="host",
+                return_logprob=False,
+                return_sampling_mask=False,
+                customized_info=None,
+                time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+            )
+            queue = SimpleNamespace(
+                metadata_buffers=buffers,
+                spec_algorithm=SimpleNamespace(is_none=lambda: True),
+                _spec_uses_metadata_tensors=lambda: False,
+                _on_disagg_decode_commit=None,
+                _commit_hicache_local_restore_to_req=lambda decode_req: None,
+                scheduler=SimpleNamespace(
+                    kv_checksum_computer=None,
+                    batch_result_processor=SimpleNamespace(
+                        commit_handoff_token=lambda req, token, **_: committed.append(
+                            token
+                        )
+                    ),
+                ),
+            )
+            DecodeTransferQueue._commit_transfer_to_req(
+                queue,
+                SimpleNamespace(
+                    req=request,
+                    metadata_buffer_index=0,
+                    is_rebootstrap=False,
+                    kv_receiver=SimpleNamespace(clear=lambda: None),
+                ),
+            )
+        assert request.mm_token_counts_ready
+        return committed
+
+    assert commit(split=False) == [99]
+    assert commit(split=True) == []

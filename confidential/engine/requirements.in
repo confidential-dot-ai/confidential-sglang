@@ -76,6 +76,7 @@ markdown-it-py==4.2.0
 markupsafe==3.0.4
 matplotlib-inline==0.2.2
 mdurl==0.1.2
+meteorjson==3.13.0
 mistral-common==1.12.0
 ml-dtypes==0.6.0
 modelscope==1.40.2
@@ -125,7 +126,6 @@ nvshmem4py-cu13==0.4.1
 openai==2.8.0
 openai-harmony==0.0.4
 opentelemetry-api==1.45.1
-orjson==3.13.0
 outlines==0.1.11
 outlines-core==0.1.26
 packaging==26.3

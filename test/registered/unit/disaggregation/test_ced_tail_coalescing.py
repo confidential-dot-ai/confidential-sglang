@@ -119,3 +119,45 @@ def test_full_window_tails_keep_the_graph_size_and_short_tails_fill_the_cap():
     )
     # Free decode slots (max_reqs) bound both kinds.
     assert ced_tail_pick([200] * 10, window=128, graph_reqs=4, max_reqs=2) == [0, 1]
+
+
+def test_tail_batch_is_built_with_the_real_init_new_signature():
+    """The CED tail replay is the only caller of init_new outside upstream's own
+    paths, so a new required argument there must fail here, not on decode."""
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    req = SimpleNamespace(
+        origin_input_ids=list(range(300)), init_next_round_input=lambda cache: None
+    )
+    s = SimpleNamespace(
+        waiting_queue=[req],
+        req_to_token_pool=SimpleNamespace(size=4),
+        max_running_requests=4,
+        sliding_window_size=128,
+        prefill_launched_reqs=[],
+        token_to_kv_pool_allocator=SimpleNamespace(page_size=64),
+        tree_cache=None,
+        model_config=None,
+        enable_overlap=False,
+        spec_algorithm=None,
+        device="cpu",
+        _defer_ced_tail_batch=lambda running, target: False,
+    )
+    module = "sglang.srt.disaggregation.decode"
+    with (
+        patch.object(ScheduleBatch, "init_new", autospec=True) as init_new,
+        patch(f"{module}.move"),
+        patch(f"{module}.set_time_batch"),
+        patch(f"{module}.ced_boundary_enabled", return_value=False),
+        patch(
+            f"{module}.get_disagg",
+            return_value=SimpleNamespace(disaggregation_decode_enable_radix_cache=True),
+        ),
+    ):
+        batch = SchedulerDisaggregationDecodeMixin._get_new_ced_tail_batch(
+            s, SimpleNamespace(batch_size=lambda: 0)
+        )
+    assert batch is init_new.return_value
+    assert init_new.call_args.kwargs["device"] == "cpu"
+    # 300 - 128 = 172, page aligned down.
+    assert (req.prefix_len, req.extend_end) == (128, 300)
