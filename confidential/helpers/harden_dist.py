@@ -18,10 +18,10 @@ from pathlib import Path
 # line, merged with upstream 5cbb67d2e5); every file of a tree must match.
 FORK_HASHES = {
     "bootstrap": "48f053c8f23ff1cc57b763d9276fafd1a0a3f15293a43babadf24eaa62b96bd3",
-    "engine": "ec9a1c980579126fdf67e44dc1a907d640f0aa2600a9bb5c033051fac59bc7bb",
+    "engine": "80b7642a73cf17388e04d3895b0624e75277fad5320885a45942beffaa745e45",
     "network": "806bd271701198f1d636871e958a16228fdd037ae4aad64d65eb81cc34923e5e",
     "disagg_service": "4f6fd14d8c45b3d6e79d73771e6b75ef761bc593f5e6131ee4708ba157f8c275",
-    "decode": "b57ae6bce125b5b15dd2321d99b758fdd50042b8338f32f5aaad4929272070af",
+    "decode": "ad675820f74e72cf80c8d01833ca6937399f73e6f4471158ea9bdbeca8622fe6",
     "conn": "674be08fbd28634ef88cc7c923eed2a8274ead744706d5f716c7d0f23bdd0dba",
 }
 SOURCE_HASHES = {"confidential-sglang": FORK_HASHES}

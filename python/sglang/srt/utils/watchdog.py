@@ -304,6 +304,15 @@ class WatchdogRaw:
             os._exit(1)
 
 
+def is_expected_drain_exit(exitcode: Optional[int]) -> bool:
+    """Return True for exit codes consistent with a clean SIGTERM drain
+    (0, positive codes, or -SIGTERM), False for fatal signals such as
+    -SIGKILL/-SIGSEGV/-SIGABRT or an unknown (None) exit code."""
+    if exitcode is None:
+        return False
+    return exitcode >= 0 or exitcode == -signal.SIGTERM
+
+
 class SubprocessWatchdog:
     """Monitors subprocess liveness and triggers SIGQUIT when a crash is detected.
 
@@ -320,10 +329,12 @@ class SubprocessWatchdog:
         processes: List[Process],
         process_names: Optional[List[str]] = None,
         interval: float = 1.0,
+        ignore_exits: Optional[Callable[[Optional[int]], bool]] = None,
     ):
         self._processes = processes
         self._names = process_names or [f"process_{i}" for i in range(len(processes))]
         self._interval = interval
+        self._ignore_exits = ignore_exits
         self._stop_event = threading.Event()
         self._stop_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -354,7 +365,12 @@ class SubprocessWatchdog:
 
     def _check_processes(self) -> bool:
         for proc, name in zip(self._processes, self._names):
-            if proc.is_alive() or proc.exitcode == 0:
+            if proc.is_alive():
+                continue
+            code = proc.exitcode
+            if code is None or code == 0:
+                continue
+            if self._ignore_exits is not None and self._ignore_exits(code):
                 continue
             from sglang.srt.disaggregation import ced_pair_stop
 
@@ -365,20 +381,22 @@ class SubprocessWatchdog:
                     "Subprocess %s (pid=%d) exited with %s during an orderly stop",
                     name,
                     proc.pid,
-                    proc.exitcode,
+                    code,
                 )
                 _arm_orderly_exit(_ORDERLY_EXIT_GRACE_S)
                 return True
 
             logger.error(
                 f"Subprocess {name} (pid={proc.pid}) crashed "
-                f"with exit code {proc.exitcode}. "
+                f"with exit code {code}. "
                 f"Triggering SIGQUIT for cleanup..."
             )
+            if self._ignore_exits is not None and self._ignore_exits(code):
+                continue
             # Uvicorn's multi-process supervisor ignores SIGQUIT: the marker
             # stops its tokenizer workers, and the exit deadline stays.
             ced_pair_stop.mark_pair_lost(
-                os.getpid(), f"{name} (pid={proc.pid}) exited with {proc.exitcode}"
+                os.getpid(), f"{name} (pid={proc.pid}) exited with {code}"
             )
             _arm_fatal_exit()
             from sglang.srt.utils.pair_progress import error_event

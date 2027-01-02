@@ -614,6 +614,16 @@ without a re-pin.
   (#62831). It reads them through `get_video_bytes`, which is inline-only here.
   Pin moved for it `8b4dab42…b899` -> `872d3450…942d`.
 
+## Upstream merge to 76b9c59e84 (2027-01-02)
+
+- `harden_http.py`: no pinned file changed.
+- `harden_dist.py`: `engine.py` waits for follower schedulers by polling and
+  exits non-zero when one dies (#63416); `decode.py` moves the deferred-release
+  decision into a method (#63561). No new listener, bind or network argument;
+  the edits still apply once. Pins moved for engine `ec9a1c98…c7bb` ->
+  `80b7642a…5e45` and decode `b57ae6bc…70af` -> `ad675820…2fe6`.
+- `harden_media.py`: no pinned media file changed.
+
 ## fetch_model.py: files up to 64 MiB are verified in memory
 
 - A file of at most 64 MiB (`CHUNK`) is downloaded to memory, checked against
